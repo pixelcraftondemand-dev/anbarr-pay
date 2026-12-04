@@ -2,75 +2,52 @@ import React from 'react';
 import { ScreenId } from '../types';
 
 interface BottomNavProps {
-  currentTab: 'wallet' | 'cards' | 'services';
-  onNavigate: (tab: 'wallet' | 'cards' | 'services') => void;
+  currentScreen: ScreenId;
+  onNavigate: (screen: ScreenId) => void;
 }
 
-export const BottomNav: React.FC<BottomNavProps> = ({ currentTab, onNavigate }) => {
+export const BottomNav: React.FC<BottomNavProps> = ({ currentScreen, onNavigate }) => {
+  const tabs: Array<{ id: ScreenId; label: string; icon: string }> = [
+    { id: 'overview', label: 'Wallet', icon: 'account_balance_wallet' },
+    { id: 'cards', label: 'Cards', icon: 'credit_card' },
+    { id: 'services', label: 'Services', icon: 'grid_view' },
+  ];
+
   return (
     <nav
-      className="fixed bottom-0 w-full z-50 pb-safe pointer-events-none"
-      data-active-classes="bg-primary text-on-primary shadow-[0_4px_12px_rgba(0,104,95,0.25)]"
+      aria-label="App Navigation"
+      className="no-print md:hidden fixed bottom-0 inset-x-0 z-40 bg-surface-card/95 backdrop-blur-md border-t border-border pb-safe"
     >
-      <div className="max-w-md mx-auto px-space-md pb-space-sm pt-space-xs">
-        <div className="pointer-events-auto h-16 rounded-full bg-surface-container-lowest/95 backdrop-blur-xl shadow-[0_10px_25px_-5px_rgba(14,28,47,0.08),0_4px_10px_-4px_rgba(14,28,47,0.04)] px-space-sm flex items-center justify-between">
-          {/* Wallet */}
-          <a
-            aria-current={currentTab === 'wallet' ? 'page' : undefined}
-            className={`flex-1 flex items-center justify-center gap-2 h-11 rounded-full transition-all duration-200 group ${
-              currentTab === 'wallet'
-                ? 'bg-primary text-on-primary shadow-[0_4px_12px_rgba(0,104,95,0.25)]'
-                : 'text-on-surface-variant hover:text-on-surface'
-            }`}
-            data-path="wallet"
-            href="#wallet"
-            onClick={(e) => {
-              e.preventDefault();
-              onNavigate('wallet');
-            }}
-          >
-            <span className="material-symbols-outlined text-[22px]">account_balance_wallet</span>
-            <span className="font-label-md text-label-md">Wallet</span>
-          </a>
-
-          {/* Cards */}
-          <a
-            aria-current={currentTab === 'cards' ? 'page' : undefined}
-            className={`flex-1 flex items-center justify-center gap-2 h-11 rounded-full transition-all duration-200 group ${
-              currentTab === 'cards'
-                ? 'bg-primary text-on-primary shadow-[0_4px_12px_rgba(0,104,95,0.25)]'
-                : 'text-on-surface-variant hover:text-on-surface'
-            }`}
-            data-path="cards"
-            href="#cards"
-            onClick={(e) => {
-              e.preventDefault();
-              onNavigate('cards');
-            }}
-          >
-            <span className="material-symbols-outlined text-[22px]">credit_card</span>
-            <span className="font-label-md text-label-md">Cards</span>
-          </a>
-
-          {/* Services */}
-          <a
-            aria-current={currentTab === 'services' ? 'page' : undefined}
-            className={`flex-1 flex items-center justify-center gap-2 h-11 rounded-full transition-all duration-200 group ${
-              currentTab === 'services'
-                ? 'bg-primary text-on-primary shadow-[0_4px_12px_rgba(0,104,95,0.25)]'
-                : 'text-on-surface-variant hover:text-on-surface'
-            }`}
-            data-path="services"
-            href="#services"
-            onClick={(e) => {
-              e.preventDefault();
-              onNavigate('services');
-            }}
-          >
-            <span className="material-symbols-outlined text-[22px]">apps</span>
-            <span className="font-label-md text-label-md">Services</span>
-          </a>
-        </div>
+      <div className="grid grid-cols-3 h-16 max-w-md mx-auto px-2">
+        {tabs.map((tab) => {
+          const active =
+            currentScreen === tab.id ||
+            (tab.id === 'overview' && (currentScreen === 'receipt' || currentScreen === 'send'));
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              aria-current={active ? 'page' : undefined}
+              onClick={() => onNavigate(tab.id)}
+              className="flex flex-col items-center justify-center gap-1 min-h-[44px] cursor-pointer transition-colors"
+            >
+              <span
+                className={`w-11 h-7 rounded-full flex items-center justify-center transition-colors ${
+                  active ? 'bg-primary-soft text-primary' : 'text-ink-muted'
+                }`}
+              >
+                <span className="material-symbols-outlined text-[21px]">{tab.icon}</span>
+              </span>
+              <span
+                className={`text-[11px] leading-none whitespace-nowrap ${
+                  active ? 'text-primary font-semibold' : 'text-ink-muted font-medium'
+                }`}
+              >
+                {tab.label}
+              </span>
+            </button>
+          );
+        })}
       </div>
     </nav>
   );

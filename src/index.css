@@ -1,119 +1,99 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --color-primary: #00685f;
+  --color-primary: #2b3fe0;
+  --color-primary-hover: #1f30b8;
+  --color-primary-soft: #eef1fd;
   --color-on-primary: #ffffff;
-  --color-primary-container: #008378;
-  --color-on-primary-container: #f4fffc;
-  --color-primary-fixed: #89f5e7;
-  --color-primary-fixed-dim: #6bd8cb;
-  --color-on-primary-fixed: #00201d;
-  --color-on-primary-fixed-variant: #005049;
-  --color-inverse-primary: #6bd8cb;
 
-  --color-secondary: #006398;
-  --color-on-secondary: #ffffff;
-  --color-secondary-container: #5bb8fe;
-  --color-on-secondary-container: #00476e;
-  --color-secondary-fixed: #cce5ff;
-  --color-secondary-fixed-dim: #93ccff;
-  --color-on-secondary-fixed: #001d31;
-  --color-on-secondary-fixed-variant: #004b73;
+  --color-accent: #d97706;
+  --color-accent-soft: #fef3c7;
 
-  --color-tertiary: #006860;
-  --color-on-tertiary: #ffffff;
-  --color-tertiary-container: #248279;
-  --color-on-tertiary-container: #f3fffc;
-  --color-tertiary-fixed: #9cf2e8;
-  --color-tertiary-fixed-dim: #80d5cb;
-  --color-on-tertiary-fixed: #00201d;
-  --color-on-tertiary-fixed-variant: #00504a;
+  --color-surface: #f6f7fb;
+  --color-surface-card: #ffffff;
+  --color-surface-muted: #eceff7;
+  --color-border: #e0e5f2;
+  --color-border-strong: #c7d0e5;
 
-  --color-surface: #f9f9ff;
-  --color-surface-dim: #cddbf5;
-  --color-surface-bright: #f9f9ff;
-  --color-surface-variant: #d6e3fe;
-  --color-surface-tint: #006a61;
-  --color-surface-container-lowest: #ffffff;
-  --color-surface-container-low: #f0f3ff;
-  --color-surface-container: #e7eeff;
-  --color-surface-container-high: #dee8ff;
-  --color-surface-container-highest: #d6e3fe;
+  --color-ink: #0e1329;
+  --color-ink-muted: #4b5578;
+  --color-ink-subtle: #697499;
 
-  --color-on-surface: #0e1c2f;
-  --color-on-surface-variant: #3d4947;
-  --color-background: #f9f9ff;
-  --color-on-background: #0e1c2f;
+  --color-success: #15803d;
+  --color-success-soft: #ecfdf5;
+  --color-warning: #b45309;
+  --color-warning-soft: #fffbeb;
+  --color-danger: #b91c1c;
+  --color-danger-soft: #fef2f2;
 
-  --color-inverse-surface: #243145;
-  --color-inverse-on-surface: #ebf1ff;
+  --font-display: "Outfit", sans-serif;
+  --font-sans: "Plus Jakarta Sans", sans-serif;
+  --font-mono: "JetBrains Mono", monospace;
+}
 
-  --color-outline: #6d7a77;
-  --color-outline-variant: #bcc9c6;
+.dark {
+  --color-primary: #637bff;
+  --color-primary-hover: #4e67f5;
+  --color-primary-soft: #1b254f;
+  --color-on-primary: #ffffff;
 
-  --color-error: #ba1a1a;
-  --color-on-error: #ffffff;
-  --color-error-container: #ffdad6;
-  --color-on-error-container: #93000a;
+  --color-accent: #f59e0b;
+  --color-accent-soft: #2e2208;
 
-  --font-body-md: "Plus Jakarta Sans", sans-serif;
-  --font-body-lg: "Plus Jakarta Sans", sans-serif;
-  --font-body-sm: "Plus Jakarta Sans", sans-serif;
-  --font-label-md: "Plus Jakarta Sans", sans-serif;
-  --font-headline-sm: "Space Grotesk", sans-serif;
-  --font-headline-md: "Space Grotesk", sans-serif;
-  --font-headline-lg: "Space Grotesk", sans-serif;
-  --font-headline-lg-mobile: "Space Grotesk", sans-serif;
-  --font-display-hero: "Space Grotesk", sans-serif;
-  --font-display-hero-mobile: "Space Grotesk", sans-serif;
-  --font-ledger-number-md: "JetBrains Mono", monospace;
-  --font-ledger-number-lg: "JetBrains Mono", monospace;
-  --font-label-code: "JetBrains Mono", monospace;
+  --color-surface: #0a0d18;
+  --color-surface-card: #12172a;
+  --color-surface-muted: #1b223d;
+  --color-border: #252f52;
+  --color-border-strong: #364474;
 
-  --spacing-space-xs: 0.25rem;
-  --spacing-space-sm: 0.5rem;
-  --spacing-space-md: 1rem;
-  --spacing-space-lg: 1.5rem;
-  --spacing-space-xl: 2.5rem;
-  --spacing-margin-sm: 1rem;
-  --spacing-margin: 2rem;
-  --spacing-gutter-sm: 1rem;
-  --spacing-gutter: 1.5rem;
+  --color-ink: #f3f5fc;
+  --color-ink-muted: #9aa5cb;
+  --color-ink-subtle: #7884ad;
+
+  --color-success: #34d399;
+  --color-success-soft: #0b2d22;
+  --color-warning: #fbbf24;
+  --color-warning-soft: #2c220a;
+  --color-danger: #f87171;
+  --color-danger-soft: #311518;
 }
 
 @layer base {
-  html, body {
+  html,
+  body {
     width: 100%;
     margin: 0;
     padding: 0;
-    background-color: #f9f9ff;
-    font-family: 'Plus Jakarta Sans', sans-serif;
-    color: #0e1c2f;
+    background-color: var(--color-surface);
+    font-family: var(--font-sans);
+    color: var(--color-ink);
+    -webkit-tap-highlight-color: transparent;
   }
-  body {
-    overscroll-behavior: none;
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
   }
 }
 
 .pb-safe {
-  padding-bottom: max(env(safe-area-inset-bottom, 0px), 16px);
-}
-.pt-safe {
-  padding-top: max(env(safe-area-inset-top, 0px), 8px);
+  padding-bottom: max(env(safe-area-inset-bottom, 0px), 10px);
 }
 
-.text-body-md { font-size: 15px; line-height: 22px; font-weight: 400; }
-.text-body-lg { font-size: 18px; line-height: 28px; font-weight: 400; }
-.text-body-sm { font-size: 13px; line-height: 18px; font-weight: 400; }
-.text-label-md { font-size: 12px; line-height: 16px; letter-spacing: 0.04em; font-weight: 600; }
-.text-label-code { font-size: 11px; line-height: 14px; letter-spacing: 0.05em; font-weight: 500; font-family: 'JetBrains Mono', monospace; }
-.text-headline-sm { font-size: 18px; line-height: 24px; font-weight: 600; font-family: 'Space Grotesk', sans-serif; }
-.text-headline-md { font-size: 24px; line-height: 32px; letter-spacing: -0.01em; font-weight: 600; font-family: 'Space Grotesk', sans-serif; }
-.text-headline-lg-mobile { font-size: 24px; line-height: 32px; letter-spacing: -0.01em; font-weight: 600; font-family: 'Space Grotesk', sans-serif; }
-.text-display-hero-mobile { font-size: 32px; line-height: 40px; letter-spacing: -0.02em; font-weight: 700; font-family: 'Space Grotesk', sans-serif; }
-.text-ledger-number-md { font-size: 16px; line-height: 22px; letter-spacing: -0.01em; font-weight: 600; font-family: 'JetBrains Mono', monospace; }
-.text-ledger-number-lg { font-size: 28px; line-height: 36px; letter-spacing: -0.03em; font-weight: 600; font-family: 'JetBrains Mono', monospace; }
-
-::-webkit-scrollbar {
-  display: none;
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background-color: #ffffff !important;
+    color: #0e1329 !important;
+  }
 }

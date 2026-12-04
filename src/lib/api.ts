@@ -1,0 +1,413 @@
+import type {
+  AccountRole,
+  DirectoryUser,
+  LedgerTransaction,
+  MarketplaceListing,
+  MarketplaceOrder,
+  PaymentChannel,
+  PaymentRequest,
+  SavedMeter,
+  TransactionType,
+  VirtualCard,
+  WorkspaceSnapshot,
+} from '../types';
+
+let authToken: string | null = null;
+
+export function setAuthToken(token: string | null): void {
+  authToken = token;
+}
+
+export function getAuthToken(): string | null {
+  return authToken;
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (init.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (authToken) {
+    headers.set('Authorization', `Bearer ${authToken}`);
+  }
+
+  const res = await fetch(path, { ...init, headers });
+  const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data;
+}
+
+export const api = {
+  register(payload: {
+    name: string;
+    handle: string;
+    email: string;
+    phone: string;
+    role: AccountRole;
+    password: string;
+  }) {
+    return request<{ token: string; snapshot: WorkspaceSnapshot }>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  login(payload: { identifier: string; password: string }) {
+    return request<{ token: string; snapshot: WorkspaceSnapshot }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  loginWithPin(payload: { identifier: string; pin: string }) {
+    return request<{ token: string; snapshot: WorkspaceSnapshot }>('/api/auth/login-pin', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  setPin(payload: { pin: string; currentPin?: string; password?: string }) {
+    return request<{ snapshot: WorkspaceSnapshot }>('/api/auth/pin', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  verifyPin(pin: string) {
+    return request<{ ok: boolean; snapshot: WorkspaceSnapshot }>('/api/auth/verify-pin', {
+      method: 'POST',
+      body: JSON.stringify({ pin }),
+    });
+  },
+
+  biometricRegisterOptions() {
+    return request<{
+      challengeId: string;
+      options: {
+        challenge: string;
+        rp: { name: string; id: string };
+        user: { id: string; name: string; displayName: string };
+        pubKeyCredParams: Array<{ type: 'public-key'; alg: number }>;
+        timeout: number;
+        authenticatorSelection: AuthenticatorSelectionCriteria;
+        excludeCredentials: Array<{ id: string; type: 'public-key' }>;
+      };
+    }>('/api/auth/biometric/register/options', { method: 'POST' });
+  },
+
+  biometricRegisterVerify(payload: {
+    challengeId: string;
+    credentialId: string;
+    clientDataJSON: string;
+    authenticatorData: string;
+    publicKeySpki: string;
+    algorithm: number;
+    deviceLabel: string;
+  }) {
+    return request<{ snapshot: WorkspaceSnapshot }>('/api/auth/biometric/register/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  biometricLoginOptions(identifier: string) {
+    return request<{
+      challengeId: string;
+      options: {
+        challenge: string;
+        rpId: string;
+        timeout: number;
+        userVerification: UserVerificationRequirement;
+        allowCredentials: Array<{ id: string; type: 'public-key' }>;
+      };
+    }>('/api/auth/biometric/login/options', {
+      method: 'POST',
+      body: JSON.stringify({ identifier }),
+    });
+  },
+
+  biometricLoginVerify(payload: {
+    challengeId: string;
+    credentialId: string;
+    clientDataJSON: string;
+    authenticatorData: string;
+    signature: string;
+  }) {
+    return request<{ token: string; snapshot: WorkspaceSnapshot }>('/api/auth/biometric/login/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  removeBiometric(credId: string) {
+    return request<{ snapshot: WorkspaceSnapshot }>(
+      `/api/auth/biometric/${encodeURIComponent(credId)}`,
+      { method: 'DELETE' },
+    );
+  },
+
+  logout() {
+    return request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+  },
+
+  me() {
+    return request<WorkspaceSnapshot>('/api/me');
+  },
+
+  submitKyc(payload: { phone: string; idReference: string }) {
+    return request<{ snapshot: WorkspaceSnapshot }>('/api/me/kyc', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getTransactions(params: { limit?: number; offset?: number; q?: string; filter?: string } = {}) {
+    const qs = new URLSearchParams();
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.offset) qs.set('offset', String(params.offset));
+    if (params.q) qs.set('q', params.q);
+    if (params.filter) qs.set('filter', params.filter);
+    return request<{ transactions: LedgerTransaction[]; total: number; hasMore: boolean }>(
+      `/api/transactions?${qs.toString()}`,
+    );
+  },
+
+  searchDirectory(q: string) {
+    return request<{ users: DirectoryUser[] }>(`/api/directory?q=${encodeURIComponent(q)}`);
+  },
+
+  deposit(payload: { amount: number; channel: PaymentChannel; note: string }) {
+    return request<{ transaction: LedgerTransaction; snapshot: WorkspaceSnapshot }>(
+      '/api/wallet/deposit',
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+  },
+
+  withdraw(payload: { amount: number; channel: PaymentChannel; destination: string }) {
+    return request<{ transaction: LedgerTransaction; snapshot: WorkspaceSnapshot }>(
+      '/api/wallet/withdraw',
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+  },
+
+  sendTransfer(payload: {
+    amount: number;
+    channel: PaymentChannel;
+    recipient: string;
+    recipientName?: string;
+    note: string;
+    useEscrow: boolean;
+  }) {
+    return request<{
+      transaction: LedgerTransaction;
+      order?: MarketplaceOrder;
+      snapshot: WorkspaceSnapshot;
+    }>('/api/transfers', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getListings(params: { limit?: number; offset?: number; q?: string; category?: string } = {}) {
+    const qs = new URLSearchParams();
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.offset) qs.set('offset', String(params.offset));
+    if (params.q) qs.set('q', params.q);
+    if (params.category) qs.set('category', params.category);
+    return request<{ listings: MarketplaceListing[]; total: number; hasMore: boolean }>(
+      `/api/marketplace/listings?${qs.toString()}`,
+    );
+  },
+
+  createListing(payload: {
+    title: string;
+    description: string;
+    category: MarketplaceListing['category'];
+    price: number;
+    escrowEnabled: boolean;
+  }) {
+    return request<{ listing: MarketplaceListing }>('/api/marketplace/listings', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteListing(id: string) {
+    return request<{ ok: boolean }>(`/api/marketplace/listings/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  checkoutListing(payload: { listingId: string; quantity: number; note?: string }) {
+    return request<{
+      order: MarketplaceOrder;
+      transaction: LedgerTransaction;
+      snapshot: WorkspaceSnapshot;
+    }>('/api/marketplace/checkout', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  releaseOrder(orderId: string) {
+    return request<{ order: MarketplaceOrder; snapshot: WorkspaceSnapshot }>(
+      `/api/orders/${encodeURIComponent(orderId)}/release`,
+      { method: 'POST' },
+    );
+  },
+
+  refundOrder(orderId: string) {
+    return request<{ order: MarketplaceOrder; snapshot: WorkspaceSnapshot }>(
+      `/api/orders/${encodeURIComponent(orderId)}/refund`,
+      { method: 'POST' },
+    );
+  },
+
+  getPaymentRequest(code: string) {
+    return request<{ paymentRequest: PaymentRequest }>(
+      `/api/payment-requests/${encodeURIComponent(code)}`,
+    );
+  },
+
+  createPaymentRequest(payload: { title: string; amount: number }) {
+    return request<{ paymentRequest: PaymentRequest; snapshot: WorkspaceSnapshot }>(
+      '/api/payment-requests',
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+  },
+
+  payPaymentRequest(code: string) {
+    return request<{
+      transaction: LedgerTransaction;
+      paymentRequest: PaymentRequest;
+      snapshot: WorkspaceSnapshot;
+    }>(`/api/payment-requests/${encodeURIComponent(code)}/pay`, { method: 'POST' });
+  },
+
+  addMeter(payload: { provider: SavedMeter['provider']; accountNumber: string; label: string }) {
+    return request<{ meter: SavedMeter; snapshot: WorkspaceSnapshot }>('/api/meters', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteMeter(id: string) {
+    return request<{ snapshot: WorkspaceSnapshot }>(
+      `/api/meters/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    );
+  },
+
+  payMeter(id: string, amount: number) {
+    return request<{ transaction: LedgerTransaction; snapshot: WorkspaceSnapshot }>(
+      `/api/meters/${encodeURIComponent(id)}/pay`,
+      { method: 'POST', body: JSON.stringify({ amount }) },
+    );
+  },
+
+  createCard(payload: { label: string; monthlyLimit: number; initialBalance: number }) {
+    return request<{ card: VirtualCard; snapshot: WorkspaceSnapshot }>('/api/cards', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  fundCard(id: string, amount: number) {
+    return request<{ card: VirtualCard; snapshot: WorkspaceSnapshot }>(
+      `/api/cards/${encodeURIComponent(id)}/fund`,
+      { method: 'POST', body: JSON.stringify({ amount }) },
+    );
+  },
+
+  unloadCard(id: string, amount: number) {
+    return request<{ card: VirtualCard; snapshot: WorkspaceSnapshot }>(
+      `/api/cards/${encodeURIComponent(id)}/unload`,
+      { method: 'POST', body: JSON.stringify({ amount }) },
+    );
+  },
+
+  updateCard(id: string, payload: { frozen?: boolean; monthlyLimit?: number }) {
+    return request<{ card: VirtualCard; snapshot: WorkspaceSnapshot }>(
+      `/api/cards/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+    );
+  },
+
+  addRecipient(payload: { name: string; handleOrAccount: string; channel: PaymentChannel }) {
+    return request<{ snapshot: WorkspaceSnapshot }>('/api/recipients', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteRecipient(id: string) {
+    return request<{ snapshot: WorkspaceSnapshot }>(
+      `/api/recipients/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    );
+  },
+};
+
+export function computeTransferFee(channel: PaymentChannel, amount: number): number {
+  if (channel === 'anbarr' || channel === 'bank') return 0;
+  return Math.min(25, Math.round(amount * 0.005 * 100) / 100);
+}
+
+export function formatSLE(amount: number): string {
+  return `SLE ${amount.toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+export function formatShortDate(iso: string): string {
+  const date = new Date(iso);
+  return date.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export function channelLabel(channel: PaymentChannel): string {
+  switch (channel) {
+    case 'anbarr':
+      return 'Anbarr Wallet';
+    case 'orange':
+      return 'Orange Money';
+    case 'africell':
+      return 'Afrimoney (Africell)';
+    case 'qmoney':
+      return 'QMoney';
+    case 'bank':
+      return 'Bank Transfer';
+  }
+}
+
+export function txTypeLabel(type: TransactionType): string {
+  switch (type) {
+    case 'deposit':
+      return 'Deposit';
+    case 'withdrawal':
+      return 'Withdrawal';
+    case 'transfer_out':
+      return 'Payment Sent';
+    case 'transfer_in':
+      return 'Payment Received';
+    case 'escrow_hold':
+      return 'Escrow Hold';
+    case 'escrow_release':
+      return 'Escrow Released';
+    case 'escrow_refund':
+      return 'Escrow Refunded';
+    case 'card_load':
+      return 'Card Funded';
+    case 'card_unload':
+      return 'Card Returned';
+    case 'bill_payment':
+      return 'Utility / Tax Payment';
+  }
+}

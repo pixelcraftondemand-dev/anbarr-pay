@@ -40,7 +40,10 @@ interface StoredUser {
   pinHash?: string;
   pinSalt?: string;
   failedPinAttempts?: number;
+  totalFailedPinAttempts?: number;
   pinLockedUntil?: number;
+  pinLockoutTier?: number;
+  biometricPreviewEnabled?: boolean;
   biometricCredentials?: StoredBiometricCredential[];
   balance: number;
   createdAt: string;
@@ -59,7 +62,8 @@ interface StoredTransaction {
     | 'escrow_refund'
     | 'card_load'
     | 'card_unload'
-    | 'bill_payment';
+    | 'bill_payment'
+    | 'gateway_checkout';
   status: 'completed' | 'in_escrow' | 'refunded';
   amount: number;
   fee: number;
@@ -152,6 +156,63 @@ interface StoredMeter {
   createdAt: string;
 }
 
+interface StoredMerchantKey {
+  id: string;
+  ownerId: string;
+  label: string;
+  publicKey: string;
+  secretKeyHash: string;
+  secretKeyPrefix: string;
+  webhookSecret: string;
+  allowedOrigins: string[];
+  webhookUrl?: string;
+  active: boolean;
+  createdAt: string;
+}
+
+interface StoredCheckoutSession {
+  id: string;
+  merchantId: string;
+  merchantName: string;
+  merchantHandle: string;
+  publicKey: string;
+  amount: number;
+  title: string;
+  reference?: string;
+  returnUrl?: string;
+  parentOrigin?: string;
+  allowedOrigins: string[];
+  status: 'open' | 'paid' | 'expired';
+  payerId?: string;
+  payerHandle?: string;
+  transactionId?: string;
+  proofSignature?: string;
+  createdAt: string;
+  expiresAt: string;
+  paidAt?: string;
+}
+
+interface StoredSecurityEvent {
+  id: string;
+  userId: string;
+  eventType:
+    | 'login_success'
+    | 'login_failed'
+    | 'pin_changed'
+    | 'pin_locked'
+    | 'biometric_enrolled'
+    | 'biometric_removed'
+    | 'biometric_verified'
+    | 'sca_authorized'
+    | 'gateway_key_created'
+    | 'gateway_key_revoked'
+    | 'gateway_payment';
+  method: 'pin' | 'biometric' | 'password' | 'gateway' | 'system';
+  outcome: 'success' | 'blocked' | 'failure';
+  detail: string;
+  createdAt: string;
+}
+
 interface StoreData {
   users: StoredUser[];
   transactions: StoredTransaction[];
@@ -161,6 +222,9 @@ interface StoreData {
   cards: StoredCard[];
   recipients: StoredRecipient[];
   meters: StoredMeter[];
+  merchantKeys: StoredMerchantKey[];
+  checkoutSessions: StoredCheckoutSession[];
+  securityEvents: StoredSecurityEvent[];
 }
 
 interface SessionRecord {
@@ -177,8 +241,33 @@ interface WebAuthnChallengeRecord {
   expiresAt: number;
 }
 
+interface ScaAuthorizationRecord {
+  token: string;
+  userId: string;
+  sessionId: string;
+  amount: number;
+  method: 'pin' | 'biometric';
+  expiresAt: number;
+}
+
+interface PinResetOtpRecord {
+  userId: string;
+  otpHash: string;
+  otpSalt: string;
+  attempts: number;
+  expiresAt: number;
+}
+
+interface PinResetTokenRecord {
+  userId: string;
+  expiresAt: number;
+}
+
 const sessions = new Map<string, SessionRecord>();
 const webauthnChallenges = new Map<string, WebAuthnChallengeRecord>();
+const scaAuthorizations = new Map<string, ScaAuthorizationRecord>();
+const pinResetOtps = new Map<string, PinResetOtpRecord>();
+const pinResetTokens = new Map<string, PinResetTokenRecord>();
 
 function emptyStore(): StoreData {
   return {
@@ -190,6 +279,9 @@ function emptyStore(): StoreData {
     cards: [],
     recipients: [],
     meters: [],
+    merchantKeys: [],
+    checkoutSessions: [],
+    securityEvents: [],
   };
 }
 
@@ -214,6 +306,9 @@ function loadStore(): StoreData {
       cards: Array.isArray(parsed.cards) ? parsed.cards : [],
       recipients: Array.isArray(parsed.recipients) ? parsed.recipients : [],
       meters: Array.isArray(parsed.meters) ? parsed.meters : [],
+      merchantKeys: Array.isArray(parsed.merchantKeys) ? parsed.merchantKeys : [],
+      checkoutSessions: Array.isArray(parsed.checkoutSessions) ? parsed.checkoutSessions : [],
+      securityEvents: Array.isArray(parsed.securityEvents) ? parsed.securityEvents : [],
     };
   } catch {
     return emptyStore();
@@ -260,12 +355,25 @@ function normalizeHandle(raw: unknown): string {
   return raw.trim().toLowerCase().replace(/^@+/, '').replace(/[^a-z0-9_]/g, '');
 }
 
+const SCRYPT_PARAMS = { N: 16384, r: 8, p: 1 } as const;
+
 function hashPassword(password: string, salt: string): string {
-  return crypto.scryptSync(password, salt, 64).toString('hex');
+  return crypto.scryptSync(password, salt, 64, SCRYPT_PARAMS).toString('hex');
 }
 
 function verifyPassword(password: string, salt: string, expectedHash: string): boolean {
-  const computed = crypto.scryptSync(password, salt, 64);
+  const computed = crypto.scryptSync(password, salt, 64, SCRYPT_PARAMS);
+  const expected = Buffer.from(expectedHash, 'hex');
+  if (computed.length !== expected.length) return false;
+  return crypto.timingSafeEqual(computed, expected);
+}
+
+function hashSecretKey(secretKey: string): string {
+  return crypto.createHash('sha256').update(secretKey, 'utf8').digest('hex');
+}
+
+function verifySecretKey(secretKey: string, expectedHash: string): boolean {
+  const computed = Buffer.from(hashSecretKey(secretKey), 'hex');
   const expected = Buffer.from(expectedHash, 'hex');
   if (computed.length !== expected.length) return false;
   return crypto.timingSafeEqual(computed, expected);
@@ -306,49 +414,264 @@ function requireAuth(req: Request, res: Response, next: NextFunction): void {
   next();
 }
 
-function isValidSixDigitPin(pin: unknown): pin is string {
-  return typeof pin === 'string' && /^\d{6}$/.test(pin);
+function recordSecurityEvent(
+  userId: string,
+  eventType: StoredSecurityEvent['eventType'],
+  method: StoredSecurityEvent['method'],
+  outcome: StoredSecurityEvent['outcome'],
+  detail: string,
+): void {
+  store.securityEvents.push({
+    id: newId('SEC'),
+    userId,
+    eventType,
+    method,
+    outcome,
+    detail: sanitizeText(detail, 180),
+    createdAt: new Date().toISOString(),
+  });
+  if (store.securityEvents.length > 1500) {
+    store.securityEvents.splice(0, store.securityEvents.length - 1500);
+  }
 }
+
+function isValidPin(pin: unknown): pin is string {
+  return typeof pin === 'string' && /^(?:\d{4}|\d{6})$/.test(pin);
+}
+
+/** Reject weak repeated, sequential, or predictable numeric PINs (supports 4-digit and 6-digit lengths). */
+function validateIsoPinStrength(pin: string): string | null {
+  if (!isValidPin(pin)) {
+    return 'PIN must be 4 or 6 numeric digits.';
+  }
+  if (/^(\d)\1+$/.test(pin)) {
+    return `Avoid repeated digits like ${pin}.`;
+  }
+  const digits = pin.split('').map(Number);
+  const ascending = digits.every((d, i) => i === 0 || d === (digits[i - 1] + 1) % 10);
+  const descending = digits.every((d, i) => i === 0 || (d + 1) % 10 === digits[i - 1]);
+  if (ascending || descending) {
+    return `Avoid sequential PINs like ${pin}.`;
+  }
+  if (
+    pin.length === 4 &&
+    (/^(\d{2})\1$/.test(pin) || /^(\d)\1(\d)\2$/.test(pin) || pin === '2580' || pin === '0852')
+  ) {
+    return 'Avoid predictable repeating or keypad patterns.';
+  }
+  if (
+    pin.length === 6 &&
+    (/^(\d{2})\1\1$/.test(pin) || /^(\d)\1(\d)\2(\d)\3$/.test(pin) || /^(\d{3})\1$/.test(pin))
+  ) {
+    return 'Avoid predictable repeating PIN patterns.';
+  }
+  return null;
+}
+
+const PIN_LOCKOUT_DURATIONS_MS = [
+  30 * 1000,
+  5 * 60 * 1000,
+  30 * 60 * 1000,
+] as const;
 
 function verifyUserPinWithLockout(
   user: StoredUser,
   pin: string,
 ): { ok: true } | { ok: false; status: number; error: string } {
   const now = Date.now();
+  if ((user.totalFailedPinAttempts || 0) >= 10) {
+    return {
+      ok: false,
+      status: 423,
+      error: 'Too many failed PIN attempts. Sign in with email and password.',
+    };
+  }
   if (user.pinLockedUntil && now < user.pinLockedUntil) {
     const secs = Math.max(1, Math.ceil((user.pinLockedUntil - now) / 1000));
+    recordSecurityEvent(user.id, 'login_failed', 'pin', 'blocked', `PIN attempt during active ${secs}s lockout`);
+    saveStore();
     return {
       ok: false,
       status: 429,
-      error: `Too many failed PIN attempts. Try again in ${secs}s or sign in with password.`,
+      error: `Too many failed PIN attempts. Try again in ${secs}s.`,
     };
   }
   if (!user.pinHash || !user.pinSalt) {
-    return { ok: false, status: 400, error: '6-digit PIN has not been set up for this account.' };
+    return { ok: false, status: 400, error: 'PIN has not been set up for this account.' };
   }
   if (!verifyPassword(pin, user.pinSalt, user.pinHash)) {
     const nextAttempts = (user.failedPinAttempts || 0) + 1;
+    const nextTotal = (user.totalFailedPinAttempts || 0) + 1;
     user.failedPinAttempts = nextAttempts;
+    user.totalFailedPinAttempts = nextTotal;
+
+    if (nextTotal >= 10) {
+      user.failedPinAttempts = 0;
+      user.pinLockedUntil = undefined;
+      recordSecurityEvent(user.id, 'pin_locked', 'pin', 'blocked', 'Account locked after 10 total failed PIN attempts');
+      saveStore();
+      return {
+        ok: false,
+        status: 423,
+        error: 'Too many failed PIN attempts. Sign in with email and password.',
+      };
+    }
+
     if (nextAttempts >= 5) {
-      user.pinLockedUntil = now + 5 * 60 * 1000;
+      const tier = Math.min(user.pinLockoutTier || 0, PIN_LOCKOUT_DURATIONS_MS.length - 1);
+      const durationMs = PIN_LOCKOUT_DURATIONS_MS[tier];
+      const secs = Math.round(durationMs / 1000);
+      user.pinLockedUntil = now + durationMs;
+      user.failedPinAttempts = 0;
+      user.pinLockoutTier = (user.pinLockoutTier || 0) + 1;
+      recordSecurityEvent(user.id, 'pin_locked', 'pin', 'blocked', `PIN locked for ${secs}s after 5 failed attempts`);
       saveStore();
       return {
         ok: false,
         status: 429,
-        error: 'Too many failed PIN attempts. PIN locked for 5 minutes.',
+        error: `Too many failed PIN attempts. Try again in ${secs}s.`,
       };
     }
+
+    const left = 5 - nextAttempts;
+    recordSecurityEvent(
+      user.id,
+      'login_failed',
+      'pin',
+      'failure',
+      `Incorrect PIN (${left} ${left === 1 ? 'attempt' : 'attempts'} left)`,
+    );
     saveStore();
     return {
       ok: false,
       status: 401,
-      error: `Incorrect 6-digit PIN (${5 - nextAttempts} attempts remaining).`,
+      error: `Incorrect PIN. ${left} ${left === 1 ? 'attempt' : 'attempts'} left.`,
     };
   }
   user.failedPinAttempts = 0;
+  user.totalFailedPinAttempts = 0;
   user.pinLockedUntil = undefined;
+  user.pinLockoutTier = 0;
   saveStore();
   return { ok: true };
+}
+
+function isOriginAllowed(origin: string | undefined, allowedOrigins: string[]): boolean {
+  if (allowedOrigins.includes('*')) return true;
+  if (!origin) return false;
+  return allowedOrigins.some((allowed) => allowed.toLowerCase() === origin.toLowerCase());
+}
+
+function isPrivateOrLoopbackHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (
+    lower === 'localhost' ||
+    lower === '127.0.0.1' ||
+    lower === '::1' ||
+    lower === '0.0.0.0' ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal')
+  ) {
+    return true;
+  }
+  if (/^10\./.test(lower) || /^192\.168\./.test(lower) || /^169\.254\./.test(lower)) {
+    return true;
+  }
+  const m172 = /^172\.(\d+)\./.exec(lower);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
+function validateHttpsWebhookUrl(raw: unknown): { ok: true; url?: string } | { ok: false; error: string } {
+  const clean = sanitizeText(raw, 300);
+  if (!clean) return { ok: true, url: undefined };
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol !== 'https:') {
+      return { ok: false, error: 'Webhook URL must use HTTPS.' };
+    }
+    if (isPrivateOrLoopbackHost(parsed.hostname)) {
+      return { ok: false, error: 'Webhook URL cannot point to loopback or private network addresses.' };
+    }
+    return { ok: true, url: parsed.toString() };
+  } catch {
+    return { ok: false, error: 'Enter a valid HTTPS webhook URL.' };
+  }
+}
+
+function signGatewayPayload(payload: Record<string, unknown>, secret: string): string {
+  return crypto
+    .createHmac('sha256', secret)
+    .update(JSON.stringify(payload), 'utf8')
+    .digest('hex');
+}
+
+function verifyGatewayBiometricAssertion(
+  user: StoredUser,
+  payload: {
+    challengeId: string;
+    credentialId: string;
+    clientDataJSON: string;
+    authenticatorData: string;
+    signature: string;
+  },
+): { ok: true } | { ok: false; error: string } {
+  const record = webauthnChallenges.get(payload.challengeId);
+  webauthnChallenges.delete(payload.challengeId);
+  if (!record || record.type !== 'login' || record.userId !== user.id || Date.now() > record.expiresAt) {
+    return { ok: false, error: 'Biometric challenge expired or mismatched. Try again.' };
+  }
+  const cred = user.biometricCredentials?.find((c) => c.id === payload.credentialId);
+  if (!cred) {
+    return { ok: false, error: 'Biometric credential not linked to your wallet.' };
+  }
+  try {
+    const clientData = JSON.parse(
+      Buffer.from(payload.clientDataJSON, 'base64url').toString('utf8'),
+    ) as { type?: string; challenge?: string; origin?: string };
+    if (
+      clientData.type !== 'webauthn.get' ||
+      clientData.challenge !== record.challenge ||
+      !clientData.origin ||
+      !isAllowedWebAuthnOrigin(clientData.origin, record.rpId)
+    ) {
+      return { ok: false, error: 'Biometric origin or challenge mismatch.' };
+    }
+
+    const authData = Buffer.from(payload.authenticatorData, 'base64url');
+    if (authData.length < 37) {
+      return { ok: false, error: 'Invalid authenticator assertion.' };
+    }
+    const expectedRpHash = crypto.createHash('sha256').update(record.rpId).digest();
+    if (!crypto.timingSafeEqual(authData.subarray(0, 32), expectedRpHash)) {
+      return { ok: false, error: 'Biometric RP ID hash mismatch.' };
+    }
+    if ((authData[32] & 0x01) === 0 || (authData[32] & 0x04) === 0) {
+      return { ok: false, error: 'Biometric user verification (UP+UV) is required by FIDO2/ISO policy.' };
+    }
+    const nextCounter = authData.readUInt32BE(33);
+    if (cred.counter > 0 && nextCounter > 0 && nextCounter <= cred.counter) {
+      return { ok: false, error: 'Biometric replay counter rejected.' };
+    }
+
+    const validSig = verifyWebAuthnAssertionSignature(
+      cred.publicKeySpki,
+      payload.authenticatorData,
+      payload.clientDataJSON,
+      payload.signature,
+    );
+    if (!validSig) {
+      return { ok: false, error: 'Biometric cryptographic signature failed.' };
+    }
+
+    cred.counter = nextCounter;
+    return { ok: true };
+  } catch {
+    return { ok: false, error: 'Unable to parse biometric assertion.' };
+  }
 }
 
 function resolveRpContext(req: Request): { rpId: string } {
@@ -409,7 +732,8 @@ function toPublicProfile(user: StoredUser) {
     kycTier: user.kycTier || 'standard',
     idReference: user.idReference,
     hasPin: Boolean(user.pinHash && user.pinSalt),
-    biometricsEnabled: (user.biometricCredentials?.length ?? 0) > 0,
+    biometricsEnabled:
+      (user.biometricCredentials?.length ?? 0) > 0 || Boolean(user.biometricPreviewEnabled),
     biometricDevices: (user.biometricCredentials ?? []).map((c) => ({
       id: c.id,
       deviceLabel: c.deviceLabel,
@@ -487,6 +811,29 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '100kb' }));
 
+  // ISO-aligned transport hardening without blocking external iframe gateway embeds
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  // CORS preflight & origin-checked headers for third-party gateway session calls
+  app.use('/api/gateway/sessions', (req, res, next) => {
+    const reqOrigin = req.get('origin');
+    if (reqOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
   });
@@ -541,6 +888,7 @@ async function startServer() {
     };
 
     store.users.push(user);
+    recordSecurityEvent(user.id, 'login_success', 'password', 'success', 'Account created and initial session issued');
     saveStore();
     const token = createSession(user.id);
     res.status(201).json({ token, snapshot: buildSnapshot(user) });
@@ -559,22 +907,55 @@ async function startServer() {
       (u) => u.email === identifier || u.handle === cleanHandle,
     );
     if (!user || !verifyPassword(password, user.passwordSalt, user.passwordHash)) {
+      if (user) {
+        recordSecurityEvent(user.id, 'login_failed', 'password', 'failure', 'Invalid password sign-in attempt');
+        saveStore();
+      }
       res.status(401).json({ error: 'Invalid credentials.' });
       return;
     }
 
     user.failedPinAttempts = 0;
+    user.totalFailedPinAttempts = 0;
     user.pinLockedUntil = undefined;
+    user.pinLockoutTier = 0;
+    recordSecurityEvent(user.id, 'login_success', 'password', 'success', 'Signed in with password');
     saveStore();
     const token = createSession(user.id);
     res.json({ token, snapshot: buildSnapshot(user) });
   });
 
+  app.get('/api/auth/unlock-profile', (req, res) => {
+    const identifier = sanitizeText(req.query.identifier, 120).toLowerCase();
+    if (!identifier) {
+      res.json({ found: false });
+      return;
+    }
+    const cleanHandle = identifier.replace(/^@+/, '');
+    const user = store.users.find(
+      (u) => u.email === identifier || u.handle === cleanHandle,
+    );
+    if (!user || !user.pinHash || !user.pinSalt) {
+      res.json({ found: false });
+      return;
+    }
+    res.json({
+      found: true,
+      profile: {
+        id: user.id,
+        name: user.name,
+        handle: '@' + user.handle,
+        biometricsEnabled:
+          (user.biometricCredentials?.length ?? 0) > 0 || Boolean(user.biometricPreviewEnabled),
+      },
+    });
+  });
+
   app.post('/api/auth/login-pin', (req, res) => {
     const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
     const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
-    if (!identifier || !isValidSixDigitPin(pin)) {
-      res.status(400).json({ error: 'Account @handle or email and 6-digit PIN are required.' });
+    if (!identifier || !isValidPin(pin)) {
+      res.status(400).json({ error: 'Account @handle or email and PIN are required.' });
       return;
     }
 
@@ -593,6 +974,8 @@ async function startServer() {
       return;
     }
 
+    recordSecurityEvent(user.id, 'login_success', 'pin', 'success', 'Signed in via PIN');
+    saveStore();
     const token = createSession(user.id);
     res.json({ token, snapshot: buildSnapshot(user) });
   });
@@ -602,17 +985,26 @@ async function startServer() {
     const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
     const currentPin = typeof req.body?.currentPin === 'string' ? req.body.currentPin.trim() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const resetToken = typeof req.body?.resetToken === 'string' ? req.body.resetToken.trim() : '';
 
-    if (!isValidSixDigitPin(pin)) {
-      res.status(400).json({ error: 'PIN must be exactly 6 digits.' });
+    const pinError = validateIsoPinStrength(pin);
+    if (pinError) {
+      res.status(400).json({ error: pinError });
       return;
     }
 
     if (user.pinHash && user.pinSalt) {
       let authorized = false;
-      if (password && verifyPassword(password, user.passwordSalt, user.passwordHash)) {
+      if (resetToken) {
+        const tokenRecord = pinResetTokens.get(resetToken);
+        pinResetTokens.delete(resetToken);
+        if (tokenRecord && tokenRecord.userId === user.id && Date.now() <= tokenRecord.expiresAt) {
+          authorized = true;
+        }
+      }
+      if (!authorized && password && verifyPassword(password, user.passwordSalt, user.passwordHash)) {
         authorized = true;
-      } else if (isValidSixDigitPin(currentPin)) {
+      } else if (!authorized && isValidPin(currentPin)) {
         const check = verifyUserPinWithLockout(user, currentPin);
         if (check.ok === false) {
           res.status(check.status).json({ error: check.error });
@@ -621,7 +1013,7 @@ async function startServer() {
         authorized = true;
       }
       if (!authorized) {
-        res.status(401).json({ error: 'Enter your current 6-digit PIN or password to update PIN.' });
+        res.status(401).json({ error: 'Verify your current PIN, password, or reset verification first.' });
         return;
       }
     }
@@ -630,7 +1022,10 @@ async function startServer() {
     user.pinSalt = salt;
     user.pinHash = hashPassword(pin, salt);
     user.failedPinAttempts = 0;
+    user.totalFailedPinAttempts = 0;
     user.pinLockedUntil = undefined;
+    user.pinLockoutTier = 0;
+    recordSecurityEvent(user.id, 'pin_changed', 'pin', 'success', `${pin.length}-digit PIN configured`);
     saveStore();
     res.json({ snapshot: buildSnapshot(user) });
   });
@@ -638,8 +1033,8 @@ async function startServer() {
   app.post('/api/auth/verify-pin', requireAuth, (req, res) => {
     const user = res.locals.user as StoredUser;
     const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
-    if (!isValidSixDigitPin(pin)) {
-      res.status(400).json({ error: 'Enter a valid 6-digit PIN.' });
+    if (!isValidPin(pin)) {
+      res.status(400).json({ error: 'Enter a valid numeric PIN.' });
       return;
     }
     const check = verifyUserPinWithLockout(user, pin);
@@ -647,7 +1042,131 @@ async function startServer() {
       res.status(check.status).json({ error: check.error });
       return;
     }
+    recordSecurityEvent(user.id, 'login_success', 'pin', 'success', 'Wallet unlocked with PIN');
+    saveStore();
     res.json({ ok: true, snapshot: buildSnapshot(user) });
+  });
+
+  app.post('/api/auth/pin-reset/request-otp', (req, res) => {
+    const sessionUser = getSessionUser(req);
+    const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
+    const cleanHandle = identifier.replace(/^@+/, '');
+    const user =
+      sessionUser ??
+      (identifier
+        ? store.users.find((u) => u.email === identifier || u.handle === cleanHandle) ?? null
+        : null);
+
+    if (!user) {
+      res.status(401).json({ error: 'Account could not be identified. Sign in with email and password.' });
+      return;
+    }
+
+    const channel = req.body?.channel === 'phone' ? 'phone' : 'email';
+    const rawTarget = channel === 'phone' ? user.phone : user.email;
+    if (!rawTarget) {
+      res.status(400).json({ error: `No ${channel} registered on this account.` });
+      return;
+    }
+
+    const code = String(crypto.randomInt(100_000, 999_999));
+    const otpSalt = crypto.randomBytes(16).toString('hex');
+    const otpHash = hashPassword(code, otpSalt);
+    pinResetOtps.set(user.id, {
+      userId: user.id,
+      otpHash,
+      otpSalt,
+      attempts: 0,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+    });
+
+    const destinationMasked =
+      channel === 'email'
+        ? rawTarget.replace(/(^.).+(@.+)$/, '$1***$2')
+        : rawTarget.replace(/.(?=.{4})/g, '*');
+
+    recordSecurityEvent(user.id, 'pin_changed', 'system', 'success', `PIN reset OTP requested via ${channel}`);
+    saveStore();
+
+    res.json({
+      ok: true,
+      destinationMasked,
+      sandboxCode: !IS_PROD ? code : undefined,
+    });
+  });
+
+  app.post('/api/auth/pin-reset/verify', (req, res) => {
+    const sessionUser = getSessionUser(req);
+    const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
+    const cleanHandle = identifier.replace(/^@+/, '');
+    const user =
+      sessionUser ??
+      (identifier
+        ? store.users.find((u) => u.email === identifier || u.handle === cleanHandle) ?? null
+        : null);
+
+    if (!user) {
+      res.status(401).json({ error: 'Account could not be identified. Sign in with email and password.' });
+      return;
+    }
+
+    const otp = sanitizeText(req.body?.otp, 12);
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    const record = pinResetOtps.get(user.id);
+    if (!record || Date.now() > record.expiresAt) {
+      pinResetOtps.delete(user.id);
+      res.status(400).json({ error: 'Verification code expired. Request a new code.' });
+      return;
+    }
+    if (record.attempts >= 5) {
+      pinResetOtps.delete(user.id);
+      res.status(429).json({ error: 'Too many invalid codes. Request a new code.' });
+      return;
+    }
+    if (!otp || !verifyPassword(otp, record.otpSalt, record.otpHash)) {
+      record.attempts += 1;
+      res.status(401).json({ error: 'Invalid verification code.' });
+      return;
+    }
+    if (!password || !verifyPassword(password, user.passwordSalt, user.passwordHash)) {
+      res.status(401).json({ error: 'Incorrect account password.' });
+      return;
+    }
+
+    pinResetOtps.delete(user.id);
+    const resetToken = crypto.randomBytes(24).toString('hex');
+    pinResetTokens.set(resetToken, {
+      userId: user.id,
+      expiresAt: Date.now() + 5 * 60 * 1000,
+    });
+    const token = sessionUser ? undefined : createSession(user.id);
+    res.json({ ok: true, resetToken, token });
+  });
+
+  app.post('/api/auth/biometric/preview', requireAuth, (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const enabled = Boolean(req.body?.enabled);
+    if (enabled) {
+      const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+      if (!isValidPin(pin)) {
+        res.status(400).json({ error: 'Enter your current PIN before enabling fingerprint unlock.' });
+        return;
+      }
+      const check = verifyUserPinWithLockout(user, pin);
+      if (check.ok === false) {
+        res.status(check.status).json({ error: check.error });
+        return;
+      }
+      user.biometricPreviewEnabled = true;
+      recordSecurityEvent(user.id, 'biometric_enrolled', 'biometric', 'success', 'Fingerprint unlock enabled');
+    } else {
+      user.biometricPreviewEnabled = false;
+      user.biometricCredentials = [];
+      recordSecurityEvent(user.id, 'biometric_removed', 'biometric', 'success', 'Fingerprint unlock disabled');
+    }
+    saveStore();
+    res.json({ snapshot: buildSnapshot(user) });
   });
 
   app.post('/api/auth/biometric/register/options', requireAuth, (req, res) => {
@@ -764,6 +1283,7 @@ async function startServer() {
         });
       }
       user.biometricCredentials = list;
+      recordSecurityEvent(user.id, 'biometric_enrolled', 'biometric', 'success', `Enrolled passkey (${deviceLabel})`);
       saveStore();
       res.json({ snapshot: buildSnapshot(user) });
     } catch {
@@ -858,12 +1378,16 @@ async function startServer() {
         res.status(401).json({ error: 'Biometric domain mismatch.' });
         return;
       }
-      if ((authData[32] & 0x01) === 0) {
-        res.status(401).json({ error: 'User presence check failed.' });
+      if ((authData[32] & 0x01) === 0 || (authData[32] & 0x04) === 0) {
+        recordSecurityEvent(user.id, 'login_failed', 'biometric', 'failure', 'Missing WebAuthn UP/UV biometric verification flags');
+        saveStore();
+        res.status(401).json({ error: 'User biometric verification (UP+UV) check failed.' });
         return;
       }
       const nextCounter = authData.readUInt32BE(33);
       if (cred.counter > 0 && nextCounter > 0 && nextCounter <= cred.counter) {
+        recordSecurityEvent(user.id, 'login_failed', 'biometric', 'blocked', 'Biometric replay counter rejected');
+        saveStore();
         res.status(401).json({ error: 'Biometric replay counter rejected.' });
         return;
       }
@@ -875,6 +1399,8 @@ async function startServer() {
         signature,
       );
       if (!validSig) {
+        recordSecurityEvent(user.id, 'login_failed', 'biometric', 'failure', 'Invalid biometric assertion signature');
+        saveStore();
         res.status(401).json({ error: 'Biometric cryptographic verification failed.' });
         return;
       }
@@ -882,6 +1408,8 @@ async function startServer() {
       cred.counter = nextCounter;
       user.failedPinAttempts = 0;
       user.pinLockedUntil = undefined;
+      user.pinLockoutTier = 0;
+      recordSecurityEvent(user.id, 'biometric_verified', 'biometric', 'success', `Verified FIDO2 passkey (${cred.deviceLabel})`);
       saveStore();
 
       const token = createSession(user.id);
@@ -895,12 +1423,14 @@ async function startServer() {
     const user = res.locals.user as StoredUser;
     const credId = req.params.credId;
     const list = user.biometricCredentials ?? [];
+    const removed = list.find((c) => c.id === credId);
     const next = list.filter((c) => c.id !== credId);
-    if (next.length === list.length) {
+    if (!removed) {
       res.status(404).json({ error: 'Biometric credential not found.' });
       return;
     }
     user.biometricCredentials = next;
+    recordSecurityEvent(user.id, 'biometric_removed', 'biometric', 'success', `Removed passkey (${removed.deviceLabel})`);
     saveStore();
     res.json({ snapshot: buildSnapshot(user) });
   });
@@ -916,6 +1446,16 @@ async function startServer() {
   app.get('/api/me', requireAuth, (_req, res) => {
     const user = res.locals.user as StoredUser;
     res.json(buildSnapshot(user));
+  });
+
+  app.get('/api/me/security-events', requireAuth, (_req, res) => {
+    const user = res.locals.user as StoredUser;
+    const events = store.securityEvents
+      .filter((e) => e.userId === user.id)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, 30)
+      .map(({ userId: _uid, ...rest }) => rest);
+    res.json({ events });
   });
 
   app.patch('/api/me/kyc', requireAuth, (req, res) => {
@@ -1888,6 +2428,440 @@ async function startServer() {
     store.recipients.splice(idx, 1);
     saveStore();
     res.json({ snapshot: buildSnapshot(user) });
+  });
+
+  // --- EMBEDDABLE PAYMENT GATEWAY API ---
+  app.get('/api/gateway/keys', requireAuth, (_req, res) => {
+    const user = res.locals.user as StoredUser;
+    const keys = store.merchantKeys
+      .filter((k) => k.ownerId === user.id && k.active)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((k) => ({
+        id: k.id,
+        label: k.label,
+        publicKey: k.publicKey,
+        secretKeyPrefix: k.secretKeyPrefix,
+        allowedOrigins: k.allowedOrigins,
+        webhookUrl: k.webhookUrl,
+        active: k.active,
+        createdAt: k.createdAt,
+      }));
+    res.json({ keys });
+  });
+
+  app.post('/api/gateway/keys', requireAuth, (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const label = sanitizeText(req.body?.label, 60) || `${user.name} Checkout`;
+    const rawOrigins: unknown[] = Array.isArray(req.body?.allowedOrigins)
+      ? req.body.allowedOrigins
+      : typeof req.body?.allowedOrigins === 'string'
+        ? req.body.allowedOrigins.split(/[\s,]+/)
+        : ['*'];
+    const allowedOrigins = rawOrigins
+      .map((o) => sanitizeText(o, 160))
+      .filter((o) => {
+        if (o === '*') return true;
+        try {
+          const parsed = new URL(o);
+          return parsed.protocol === 'https:' || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+        } catch {
+          return false;
+        }
+      })
+      .slice(0, 10);
+
+    if (allowedOrigins.length === 0) {
+      res.status(400).json({ error: 'Provide at least one valid origin URL (or * for sandbox testing).' });
+      return;
+    }
+
+    const webhookValidation = validateHttpsWebhookUrl(req.body?.webhookUrl);
+    if (webhookValidation.ok === false) {
+      res.status(400).json({ error: webhookValidation.error });
+      return;
+    }
+
+    const publicKey = `pk_anbarr_${crypto.randomBytes(12).toString('hex')}`;
+    const secretKey = `sk_anbarr_${crypto.randomBytes(24).toString('hex')}`;
+    const webhookSecret = `whsec_anbarr_${crypto.randomBytes(20).toString('hex')}`;
+
+    const record: StoredMerchantKey = {
+      id: newId('KEY'),
+      ownerId: user.id,
+      label,
+      publicKey,
+      secretKeyHash: hashSecretKey(secretKey),
+      secretKeyPrefix: secretKey.slice(0, 16) + '••••',
+      webhookSecret,
+      allowedOrigins,
+      webhookUrl: webhookValidation.url,
+      active: true,
+      createdAt: new Date().toISOString(),
+    };
+
+    store.merchantKeys.push(record);
+    recordSecurityEvent(user.id, 'gateway_key_created', 'gateway', 'success', `Created API key ${publicKey}`);
+    saveStore();
+
+    res.status(201).json({
+      key: {
+        id: record.id,
+        label: record.label,
+        publicKey: record.publicKey,
+        secretKeyPrefix: record.secretKeyPrefix,
+        allowedOrigins: record.allowedOrigins,
+        webhookUrl: record.webhookUrl,
+        active: record.active,
+        createdAt: record.createdAt,
+      },
+      secretKey,
+      webhookSecret,
+    });
+  });
+
+  app.delete('/api/gateway/keys/:id', requireAuth, (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const key = store.merchantKeys.find((k) => k.id === req.params.id && k.ownerId === user.id && k.active);
+    if (!key) {
+      res.status(404).json({ error: 'API key not found.' });
+      return;
+    }
+    key.active = false;
+    recordSecurityEvent(user.id, 'gateway_key_revoked', 'gateway', 'success', `Revoked API key ${key.publicKey}`);
+    saveStore();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/gateway/sessions', (req, res) => {
+    const amount = parsePositiveAmount(req.body?.amount, 10_000_000);
+    const title = sanitizeText(req.body?.title, 100);
+    const reference = sanitizeText(req.body?.reference, 64) || undefined;
+    const publicKeyInput = sanitizeText(req.body?.publicKey, 80);
+    const rawParentOrigin = sanitizeText(req.body?.parentOrigin, 160);
+    const returnUrlRaw = sanitizeText(req.body?.returnUrl, 240);
+
+    if (amount === null) {
+      res.status(400).json({ error: 'Enter a valid positive checkout amount (SLE).' });
+      return;
+    }
+    if (title.length < 2) {
+      res.status(400).json({ error: 'Checkout title is required (min 2 characters).' });
+      return;
+    }
+
+    const authHeader = req.headers.authorization;
+    const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '';
+
+    let key: StoredMerchantKey | undefined;
+    if (bearerToken.startsWith('sk_anbarr_')) {
+      key = store.merchantKeys.find((k) => k.active && verifySecretKey(bearerToken, k.secretKeyHash));
+      if (!key) {
+        res.status(401).json({ error: 'Invalid or revoked secret gateway key.' });
+        return;
+      }
+    } else if (publicKeyInput) {
+      key = store.merchantKeys.find((k) => k.active && k.publicKey === publicKeyInput);
+      if (!key) {
+        res.status(404).json({ error: 'Merchant publishable key not found or revoked.' });
+        return;
+      }
+      const sessionUser = getSessionUser(req);
+      const isKeyOwner = sessionUser && sessionUser.id === key.ownerId;
+      const reqOrigin = req.get('origin') || rawParentOrigin;
+      if (!isKeyOwner && !isOriginAllowed(reqOrigin, key.allowedOrigins)) {
+        res.status(403).json({ error: 'Origin is not permitted for this publishable gateway key.' });
+        return;
+      }
+    } else {
+      res.status(400).json({ error: 'Provide a publishable key or secret Bearer key.' });
+      return;
+    }
+
+    const merchant = store.users.find((u) => u.id === key.ownerId);
+    if (!merchant) {
+      res.status(404).json({ error: 'Merchant account not found.' });
+      return;
+    }
+
+    let safeReturnUrl: string | undefined;
+    if (returnUrlRaw) {
+      try {
+        const parsed = new URL(returnUrlRaw);
+        if (parsed.protocol === 'https:' || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+          safeReturnUrl = parsed.toString();
+        }
+      } catch {
+        // ignore invalid returnUrl
+      }
+    }
+
+    const verifiedParentOrigin =
+      rawParentOrigin && isOriginAllowed(rawParentOrigin, key.allowedOrigins)
+        ? rawParentOrigin
+        : undefined;
+
+    const now = Date.now();
+    const sessionRecord: StoredCheckoutSession = {
+      id: newId('CHK'),
+      merchantId: merchant.id,
+      merchantName: merchant.name,
+      merchantHandle: '@' + merchant.handle,
+      publicKey: key.publicKey,
+      amount,
+      title,
+      reference,
+      returnUrl: safeReturnUrl,
+      parentOrigin: verifiedParentOrigin,
+      allowedOrigins: key.allowedOrigins,
+      status: 'open',
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + 15 * 60 * 1000).toISOString(),
+    };
+
+    store.checkoutSessions.push(sessionRecord);
+    saveStore();
+    res.status(201).json({ session: sessionRecord });
+  });
+
+  app.get('/api/gateway/sessions/:sessionId', (req, res) => {
+    const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
+    const sessionRecord = store.checkoutSessions.find((s) => s.id === cleanId);
+    if (!sessionRecord) {
+      res.status(404).json({ error: 'Checkout session not found.' });
+      return;
+    }
+    if (sessionRecord.status === 'open' && Date.now() > Date.parse(sessionRecord.expiresAt)) {
+      sessionRecord.status = 'expired';
+      saveStore();
+    }
+    res.json({ session: sessionRecord });
+  });
+
+  app.post('/api/gateway/sessions/:sessionId/authorize', requireAuth, (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
+    const sessionRecord = store.checkoutSessions.find((s) => s.id === cleanId);
+    if (!sessionRecord) {
+      res.status(404).json({ error: 'Checkout session not found.' });
+      return;
+    }
+    if (sessionRecord.status !== 'open') {
+      res.status(400).json({ error: `Checkout session is already ${sessionRecord.status}.` });
+      return;
+    }
+    if (Date.now() > Date.parse(sessionRecord.expiresAt)) {
+      sessionRecord.status = 'expired';
+      saveStore();
+      res.status(400).json({ error: 'Checkout session expired.' });
+      return;
+    }
+
+    const method = req.body?.method === 'biometric' ? 'biometric' : 'pin';
+    if (method === 'pin') {
+      const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+      if (!isValidPin(pin)) {
+        res.status(400).json({ error: 'Enter a valid numeric PIN.' });
+        return;
+      }
+      const pinCheck = verifyUserPinWithLockout(user, pin);
+      if (pinCheck.ok === false) {
+        res.status(pinCheck.status).json({ error: pinCheck.error });
+        return;
+      }
+    } else {
+      const bioCheck = verifyGatewayBiometricAssertion(user, {
+        challengeId: sanitizeText(req.body?.challengeId, 64),
+        credentialId: sanitizeText(req.body?.credentialId, 512),
+        clientDataJSON: typeof req.body?.clientDataJSON === 'string' ? req.body.clientDataJSON : '',
+        authenticatorData: typeof req.body?.authenticatorData === 'string' ? req.body.authenticatorData : '',
+        signature: typeof req.body?.signature === 'string' ? req.body.signature : '',
+      });
+      if (bioCheck.ok === false) {
+        recordSecurityEvent(user.id, 'login_failed', 'biometric', 'failure', `Gateway SCA rejected: ${bioCheck.error}`);
+        saveStore();
+        res.status(401).json({ error: bioCheck.error });
+        return;
+      }
+    }
+
+    // Prune expired SCA authorizations
+    const now = Date.now();
+    for (const [key, entry] of scaAuthorizations.entries()) {
+      if (now > entry.expiresAt) scaAuthorizations.delete(key);
+    }
+
+    // PSD2 SCA Dynamic Linking: single-use token strictly bound to (userId, sessionId, amount)
+    const scaToken = `sca_${crypto.randomBytes(24).toString('hex')}`;
+    scaAuthorizations.set(scaToken, {
+      token: scaToken,
+      userId: user.id,
+      sessionId: sessionRecord.id,
+      amount: sessionRecord.amount,
+      method,
+      expiresAt: now + 120 * 1000,
+    });
+
+    recordSecurityEvent(
+      user.id,
+      'sca_authorized',
+      method,
+      'success',
+      `Dynamic-linked SCA issued for ${sessionRecord.id} (SLE ${sessionRecord.amount})`,
+    );
+    saveStore();
+    res.json({ scaToken, expiresInSeconds: 120 });
+  });
+
+  app.post('/api/gateway/sessions/:sessionId/pay', requireAuth, (req, res) => {
+    const payer = res.locals.user as StoredUser;
+    const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
+    const scaToken = sanitizeText(req.body?.scaToken, 128);
+
+    const sessionRecord = store.checkoutSessions.find((s) => s.id === cleanId);
+    if (!sessionRecord) {
+      res.status(404).json({ error: 'Checkout session not found.' });
+      return;
+    }
+    if (sessionRecord.status !== 'open') {
+      res.status(400).json({ error: `Checkout session is already ${sessionRecord.status}.` });
+      return;
+    }
+    if (Date.now() > Date.parse(sessionRecord.expiresAt)) {
+      sessionRecord.status = 'expired';
+      saveStore();
+      res.status(400).json({ error: 'Checkout session expired.' });
+      return;
+    }
+
+    const scaRecord = scaAuthorizations.get(scaToken);
+    scaAuthorizations.delete(scaToken); // Single-use enforcement
+    if (
+      !scaRecord ||
+      Date.now() > scaRecord.expiresAt ||
+      scaRecord.userId !== payer.id ||
+      scaRecord.sessionId !== sessionRecord.id ||
+      scaRecord.amount !== sessionRecord.amount
+    ) {
+      recordSecurityEvent(
+        payer.id,
+        'login_failed',
+        'gateway',
+        'blocked',
+        `Rejected gateway settlement for ${sessionRecord.id}: invalid or mismatched SCA token`,
+      );
+      saveStore();
+      res.status(403).json({ error: 'Strong Customer Authentication (PIN or fingerprint) is required before payment.' });
+      return;
+    }
+
+    if (sessionRecord.merchantId === payer.id) {
+      res.status(400).json({ error: 'Switch to a buyer account to pay your own merchant checkout.' });
+      return;
+    }
+    if (payer.balance < sessionRecord.amount) {
+      res.status(400).json({ error: 'Insufficient Anbarr Pay wallet balance.' });
+      return;
+    }
+
+    const merchant = store.users.find((u) => u.id === sessionRecord.merchantId);
+    if (!merchant) {
+      res.status(404).json({ error: 'Merchant wallet unavailable.' });
+      return;
+    }
+
+    const key = store.merchantKeys.find((k) => k.publicKey === sessionRecord.publicKey);
+    const nowIso = new Date().toISOString();
+
+    payer.balance = roundMoney(payer.balance - sessionRecord.amount);
+    merchant.balance = roundMoney(merchant.balance + sessionRecord.amount);
+
+    const payerTx: StoredTransaction = {
+      id: newId('TXN'),
+      userId: payer.id,
+      type: 'gateway_checkout',
+      status: 'completed',
+      amount: sessionRecord.amount,
+      fee: 0,
+      direction: 'debit',
+      channel: 'anbarr',
+      counterpartyName: merchant.name,
+      counterpartyHandle: '@' + merchant.handle,
+      note: `${sessionRecord.title}${sessionRecord.reference ? ` (${sessionRecord.reference})` : ''}`,
+      orderId: sessionRecord.id,
+      createdAt: nowIso,
+      balanceAfter: payer.balance,
+    };
+
+    const merchantTx: StoredTransaction = {
+      id: newId('TXN'),
+      userId: merchant.id,
+      type: 'gateway_checkout',
+      status: 'completed',
+      amount: sessionRecord.amount,
+      fee: 0,
+      direction: 'credit',
+      channel: 'anbarr',
+      counterpartyName: payer.name,
+      counterpartyHandle: '@' + payer.handle,
+      note: `Gateway checkout · ${sessionRecord.title}${sessionRecord.reference ? ` (${sessionRecord.reference})` : ''}`,
+      orderId: sessionRecord.id,
+      createdAt: nowIso,
+      balanceAfter: merchant.balance,
+    };
+
+    const signingSecret = key?.webhookSecret || sessionRecord.publicKey;
+    const proofPayload = {
+      sessionId: sessionRecord.id,
+      amount: sessionRecord.amount,
+      currency: 'SLE',
+      merchantHandle: sessionRecord.merchantHandle,
+      payerHandle: '@' + payer.handle,
+      transactionId: payerTx.id,
+      reference: sessionRecord.reference || null,
+      paidAt: nowIso,
+    };
+    const proofSignature = signGatewayPayload(proofPayload, signingSecret);
+
+    sessionRecord.status = 'paid';
+    sessionRecord.payerId = payer.id;
+    sessionRecord.payerHandle = '@' + payer.handle;
+    sessionRecord.transactionId = payerTx.id;
+    sessionRecord.proofSignature = proofSignature;
+    sessionRecord.paidAt = nowIso;
+
+    store.transactions.push(payerTx, merchantTx);
+    recordSecurityEvent(
+      payer.id,
+      'gateway_payment',
+      scaRecord.method,
+      'success',
+      `Settled ${sessionRecord.id} (SLE ${sessionRecord.amount}) to ${sessionRecord.merchantHandle}`,
+    );
+    saveStore();
+
+    // Non-blocking signed webhook dispatch if merchant configured HTTPS webhookUrl
+    if (key?.webhookUrl) {
+      const webhookBody = JSON.stringify({ event: 'payment.succeeded', data: proofPayload });
+      const webhookSig = signGatewayPayload({ event: 'payment.succeeded', data: proofPayload }, key.webhookSecret);
+      fetch(key.webhookUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Anbarr-Signature': `sha256=${webhookSig}`,
+        },
+        body: webhookBody,
+        signal: AbortSignal.timeout(4000),
+      }).catch(() => {
+        // Webhook failure does not reverse settled ledger transaction
+      });
+    }
+
+    res.status(201).json({
+      session: sessionRecord,
+      transaction: payerTx,
+      proofSignature,
+      snapshot: buildSnapshot(payer),
+    });
   });
 
   if (!IS_PROD) {

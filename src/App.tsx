@@ -3,8 +3,22 @@ import { Navbar } from './components/Navbar';
 import { BottomNav } from './components/BottomNav';
 import { Footer } from './components/Footer';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { LockScreen, LockScreenUser } from './components/lock/LockScreen';
 import { AuthEntryScreen } from './components/screens/AuthEntryScreen';
+import {
+  APP_LOCK_CONFIG,
+  BACKGROUND_LOCK_MS,
+  BackgroundLockOption,
+} from './config/appLockConfig';
 import { api, setAuthToken } from './lib/api';
+import {
+  clearRememberedProfile,
+  loadBackgroundLockSetting,
+  loadRememberedProfile,
+  RememberedUserProfile,
+  saveBackgroundLockSetting,
+  saveRememberedProfile,
+} from './lib/pinCrypto';
 import { LedgerTransaction, ScreenId, WorkspaceSnapshot } from './types';
 
 const OverviewScreen = lazy(() =>
@@ -22,6 +36,11 @@ const CardsScreen = lazy(() =>
 const ReceiptScreen = lazy(() =>
   import('./components/screens/ReceiptScreen').then((m) => ({ default: m.ReceiptScreen })),
 );
+const GatewayCheckoutScreen = lazy(() =>
+  import('./components/screens/GatewayCheckoutScreen').then((m) => ({
+    default: m.GatewayCheckoutScreen,
+  })),
+);
 
 const ScreenFallback: React.FC = () => (
   <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8 py-6 space-y-5">
@@ -38,16 +57,25 @@ interface ToastState {
   message: string;
 }
 
-const IDLE_LOCK_MS = 5 * 60 * 1000;
-const HIDDEN_LOCK_MS = 2 * 60 * 1000;
-
 export default function App() {
   const [currentScreen, setCurrentScreen] = useState<ScreenId>('overview');
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
+  const [rememberedProfile, setRememberedProfile] = useState<RememberedUserProfile | null>(() =>
+    loadRememberedProfile(),
+  );
+  const [pendingPinUser, setPendingPinUser] = useState<LockScreenUser | null>(null);
   const [isLocked, setIsLocked] = useState(false);
   const [securityOnboardingActive, setSecurityOnboardingActive] = useState(false);
+  const [backgroundLockOption, setBackgroundLockOption] = useState<BackgroundLockOption>(() =>
+    loadBackgroundLockSetting(),
+  );
+  const [isBackgroundHidden, setIsBackgroundHidden] = useState(false);
   const [selectedTx, setSelectedTx] = useState<LedgerTransaction | null>(null);
   const [pendingPayCode, setPendingPayCode] = useState<string | null>(null);
+  const [isGatewayMode, setIsGatewayMode] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('mode') === 'gateway';
+  });
   const [toast, setToast] = useState<ToastState | null>(null);
   const hiddenAtRef = useRef<number | null>(null);
 
@@ -62,12 +90,13 @@ export default function App() {
     document.documentElement.classList.toggle('dark', theme === 'dark');
     const metaTheme = document.querySelector('meta[name="theme-color"]');
     if (metaTheme) {
-      metaTheme.setAttribute('content', theme === 'dark' ? '#0A0D18' : '#1C2A6E');
+      metaTheme.setAttribute('content', theme === 'dark' ? '#0B0F14' : '#1C2A6E');
     }
   }, [theme]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    setIsGatewayMode(params.get('mode') === 'gateway');
     const payCode = params.get('pay');
     if (payCode) {
       setPendingPayCode(payCode);
@@ -75,28 +104,76 @@ export default function App() {
     }
   }, []);
 
-  // Auto-lock after 5 minutes of inactivity or 2 minutes backgrounded while authenticated
+  useEffect(() => {
+    if (snapshot || rememberedProfile) return;
+    try {
+      const legacyId = localStorage.getItem('anbarr_last_identifier')?.trim();
+      if (!legacyId) return;
+      api
+        .getUnlockProfile(legacyId)
+        .then((res) => {
+          if (res.found && res.profile) {
+            setRememberedProfile(res.profile);
+            saveRememberedProfile(res.profile);
+          }
+        })
+        .catch(() => {
+          // ignore network errors on boot
+        });
+    } catch {
+      // ignore storage errors
+    }
+  }, [snapshot, rememberedProfile]);
+
+  const syncRememberedUser = (snap: WorkspaceSnapshot) => {
+    if (!snap.user.hasPin) return;
+    const profile: RememberedUserProfile = {
+      id: snap.user.id,
+      name: snap.user.name,
+      handle: snap.user.handle,
+      phone: snap.user.phone || undefined,
+      biometricsEnabled: snap.user.biometricsEnabled,
+    };
+    setRememberedProfile(profile);
+    saveRememberedProfile(profile);
+  };
+
+  const handleChangeBackgroundLockOption = (next: BackgroundLockOption) => {
+    setBackgroundLockOption(next);
+    saveBackgroundLockSetting(next);
+  };
+
+  // Auto-lock on background visibility timeout or 5-minute inactivity; mask balances immediately when hidden
   useEffect(() => {
     if (!snapshot || isLocked || securityOnboardingActive || !snapshot.user.hasPin) {
+      setIsBackgroundHidden(false);
       return;
     }
 
+    const bgDelayMs = BACKGROUND_LOCK_MS[backgroundLockOption];
+
     let idleTimer = window.setTimeout(() => {
       setIsLocked(true);
-    }, IDLE_LOCK_MS);
+    }, APP_LOCK_CONFIG.inactivityTimeoutMs);
 
     const resetIdleTimer = () => {
       window.clearTimeout(idleTimer);
       idleTimer = window.setTimeout(() => {
         setIsLocked(true);
-      }, IDLE_LOCK_MS);
+      }, APP_LOCK_CONFIG.inactivityTimeoutMs);
     };
 
     const handleVisibility = () => {
       if (document.visibilityState === 'hidden') {
-        hiddenAtRef.current = Date.now();
+        setIsBackgroundHidden(true);
+        if (bgDelayMs === 0) {
+          setIsLocked(true);
+        } else {
+          hiddenAtRef.current = Date.now();
+        }
       } else if (document.visibilityState === 'visible') {
-        if (hiddenAtRef.current && Date.now() - hiddenAtRef.current >= HIDDEN_LOCK_MS) {
+        setIsBackgroundHidden(false);
+        if (hiddenAtRef.current && Date.now() - hiddenAtRef.current >= bgDelayMs) {
           setIsLocked(true);
         }
         hiddenAtRef.current = null;
@@ -104,16 +181,30 @@ export default function App() {
       }
     };
 
+    const handleWindowBlur = () => {
+      setIsBackgroundHidden(true);
+    };
+
+    const handleWindowFocus = () => {
+      if (document.visibilityState === 'visible') {
+        setIsBackgroundHidden(false);
+      }
+    };
+
     const events: Array<keyof WindowEventMap> = ['pointerdown', 'keydown', 'scroll'];
     events.forEach((ev) => window.addEventListener(ev, resetIdleTimer, { passive: true }));
     document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('blur', handleWindowBlur);
+    window.addEventListener('focus', handleWindowFocus);
 
     return () => {
       window.clearTimeout(idleTimer);
       events.forEach((ev) => window.removeEventListener(ev, resetIdleTimer));
       document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('focus', handleWindowFocus);
     };
-  }, [snapshot, isLocked, securityOnboardingActive]);
+  }, [snapshot, isLocked, securityOnboardingActive, backgroundLockOption]);
 
   const showToast = (message: string) => {
     const id = Date.now();
@@ -130,36 +221,44 @@ export default function App() {
 
   const handleAuthSuccess = (nextSnapshot: WorkspaceSnapshot) => {
     setSnapshot(nextSnapshot);
+    setPendingPinUser(null);
     setIsLocked(false);
     if (!nextSnapshot.user.hasPin) {
       setSecurityOnboardingActive(true);
     } else {
+      syncRememberedUser(nextSnapshot);
       setSecurityOnboardingActive(false);
       showToast(`Signed in as ${nextSnapshot.user.handle}`);
     }
   };
 
-  const handleUnlockSuccess = (nextSnapshot: WorkspaceSnapshot) => {
-    setSnapshot(nextSnapshot);
+  const handleUnlockSuccess = (nextSnapshot?: WorkspaceSnapshot) => {
+    if (nextSnapshot) {
+      setSnapshot(nextSnapshot);
+      syncRememberedUser(nextSnapshot);
+    }
+    setPendingPinUser(null);
     setIsLocked(false);
-    showToast('Wallet unlocked');
+    setIsBackgroundHidden(false);
   };
 
   const handleSecurityComplete = (nextSnapshot: WorkspaceSnapshot) => {
     setSnapshot(nextSnapshot);
+    syncRememberedUser(nextSnapshot);
+    setPendingPinUser(null);
     setSecurityOnboardingActive(false);
     setIsLocked(false);
-    showToast('Wallet secured & unlocked');
+    showToast('PIN saved');
   };
 
   const handleSnapshotUpdate = (nextSnapshot: WorkspaceSnapshot, msg?: string) => {
     setSnapshot(nextSnapshot);
+    syncRememberedUser(nextSnapshot);
     if (msg) showToast(msg);
   };
 
   const handleLockWallet = () => {
     setIsLocked(true);
-    showToast('Wallet locked');
   };
 
   const handleLogout = async () => {
@@ -169,12 +268,14 @@ export default function App() {
       // ignore logout error
     }
     setAuthToken(null);
+    clearRememberedProfile();
+    setRememberedProfile(null);
+    setPendingPinUser(null);
     setSnapshot(null);
     setIsLocked(false);
     setSecurityOnboardingActive(false);
     setSelectedTx(null);
     handleNavigate('overview');
-    showToast('Signed out');
   };
 
   const clearPayCode = () => {
@@ -184,99 +285,162 @@ export default function App() {
     window.history.replaceState({}, '', url.toString());
   };
 
-  const showPrecedingAuth =
-    !snapshot || isLocked || !snapshot.user.hasPin || securityOnboardingActive;
+  if (isGatewayMode) {
+    return (
+      <Suspense fallback={<ScreenFallback />}>
+        <GatewayCheckoutScreen />
+      </Suspense>
+    );
+  }
+
+  // First-time PIN setup, returning-user cold open, or locked session: dashboard is not mounted in DOM.
+  if (snapshot && (isLocked || !snapshot.user.hasPin || securityOnboardingActive)) {
+    const mode =
+      !snapshot.user.hasPin || securityOnboardingActive ? 'setup-create' : 'unlock';
+
+    return (
+      <LockScreen
+        user={snapshot.user}
+        initialMode={mode}
+        hasActiveSession
+        onUnlockSuccess={handleUnlockSuccess}
+        onSetupSuccess={handleSecurityComplete}
+        onRequireFullLogin={handleLogout}
+      />
+    );
+  }
+
+  if (!snapshot && (rememberedProfile || pendingPinUser)) {
+    const lockTarget = rememberedProfile ?? pendingPinUser!;
+    return (
+      <LockScreen
+        user={lockTarget}
+        initialMode="unlock"
+        hasActiveSession={false}
+        onUnlockSuccess={handleUnlockSuccess}
+        onSetupSuccess={handleSecurityComplete}
+        onRequireFullLogin={handleLogout}
+      />
+    );
+  }
+
+  if (!snapshot) {
+    return (
+      <div className="min-h-screen flex flex-col bg-surface text-ink antialiased transition-colors">
+        <OfflineIndicator />
+        <AuthEntryScreen
+          theme={theme}
+          onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+          pendingPayCode={pendingPayCode}
+          lockedUser={null}
+          onboardingUser={null}
+          onAuthSuccess={handleAuthSuccess}
+          onUnlockSuccess={handleUnlockSuccess}
+          onSecurityComplete={handleSecurityComplete}
+          onSwitchAccount={handleLogout}
+          onStartPinUnlock={(cleanId) => {
+            const label = cleanId.replace(/^@+/, '').split(/[._\s@]/)[0] || cleanId;
+            setPendingPinUser({
+              id: `pending_${cleanId.toLowerCase()}`,
+              name: label.charAt(0).toUpperCase() + label.slice(1),
+              handle: cleanId.startsWith('@') || cleanId.includes('@') ? cleanId : `@${cleanId}`,
+              biometricsEnabled: false,
+            });
+          }}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen flex flex-col bg-surface text-ink antialiased transition-colors">
       <OfflineIndicator />
 
-      {showPrecedingAuth ? (
-        <AuthEntryScreen
-          theme={theme}
-          onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
-          pendingPayCode={pendingPayCode}
-          lockedUser={snapshot && isLocked && snapshot.user.hasPin ? snapshot.user : null}
-          onboardingUser={
-            snapshot && (!snapshot.user.hasPin || securityOnboardingActive) ? snapshot.user : null
-          }
-          onAuthSuccess={handleAuthSuccess}
-          onUnlockSuccess={handleUnlockSuccess}
-          onSecurityComplete={handleSecurityComplete}
-          onSwitchAccount={handleLogout}
-        />
-      ) : (
-        <div className="min-h-screen flex flex-col pb-20 md:pb-0">
-          <Navbar
-            currentScreen={currentScreen}
-            isAuthenticated={Boolean(snapshot)}
-            theme={theme}
-            onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
-            onNavigate={handleNavigate}
-            onPrimaryCta={() => handleNavigate('send')}
-          />
-
-          <main className="flex-1">
-            <Suspense fallback={<ScreenFallback />}>
-              {currentScreen === 'overview' && (
-                <OverviewScreen
-                  snapshot={snapshot}
-                  theme={theme}
-                  onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
-                  onAuthSuccess={handleAuthSuccess}
-                  onSnapshotUpdate={handleSnapshotUpdate}
-                  onLockWallet={handleLockWallet}
-                  onLogout={handleLogout}
-                  onNavigate={handleNavigate}
-                  onSelectTransaction={(tx) => setSelectedTx(tx)}
-                />
-              )}
-
-              {currentScreen === 'services' && (
-                <ServicesScreen
-                  snapshot={snapshot}
-                  pendingPayCode={pendingPayCode}
-                  onClearPayCode={clearPayCode}
-                  onAuthSuccess={handleAuthSuccess}
-                  onSnapshotUpdate={handleSnapshotUpdate}
-                  onNavigate={handleNavigate}
-                  onSelectTransaction={(tx) => setSelectedTx(tx)}
-                />
-              )}
-
-              {currentScreen === 'send' && (
-                <SendPaymentScreen
-                  snapshot={snapshot}
-                  onAuthSuccess={handleAuthSuccess}
-                  onSnapshotUpdate={handleSnapshotUpdate}
-                  onNavigate={handleNavigate}
-                  onSelectTransaction={(tx) => setSelectedTx(tx)}
-                />
-              )}
-
-              {currentScreen === 'cards' && (
-                <CardsScreen
-                  snapshot={snapshot}
-                  onAuthSuccess={handleAuthSuccess}
-                  onSnapshotUpdate={handleSnapshotUpdate}
-                />
-              )}
-
-              {currentScreen === 'receipt' && (
-                <ReceiptScreen
-                  transaction={selectedTx}
-                  accountName={snapshot.user.name}
-                  accountHandle={snapshot.user.handle}
-                  onNavigate={handleNavigate}
-                />
-              )}
-            </Suspense>
-          </main>
-
-          <Footer onNavigate={handleNavigate} />
-          <BottomNav currentScreen={currentScreen} onNavigate={handleNavigate} />
+      {/* App switcher privacy shield when window loses focus or tab hides */}
+      {isBackgroundHidden && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 z-50 bg-surface/95 backdrop-blur-xl flex items-center justify-center"
+        >
+          <div className="w-12 h-12 rounded-2xl bg-primary flex items-center justify-center">
+            <img src="/icon.svg" alt="" className="w-7 h-7" />
+          </div>
         </div>
       )}
+
+      <div className="min-h-screen flex flex-col pb-20 md:pb-0">
+        <Navbar
+          currentScreen={currentScreen}
+          isAuthenticated={Boolean(snapshot)}
+          theme={theme}
+          onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+          onNavigate={handleNavigate}
+          onPrimaryCta={() => handleNavigate('send')}
+        />
+
+        <main className="flex-1">
+          <Suspense fallback={<ScreenFallback />}>
+            {currentScreen === 'overview' && (
+              <OverviewScreen
+                snapshot={snapshot}
+                theme={theme}
+                backgroundLockOption={backgroundLockOption}
+                isAppSwitcherHidden={isBackgroundHidden}
+                onChangeBackgroundLockOption={handleChangeBackgroundLockOption}
+                onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+                onAuthSuccess={handleAuthSuccess}
+                onSnapshotUpdate={handleSnapshotUpdate}
+                onLockWallet={handleLockWallet}
+                onLogout={handleLogout}
+                onNavigate={handleNavigate}
+                onSelectTransaction={(tx) => setSelectedTx(tx)}
+              />
+            )}
+
+            {currentScreen === 'services' && (
+              <ServicesScreen
+                snapshot={snapshot}
+                pendingPayCode={pendingPayCode}
+                onClearPayCode={clearPayCode}
+                onAuthSuccess={handleAuthSuccess}
+                onSnapshotUpdate={handleSnapshotUpdate}
+                onNavigate={handleNavigate}
+                onSelectTransaction={(tx) => setSelectedTx(tx)}
+              />
+            )}
+
+            {currentScreen === 'send' && (
+              <SendPaymentScreen
+                snapshot={snapshot}
+                onAuthSuccess={handleAuthSuccess}
+                onSnapshotUpdate={handleSnapshotUpdate}
+                onNavigate={handleNavigate}
+                onSelectTransaction={(tx) => setSelectedTx(tx)}
+              />
+            )}
+
+            {currentScreen === 'cards' && (
+              <CardsScreen
+                snapshot={snapshot}
+                onAuthSuccess={handleAuthSuccess}
+                onSnapshotUpdate={handleSnapshotUpdate}
+              />
+            )}
+
+            {currentScreen === 'receipt' && (
+              <ReceiptScreen
+                transaction={selectedTx}
+                accountName={snapshot.user.name}
+                accountHandle={snapshot.user.handle}
+                onNavigate={handleNavigate}
+              />
+            )}
+          </Suspense>
+        </main>
+
+        <Footer onNavigate={handleNavigate} />
+        <BottomNav currentScreen={currentScreen} onNavigate={handleNavigate} />
+      </div>
 
       {toast && (
         <div

@@ -1,5 +1,11 @@
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  APP_LOCK_CONFIG,
+  BACKGROUND_LOCK_LABELS,
+  BackgroundLockOption,
+} from '../../config/appLockConfig';
 import { AuthGate } from '../AuthGate';
+import { LockScreen } from '../lock/LockScreen';
 import { PinPad } from '../PinPad';
 import { PWAInstallButton } from '../PWAInstallButton';
 import type { WalletModalType } from '../modals/WalletActionModal';
@@ -10,8 +16,9 @@ import {
   formatSLE,
   txTypeLabel,
 } from '../../lib/api';
-import { enrollDeviceBiometric, isPlatformBiometricsSupported } from '../../lib/webauthn';
-import { LedgerTransaction, ScreenId, WorkspaceSnapshot } from '../../types';
+import { registerBiometricCredential } from '../../lib/biometrics';
+import { isPlatformBiometricsSupported } from '../../lib/webauthn';
+import { LedgerTransaction, ScreenId, SecurityAuditEvent, WorkspaceSnapshot } from '../../types';
 
 const WalletActionModal = lazy(() =>
   import('../modals/WalletActionModal').then((m) => ({ default: m.WalletActionModal })),
@@ -20,6 +27,9 @@ const WalletActionModal = lazy(() =>
 interface OverviewScreenProps {
   snapshot: WorkspaceSnapshot | null;
   theme: 'light' | 'dark';
+  backgroundLockOption: BackgroundLockOption;
+  isAppSwitcherHidden?: boolean;
+  onChangeBackgroundLockOption: (option: BackgroundLockOption) => void;
   onToggleTheme: () => void;
   onAuthSuccess: (snapshot: WorkspaceSnapshot) => void;
   onSnapshotUpdate: (snapshot: WorkspaceSnapshot, toast?: string) => void;
@@ -57,12 +67,17 @@ function txIconName(tx: LedgerTransaction): string {
       return 'south_west';
     case 'transfer_out':
       return 'arrow_outward';
+    case 'gateway_checkout':
+      return 'storefront';
   }
 }
 
 export const OverviewScreen: React.FC<OverviewScreenProps> = ({
   snapshot,
   theme,
+  backgroundLockOption,
+  isAppSwitcherHidden = false,
+  onChangeBackgroundLockOption,
   onToggleTheme,
   onAuthSuccess,
   onSnapshotUpdate,
@@ -99,22 +114,29 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
   const [savingKyc, setSavingKyc] = useState(false);
   const [kycError, setKycError] = useState<string | null>(null);
 
-  // App security (6-digit PIN & biometrics)
+  // App security (PIN, fingerprint toggle, and auto-lock settings)
   const [biometricsSupported, setBiometricsSupported] = useState(false);
   const [enrollingBio, setEnrollingBio] = useState(false);
   const [removingBioId, setRemovingBioId] = useState<string | null>(null);
   const [bioError, setBioError] = useState<string | null>(null);
-  const [showPinModal, setShowPinModal] = useState(false);
-  const [pinStep, setPinStep] = useState<'current' | 'new' | 'confirm'>('current');
-  const [currentPinInput, setCurrentPinInput] = useState('');
-  const [newPinInput, setNewPinInput] = useState('');
-  const [confirmPinInput, setConfirmPinInput] = useState('');
-  const [pinModalError, setPinModalError] = useState<string | null>(null);
+  const [showChangePinFlow, setShowChangePinFlow] = useState(false);
+  const [showBioPinGate, setShowBioPinGate] = useState(false);
+  const [bioGatePin, setBioGatePin] = useState('');
+  const [bioGateError, setBioGateError] = useState<string | null>(null);
   const [savingPin, setSavingPin] = useState(false);
+  const [securityEvents, setSecurityEvents] = useState<SecurityAuditEvent[]>([]);
 
   useEffect(() => {
     isPlatformBiometricsSupported().then(setBiometricsSupported);
   }, []);
+
+  useEffect(() => {
+    if (!snapshot || !showAccountSheet) return;
+    api
+      .getSecurityEvents()
+      .then((res) => setSecurityEvents(res.events))
+      .catch(() => setSecurityEvents([]));
+  }, [snapshot, showAccountSheet]);
 
   const fetchTransactionsPage = useCallback(
     async (offset: number, append: boolean) => {
@@ -226,16 +248,53 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
     }
   };
 
-  const handleEnrollBiometric = async () => {
+  const handleToggleFingerprint = async () => {
     if (!snapshot) return;
     setBioError(null);
-    setEnrollingBio(true);
+    if (snapshot.user.biometricsEnabled) {
+      setEnrollingBio(true);
+      try {
+        const res = await api.setPreviewBiometricEnabled({ enabled: false });
+        onSnapshotUpdate(res.snapshot, 'Fingerprint unlock disabled');
+      } catch (err) {
+        setBioError(err instanceof Error ? err.message : 'Unable to disable fingerprint unlock.');
+      } finally {
+        setEnrollingBio(false);
+      }
+      return;
+    }
+
+    // Require current PIN before enabling fingerprint unlock
+    setBioGatePin('');
+    setBioGateError(null);
+    setShowBioPinGate(true);
+  };
+
+  const handleConfirmBioEnableWithPin = async (pin: string) => {
+    if (!snapshot) return;
+    setBioGateError(null);
+    setSavingPin(true);
     try {
-      const next = await enrollDeviceBiometric();
-      onSnapshotUpdate(next, 'Fingerprint unlock enabled for this device');
+      await api.verifyPin(pin);
+      setShowBioPinGate(false);
+      setEnrollingBio(true);
+      const reg = await registerBiometricCredential();
+      if (reg.snapshot) {
+        onSnapshotUpdate(reg.snapshot, 'Unlock with fingerprint enabled');
+      } else {
+        const previewRes = await api.setPreviewBiometricEnabled({ enabled: true, pin });
+        onSnapshotUpdate(previewRes.snapshot, 'Unlock with fingerprint enabled (Preview Mode)');
+      }
     } catch (err) {
-      setBioError(err instanceof Error ? err.message : 'Unable to enable biometrics.');
+      const msg = err instanceof Error ? err.message : 'Unable to enable fingerprint unlock.';
+      if (showBioPinGate) {
+        setBioGatePin('');
+        setBioGateError(msg);
+      } else {
+        setBioError(msg);
+      }
     } finally {
+      setSavingPin(false);
       setEnrollingBio(false);
     }
   };
@@ -256,41 +315,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
 
   const openChangePinModal = () => {
     setShowAccountSheet(false);
-    setPinStep(snapshot?.user.hasPin ? 'current' : 'new');
-    setCurrentPinInput('');
-    setNewPinInput('');
-    setConfirmPinInput('');
-    setPinModalError(null);
-    setShowPinModal(true);
-  };
-
-  const handleConfirmPinUpdate = async (confirmPin: string) => {
-    if (!snapshot) return;
-    if (confirmPin !== newPinInput) {
-      setConfirmPinInput('');
-      setPinModalError('New 6-digit PINs did not match.');
-      return;
-    }
-    setPinModalError(null);
-    setSavingPin(true);
-    try {
-      const res = await api.setPin({
-        pin: confirmPin,
-        currentPin: snapshot.user.hasPin ? currentPinInput : undefined,
-      });
-      setShowPinModal(false);
-      onSnapshotUpdate(res.snapshot, '6-digit PIN updated');
-    } catch (err) {
-      setConfirmPinInput('');
-      setPinModalError(err instanceof Error ? err.message : 'Unable to update PIN.');
-      if (snapshot.user.hasPin) {
-        setPinStep('current');
-        setCurrentPinInput('');
-        setNewPinInput('');
-      }
-    } finally {
-      setSavingPin(false);
-    }
+    setShowChangePinFlow(true);
   };
 
   if (!snapshot) {
@@ -457,8 +482,12 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                   </button>
                 </div>
 
-                <div className="font-display text-3xl sm:text-4xl font-bold tracking-tight tabular-nums">
-                  {balanceHidden
+                <div
+                  className={`font-display text-3xl sm:text-4xl font-bold tracking-tight tabular-nums transition-all ${
+                    isAppSwitcherHidden ? 'blur-md select-none' : ''
+                  }`}
+                >
+                  {balanceHidden || isAppSwitcherHidden
                     ? 'SLE ••••••'
                     : heroSlide === 0
                       ? formatSLE(user.balance)
@@ -876,20 +905,24 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
             </dl>
 
             {/* App Security Section */}
-            <div className="pt-3 border-t border-border space-y-3">
-              <h3 className="text-xs font-semibold text-ink-subtle uppercase tracking-wider">
+            <div className="pt-4 border-t border-border space-y-4">
+              <h3 className="text-xs font-semibold text-ink-subtle">
                 App Security
               </h3>
 
               {bioError && (
-                <div className="p-3 rounded-xl bg-danger-soft text-danger text-xs font-medium">
-                  {bioError}
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl bg-danger-soft text-danger text-xs font-medium flex items-center gap-2"
+                >
+                  <span className="material-symbols-outlined text-[16px] shrink-0">error</span>
+                  <span>{bioError}</span>
                 </div>
               )}
 
               <div className="flex items-center justify-between gap-3 py-1">
                 <div>
-                  <div className="text-sm font-semibold text-ink">6-Digit Vault PIN</div>
+                  <div className="text-sm font-semibold text-ink">{APP_LOCK_CONFIG.pinLength}-Digit Vault PIN</div>
                   <div className="text-xs text-ink-muted">
                     {user.hasPin ? 'Active for app unlock and sign-in' : 'Not configured yet'}
                   </div>
@@ -906,29 +939,57 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
               <div className="space-y-2.5 pt-1">
                 <div className="flex items-center justify-between gap-3">
                   <div>
-                    <div className="text-sm font-semibold text-ink">Fingerprint / Biometrics</div>
+                    <div className="text-sm font-semibold text-ink">Unlock with fingerprint</div>
                     <div className="text-xs text-ink-muted">
-                      {user.biometricsEnabled
-                        ? `${user.biometricDevices.length} device passkey linked`
-                        : biometricsSupported
-                          ? 'Link this device sensor for 1-tap unlock'
-                          : 'Hardware sensor unavailable in this window'}
+                      {!biometricsSupported
+                        ? 'Platform biometrics unavailable on this device'
+                        : user.biometricsEnabled
+                          ? 'Requires PIN verification before turning on'
+                          : 'Enter your PIN to enable fingerprint unlock'}
                     </div>
                   </div>
                   {biometricsSupported && (
                     <button
                       type="button"
+                      role="switch"
+                      aria-checked={user.biometricsEnabled}
+                      aria-label="Unlock with fingerprint"
                       disabled={enrollingBio}
-                      onClick={handleEnrollBiometric}
-                      className="h-9 px-3.5 rounded-xl bg-primary-soft text-primary hover:bg-primary/15 text-xs font-semibold cursor-pointer whitespace-nowrap disabled:opacity-50"
+                      onClick={handleToggleFingerprint}
+                      className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50 ${
+                        user.biometricsEnabled ? 'bg-primary' : 'bg-border-strong'
+                      }`}
                     >
-                      {enrollingBio ? 'Scanning...' : 'Add Device'}
+                      <span
+                        className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
+                          user.biometricsEnabled ? 'translate-x-6' : 'translate-x-1'
+                        }`}
+                      />
                     </button>
                   )}
                 </div>
 
+                <div className="flex items-center justify-between gap-3 pt-1">
+                  <div>
+                    <div className="text-sm font-semibold text-ink">Lock in background</div>
+                    <div className="text-xs text-ink-muted">Auto-lock delay when app is hidden</div>
+                  </div>
+                  <select
+                    aria-label="Lock in background"
+                    value={backgroundLockOption}
+                    onChange={(e) => onChangeBackgroundLockOption(e.target.value as BackgroundLockOption)}
+                    className="h-9 px-3 rounded-xl border border-border bg-surface text-xs font-semibold text-ink focus:outline-none focus:border-primary cursor-pointer"
+                  >
+                    {(Object.keys(BACKGROUND_LOCK_LABELS) as BackgroundLockOption[]).map((opt) => (
+                      <option key={opt} value={opt}>
+                        {BACKGROUND_LOCK_LABELS[opt]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
                 {user.biometricDevices.length > 0 && (
-                  <div className="divide-y divide-border rounded-2xl border border-border bg-surface px-3">
+                  <div className="divide-y divide-border border-t border-border">
                     {user.biometricDevices.map((dev) => (
                       <div key={dev.id} className="py-2.5 flex items-center justify-between gap-3">
                         <div className="flex items-center gap-2.5 min-w-0">
@@ -954,6 +1015,39 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                         </button>
                       </div>
                     ))}
+                  </div>
+                )}
+
+                {securityEvents.length > 0 && (
+                  <div className="pt-2 space-y-1.5">
+                    <div className="text-xs font-semibold text-ink-muted">
+                      Recent Security Events
+                    </div>
+                    <div className="max-h-36 overflow-y-auto divide-y divide-border border-t border-border">
+                      {securityEvents.slice(0, 8).map((ev) => (
+                        <div key={ev.id} className="py-2 flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-semibold text-ink truncate">
+                              {ev.detail}
+                            </div>
+                            <div className="text-[10px] text-ink-subtle">
+                              {ev.method} · {formatShortDate(ev.createdAt)}
+                            </div>
+                          </div>
+                          <span
+                            className={`text-[10px] font-semibold shrink-0 ${
+                              ev.outcome === 'success'
+                                ? 'text-success'
+                                : ev.outcome === 'blocked'
+                                  ? 'text-danger'
+                                  : 'text-warning'
+                            }`}
+                          >
+                            {ev.outcome}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
               </div>
@@ -1011,8 +1105,26 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
         </div>
       )}
 
-      {/* Modal: Change 6-Digit PIN */}
-      {showPinModal && (
+      {/* Full-screen Change PIN Flow */}
+      {showChangePinFlow && (
+        <LockScreen
+          user={user}
+          initialMode={user.hasPin ? 'change-current' : 'setup-create'}
+          onUnlockSuccess={() => setShowChangePinFlow(false)}
+          onSetupSuccess={(nextSnap) => {
+            setShowChangePinFlow(false);
+            onSnapshotUpdate(nextSnap, 'PIN updated');
+          }}
+          onRequireFullLogin={() => {
+            setShowChangePinFlow(false);
+            onLogout();
+          }}
+          onCancelChange={() => setShowChangePinFlow(false)}
+        />
+      )}
+
+      {/* Modal: Verify PIN before turning on Unlock with fingerprint */}
+      {showBioPinGate && (
         <div
           className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
           role="dialog"
@@ -1021,75 +1133,37 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
           <div className="w-full max-w-md bg-surface-card border border-border rounded-t-3xl sm:rounded-3xl p-6 shadow-2xl space-y-5">
             <div className="flex items-center justify-between pb-3 border-b border-border">
               <h2 className="font-display text-lg font-bold text-ink">
-                {pinStep === 'current'
-                  ? 'Verify Current PIN'
-                  : pinStep === 'new'
-                    ? 'Enter New 6-Digit PIN'
-                    : 'Confirm New PIN'}
+                Confirm PIN for Fingerprint
               </h2>
               <button
                 type="button"
                 aria-label="Close"
-                onClick={() => setShowPinModal(false)}
+                onClick={() => setShowBioPinGate(false)}
                 className="w-9 h-9 rounded-full flex items-center justify-center text-ink-subtle hover:bg-surface-muted cursor-pointer"
               >
                 <span className="material-symbols-outlined text-[18px]">close</span>
               </button>
             </div>
 
-            {pinModalError && (
+            {bioGateError && (
               <div className="p-3 rounded-xl bg-danger-soft text-danger text-xs font-medium">
-                {pinModalError}
+                {bioGateError}
               </div>
             )}
 
-            {pinStep === 'current' && (
-              <PinPad
-                value={currentPinInput}
-                onChange={setCurrentPinInput}
-                onComplete={async (pin) => {
-                  setPinModalError(null);
-                  setSavingPin(true);
-                  try {
-                    await api.verifyPin(pin);
-                    setPinStep('new');
-                  } catch (err) {
-                    setCurrentPinInput('');
-                    setPinModalError(err instanceof Error ? err.message : 'Incorrect 6-digit PIN.');
-                  } finally {
-                    setSavingPin(false);
-                  }
-                }}
-                disabled={savingPin}
-                error={Boolean(pinModalError)}
-                label={savingPin ? 'Verifying...' : 'Enter your current 6-digit PIN'}
-              />
-            )}
-
-            {pinStep === 'new' && (
-              <PinPad
-                value={newPinInput}
-                onChange={setNewPinInput}
-                onComplete={() => {
-                  setPinModalError(null);
-                  setConfirmPinInput('');
-                  setPinStep('confirm');
-                }}
-                disabled={savingPin}
-                label="Choose your new 6-digit PIN"
-              />
-            )}
-
-            {pinStep === 'confirm' && (
-              <PinPad
-                value={confirmPinInput}
-                onChange={setConfirmPinInput}
-                onComplete={handleConfirmPinUpdate}
-                disabled={savingPin}
-                error={Boolean(pinModalError)}
-                label={savingPin ? 'Updating PIN...' : 'Re-enter your new 6-digit PIN'}
-              />
-            )}
+            <PinPad
+              value={bioGatePin}
+              onChange={setBioGatePin}
+              onComplete={handleConfirmBioEnableWithPin}
+              length={APP_LOCK_CONFIG.pinLength}
+              disabled={savingPin}
+              error={Boolean(bioGateError)}
+              label={
+                savingPin
+                  ? 'Verifying...'
+                  : `Enter your ${APP_LOCK_CONFIG.pinLength}-digit PIN to enable fingerprint unlock`
+              }
+            />
           </div>
         </div>
       )}

@@ -1,12 +1,15 @@
 import type {
   AccountRole,
   DirectoryUser,
+  GatewayCheckoutSession,
   LedgerTransaction,
   MarketplaceListing,
   MarketplaceOrder,
+  MerchantGatewayKey,
   PaymentChannel,
   PaymentRequest,
   SavedMeter,
+  SecurityAuditEvent,
   TransactionType,
   VirtualCard,
   WorkspaceSnapshot,
@@ -61,6 +64,18 @@ export const api = {
     });
   },
 
+  getUnlockProfile(identifier: string) {
+    return request<{
+      found: boolean;
+      profile?: {
+        id: string;
+        name: string;
+        handle: string;
+        biometricsEnabled: boolean;
+      };
+    }>(`/api/auth/unlock-profile?identifier=${encodeURIComponent(identifier)}`);
+  },
+
   loginWithPin(payload: { identifier: string; pin: string }) {
     return request<{ token: string; snapshot: WorkspaceSnapshot }>('/api/auth/login-pin', {
       method: 'POST',
@@ -68,7 +83,7 @@ export const api = {
     });
   },
 
-  setPin(payload: { pin: string; currentPin?: string; password?: string }) {
+  setPin(payload: { pin: string; currentPin?: string; password?: string; resetToken?: string }) {
     return request<{ snapshot: WorkspaceSnapshot }>('/api/auth/pin', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -79,6 +94,31 @@ export const api = {
     return request<{ ok: boolean; snapshot: WorkspaceSnapshot }>('/api/auth/verify-pin', {
       method: 'POST',
       body: JSON.stringify({ pin }),
+    });
+  },
+
+  requestPinResetOtp(payload: { channel: 'email' | 'phone'; identifier?: string }) {
+    return request<{
+      ok: boolean;
+      destinationMasked: string;
+      sandboxCode?: string;
+    }>('/api/auth/pin-reset/request-otp', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  verifyPinReset(payload: { otp: string; password: string; identifier?: string }) {
+    return request<{ ok: boolean; resetToken: string; token?: string }>('/api/auth/pin-reset/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  setPreviewBiometricEnabled(payload: { enabled: boolean; pin?: string; deviceLabel?: string }) {
+    return request<{ snapshot: WorkspaceSnapshot }>('/api/auth/biometric/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   },
 
@@ -348,6 +388,89 @@ export const api = {
       { method: 'DELETE' },
     );
   },
+
+  getSecurityEvents() {
+    return request<{ events: SecurityAuditEvent[] }>('/api/me/security-events');
+  },
+
+  getGatewayKeys() {
+    return request<{ keys: MerchantGatewayKey[] }>('/api/gateway/keys');
+  },
+
+  createGatewayKey(payload: {
+    label: string;
+    allowedOrigins: string[];
+    webhookUrl?: string;
+  }) {
+    return request<{
+      key: MerchantGatewayKey;
+      secretKey: string;
+      webhookSecret: string;
+    }>('/api/gateway/keys', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  revokeGatewayKey(id: string) {
+    return request<{ ok: boolean }>(`/api/gateway/keys/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  createGatewaySession(payload: {
+    publicKey: string;
+    amount: number;
+    title: string;
+    reference?: string;
+    returnUrl?: string;
+    parentOrigin?: string;
+  }) {
+    return request<{ session: GatewayCheckoutSession }>('/api/gateway/sessions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getGatewaySession(sessionId: string) {
+    return request<{ session: GatewayCheckoutSession }>(
+      `/api/gateway/sessions/${encodeURIComponent(sessionId)}`,
+    );
+  },
+
+  authorizeGatewaySession(
+    sessionId: string,
+    payload:
+      | { method: 'pin'; pin: string }
+      | {
+          method: 'biometric';
+          challengeId: string;
+          credentialId: string;
+          clientDataJSON: string;
+          authenticatorData: string;
+          signature: string;
+        },
+  ) {
+    return request<{ scaToken: string; expiresInSeconds: number }>(
+      `/api/gateway/sessions/${encodeURIComponent(sessionId)}/authorize`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  payGatewaySession(sessionId: string, scaToken: string) {
+    return request<{
+      session: GatewayCheckoutSession;
+      transaction: LedgerTransaction;
+      proofSignature: string;
+      snapshot: WorkspaceSnapshot;
+    }>(`/api/gateway/sessions/${encodeURIComponent(sessionId)}/pay`, {
+      method: 'POST',
+      body: JSON.stringify({ scaToken }),
+    });
+  },
 };
 
 export function computeTransferFee(channel: PaymentChannel, amount: number): number {
@@ -409,5 +532,7 @@ export function txTypeLabel(type: TransactionType): string {
       return 'Card Returned';
     case 'bill_payment':
       return 'Utility / Tax Payment';
+    case 'gateway_checkout':
+      return 'Gateway Checkout';
   }
 }

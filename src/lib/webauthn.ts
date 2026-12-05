@@ -49,13 +49,13 @@ export function detectDeviceLabel(): string {
 function mapBiometricError(err: unknown): string {
   if (err instanceof DOMException) {
     if (err.name === 'NotAllowedError') {
-      return 'Biometric prompt was cancelled or blocked in this window. Use your 6-digit PIN or open Anbarr Pay directly in your browser.';
+      return 'Biometric prompt was cancelled or blocked in this window. Use your PIN or open Anbarr Pay directly in your browser.';
     }
     if (err.name === 'SecurityError') {
-      return 'Device biometrics require a top-level HTTPS browser window or installed PWA. Use your 6-digit PIN here.';
+      return 'Device biometrics require a top-level HTTPS browser window or installed PWA. Use your PIN here.';
     }
     if (err.name === 'NotSupportedError') {
-      return 'This browser or device does not support fingerprint passkeys. Use your 6-digit PIN instead.';
+      return 'This browser or device does not support fingerprint passkeys. Use your PIN instead.';
     }
     if (err.name === 'InvalidStateError') {
       return 'This device fingerprint is already registered to your wallet.';
@@ -123,17 +123,33 @@ export async function enrollDeviceBiometric(): Promise<WorkspaceSnapshot> {
   }
 }
 
-export async function signInWithDeviceBiometric(
+export interface BiometricAssertionPayload {
+  challengeId: string;
+  credentialId: string;
+  clientDataJSON: string;
+  authenticatorData: string;
+  signature: string;
+}
+
+export async function captureBiometricAssertion(
   identifier: string,
-): Promise<{ token: string; snapshot: WorkspaceSnapshot }> {
+  signal?: AbortSignal,
+): Promise<BiometricAssertionPayload> {
   if (typeof window === 'undefined' || !window.PublicKeyCredential || !navigator.credentials) {
     throw new Error('Biometric passkeys are not supported in this browser.');
+  }
+  if (signal?.aborted) {
+    throw new DOMException('Biometric listener aborted.', 'AbortError');
   }
 
   try {
     const { challengeId, options } = await api.biometricLoginOptions(identifier);
+    if (signal?.aborted) {
+      throw new DOMException('Biometric listener aborted.', 'AbortError');
+    }
 
     const assertion = (await navigator.credentials.get({
+      signal,
       publicKey: {
         challenge: base64UrlToUint8Array(options.challenge),
         rpId: options.rpId,
@@ -151,14 +167,25 @@ export async function signInWithDeviceBiometric(
     }
 
     const response = assertion.response as AuthenticatorAssertionResponse;
-    return await api.biometricLoginVerify({
+    return {
       challengeId,
       credentialId: assertion.id,
       clientDataJSON: bufferToBase64Url(response.clientDataJSON),
       authenticatorData: bufferToBase64Url(response.authenticatorData),
       signature: bufferToBase64Url(response.signature),
-    });
+    };
   } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
     throw new Error(mapBiometricError(err));
   }
+}
+
+export async function signInWithDeviceBiometric(
+  identifier: string,
+  signal?: AbortSignal,
+): Promise<{ token: string; snapshot: WorkspaceSnapshot }> {
+  const assertion = await captureBiometricAssertion(identifier, signal);
+  return await api.biometricLoginVerify(assertion);
 }

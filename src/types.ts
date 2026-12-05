@@ -21,9 +21,62 @@ export type TransactionType =
   | 'escrow_refund'
   | 'card_load'
   | 'card_unload'
-  | 'bill_payment';
+  | 'bill_payment'
+  | 'gateway_checkout';
 
 export type TransactionStatus = 'completed' | 'in_escrow' | 'refunded';
+
+export interface MerchantGatewayKey {
+  id: string;
+  label: string;
+  publicKey: string;
+  secretKeyPrefix: string;
+  allowedOrigins: string[];
+  webhookUrl?: string;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface GatewayCheckoutSession {
+  id: string;
+  merchantId: string;
+  merchantName: string;
+  merchantHandle: string;
+  publicKey: string;
+  amount: number;
+  title: string;
+  reference?: string;
+  returnUrl?: string;
+  parentOrigin?: string;
+  allowedOrigins: string[];
+  status: 'open' | 'paid' | 'expired';
+  payerHandle?: string;
+  transactionId?: string;
+  proofSignature?: string;
+  createdAt: string;
+  expiresAt: string;
+  paidAt?: string;
+}
+
+export interface SecurityAuditEvent {
+  id: string;
+  eventType:
+    | 'login_success'
+    | 'login_failed'
+    | 'pin_changed'
+    | 'pin_locked'
+    | 'biometric_enrolled'
+    | 'biometric_removed'
+    | 'biometric_verified'
+    | 'sca_authorized'
+    | 'gateway_key_created'
+    | 'gateway_key_revoked'
+    | 'gateway_payment';
+  method: 'pin' | 'biometric' | 'password' | 'gateway' | 'system';
+  outcome: 'success' | 'blocked' | 'failure';
+  detail: string;
+  createdAt: string;
+}
 
 export interface BiometricDeviceSummary {
   id: string;

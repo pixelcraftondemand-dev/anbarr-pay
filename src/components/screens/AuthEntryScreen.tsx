@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { api, setAuthToken } from '../../lib/api';
 import {
+  detectDeviceLabel,
   enrollDeviceBiometric,
   isPlatformBiometricsSupported,
   signInWithDeviceBiometric,
@@ -8,7 +9,13 @@ import {
 import { AccountRole, UserProfile, WorkspaceSnapshot } from '../../types';
 import { PinPad } from '../PinPad';
 import { PWAInstallButton } from '../PWAInstallButton';
+import {
+  SecurityChallengeContext,
+  SecurityChallengeModal,
+} from '../SecurityChallengeModal';
+import { APP_LOCK_CONFIG } from '../../config/appLockConfig';
 import { getDailyWisdom, getLocalDateKey } from '../../lib/dailyWisdom';
+import { validatePinStrength } from '../../lib/pinCrypto';
 
 const LAST_HANDLE_STORAGE_KEY = 'anbarr_last_identifier';
 
@@ -16,14 +23,13 @@ interface AuthEntryScreenProps {
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
   pendingPayCode: string | null;
-  /** When set, user already has an in-memory session that is locked behind PIN / Biometrics */
   lockedUser: UserProfile | null;
-  /** When set, user just signed in/registered and must set their 6-digit PIN (and optional biometrics) before seeing homepage */
   onboardingUser: UserProfile | null;
   onAuthSuccess: (snapshot: WorkspaceSnapshot) => void;
   onUnlockSuccess: (snapshot: WorkspaceSnapshot) => void;
   onSecurityComplete: (snapshot: WorkspaceSnapshot) => void;
   onSwitchAccount: () => void;
+  onStartPinUnlock?: (identifier: string) => void;
 }
 
 function getInitials(name: string): string {
@@ -31,6 +37,10 @@ function getInitials(name: string): string {
   if (parts.length === 0) return 'AP';
   if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
   return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+function checkPinStrengthClient(pin: string): string | null {
+  return validatePinStrength(pin, APP_LOCK_CONFIG.pinLength);
 }
 
 export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
@@ -43,18 +53,19 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
   onUnlockSuccess,
   onSecurityComplete,
   onSwitchAccount,
+  onStartPinUnlock,
 }) => {
   const [authTab, setAuthTab] = useState<'login' | 'register'>('login');
-  const [loginMethod, setLoginMethod] = useState<'pin' | 'password'>('pin');
+  const [usePasswordLogin, setUsePasswordLogin] = useState(false);
 
-  // Remember non-sensitive last handle for quick PIN/Fingerprint sign-in
-  const [identifier, setIdentifier] = useState(() => {
+  const [savedHandle, setSavedHandle] = useState(() => {
     try {
       return localStorage.getItem(LAST_HANDLE_STORAGE_KEY) || '';
     } catch {
       return '';
     }
   });
+  const [identifier, setIdentifier] = useState(savedHandle);
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
@@ -65,20 +76,21 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
   const [phone, setPhone] = useState('');
   const [role, setRole] = useState<AccountRole>('merchant');
 
-  // PIN states
-  const [loginPin, setLoginPin] = useState('');
-  const [unlockPin, setUnlockPin] = useState('');
+  // Onboarding PIN setup states
   const [setupStage, setSetupStage] = useState<'choose' | 'confirm' | 'biometric'>('choose');
   const [firstPin, setFirstPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
   const [setupSnapshot, setSetupSnapshot] = useState<WorkspaceSnapshot | null>(null);
 
   const [biometricsAvailable, setBiometricsAvailable] = useState(false);
+  const [deviceLabel] = useState(() => detectDeviceLabel());
   const [busy, setBusy] = useState(false);
   const [biometricBusy, setBiometricBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [dateKey, setDateKey] = useState(() => getLocalDateKey());
+  const [challengeOpen, setChallengeOpen] = useState(false);
+  const [challengeContext, setChallengeContext] = useState<SecurityChallengeContext | null>(null);
 
   useEffect(() => {
     isPlatformBiometricsSupported().then(setBiometricsAvailable);
@@ -90,50 +102,74 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
   }, []);
 
   const dailyWisdom = getDailyWisdom(new Date(`${dateKey}T12:00:00`));
+  const isRecognizedDevice = Boolean(savedHandle && identifier.trim() === savedHandle);
 
   const rememberIdentifier = (val: string) => {
+    const clean = val.trim();
+    setSavedHandle(clean);
     try {
-      if (val.trim()) {
-        localStorage.setItem(LAST_HANDLE_STORAGE_KEY, val.trim());
+      if (clean) {
+        localStorage.setItem(LAST_HANDLE_STORAGE_KEY, clean);
       }
     } catch {
       // ignore storage failure
     }
   };
 
-  // --- LOCKED WALLET UNLOCK HANDLERS ---
-  const handleUnlockPinComplete = async (pin: string) => {
-    setError(null);
-    setBusy(true);
-    try {
-      const res = await api.verifyPin(pin);
-      setUnlockPin('');
-      onUnlockSuccess(res.snapshot);
-    } catch (err) {
-      setUnlockPin('');
-      setError(err instanceof Error ? err.message : 'Incorrect 6-digit PIN.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleUnlockBiometric = async () => {
+  const openLockedChallenge = () => {
     if (!lockedUser) return;
     setError(null);
-    setBiometricBusy(true);
-    try {
-      const res = await signInWithDeviceBiometric(lockedUser.handle);
-      setAuthToken(res.token);
-      onUnlockSuccess(res.snapshot);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Fingerprint verification failed.');
-    } finally {
-      setBiometricBusy(false);
+    setChallengeContext({
+      mode: 'unlock',
+      identifier: lockedUser.handle,
+      displayName: lockedUser.name,
+      biometricsEnrolled: lockedUser.biometricsEnabled,
+      onVerified: (snap) => {
+        onUnlockSuccess(snap);
+      },
+      onFallbackPassword: () => {
+        setAuthTab('login');
+        setUsePasswordLogin(true);
+        onSwitchAccount();
+      },
+    });
+    setChallengeOpen(true);
+  };
+
+  const openSignInChallenge = () => {
+    const cleanId = identifier.trim();
+    if (!cleanId) {
+      setError('Enter your @handle or email address first.');
+      return;
     }
+    setError(null);
+    if (onStartPinUnlock) {
+      rememberIdentifier(cleanId);
+      onStartPinUnlock(cleanId);
+      return;
+    }
+    setChallengeContext({
+      mode: 'pin-signin',
+      identifier: cleanId,
+      onVerified: (snap) => {
+        rememberIdentifier(snap.user.handle);
+        onAuthSuccess(snap);
+      },
+      onFallbackPassword: () => {
+        setUsePasswordLogin(true);
+      },
+    });
+    setChallengeOpen(true);
   };
 
   // --- ONBOARDING SECURITY SETUP HANDLERS ---
   const handleFirstPinComplete = (pin: string) => {
+    const strengthErr = checkPinStrengthClient(pin);
+    if (strengthErr) {
+      setFirstPin('');
+      setError(strengthErr);
+      return;
+    }
     setError(null);
     setFirstPin(pin);
     setConfirmPin('');
@@ -171,7 +207,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
     try {
       const nextSnapshot = await enrollDeviceBiometric();
       setSetupSnapshot(nextSnapshot);
-      setInfoMsg('Fingerprint passkey linked to your wallet.');
+      setInfoMsg('Fingerprint passkey linked to your device.');
       setTimeout(() => {
         onSecurityComplete(nextSnapshot);
       }, 650);
@@ -182,34 +218,10 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
     }
   };
 
-  // --- UNAUTHENTICATED LOGIN / REGISTER HANDLERS ---
-  const handlePinSignIn = async (pin: string) => {
-    const cleanId = identifier.trim();
-    if (!cleanId) {
-      setLoginPin('');
-      setError('Enter your @handle or email first.');
-      return;
-    }
-    setError(null);
-    setBusy(true);
-    try {
-      const res = await api.loginWithPin({ identifier: cleanId, pin });
-      setAuthToken(res.token);
-      rememberIdentifier(res.snapshot.user.handle);
-      setLoginPin('');
-      onAuthSuccess(res.snapshot);
-    } catch (err) {
-      setLoginPin('');
-      setError(err instanceof Error ? err.message : 'Unable to sign in with PIN.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleBiometricSignIn = async () => {
     const cleanId = identifier.trim();
     if (!cleanId) {
-      setError('Enter your @handle or email first so we can verify your fingerprint passkey.');
+      setError('Enter your @handle or email first to verify your passkey.');
       return;
     }
     setError(null);
@@ -254,9 +266,9 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
 
   return (
     <div className="min-h-screen flex flex-col bg-surface text-ink antialiased transition-colors">
-      {/* Minimal Top Bar */}
-      <header className="w-full px-4 sm:px-6 lg:px-8 py-4">
-        <div className="mx-auto max-w-5xl flex items-center justify-between gap-4">
+      {/* Clean Three-Zone-Compatible Entry Header */}
+      <header className="w-full px-4 sm:px-8 py-4">
+        <div className="mx-auto max-w-6xl flex items-center justify-between gap-4">
           <div className="inline-flex items-center gap-2.5 shrink-0">
             <img src="/icon.svg" alt="" className="w-8 h-8 rounded-xl" />
             <span className="font-display text-lg font-bold tracking-tight text-ink whitespace-nowrap">
@@ -280,21 +292,36 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
         </div>
       </header>
 
-      {/* Main Preceding Authentication Canvas */}
-      <main className="flex-1 flex items-center justify-center px-4 sm:px-6 lg:px-8 py-4 sm:py-8">
-        <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-10 items-stretch">
-          {/* Left Identity & Security Showcase */}
-          <section className="lg:col-span-5 rounded-3xl bg-gradient-to-br from-[#0E1538] via-[#1C2A6E] to-[#2B3FE0] text-white p-6 sm:p-8 flex flex-col justify-between relative overflow-hidden">
+      {/* Fintech Two-Column Security & Identity Architecture */}
+      <main className="flex-1 flex items-center justify-center px-4 sm:px-8 py-4 sm:py-8">
+        <div className="w-full max-w-6xl grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-stretch">
+          {/* Left Trust Anchor Column (desktop only so mobile focuses immediately on auth/PIN action) */}
+          <section className="hidden lg:flex lg:col-span-5 rounded-3xl bg-gradient-to-br from-[#0B102D] via-[#1C2A6E] to-[#2B3FE0] text-white p-7 sm:p-9 flex-col justify-between relative overflow-hidden min-h-[580px]">
             <div
               aria-hidden="true"
               className="absolute -right-14 -top-14 w-56 h-56 rounded-full bg-white/10 pointer-events-none"
             />
             <div
               aria-hidden="true"
+              className="absolute right-6 top-12 w-40 h-40 rounded-full bg-amber-400/20 pointer-events-none"
+            />
+            <div
+              aria-hidden="true"
               className="absolute left-10 -bottom-20 w-48 h-48 rounded-full bg-amber-400/15 pointer-events-none"
             />
+            <img
+              src="/assets/extracted_dune_silhouette.png"
+              alt=""
+              aria-hidden="true"
+              referrerPolicy="no-referrer"
+              className="pointer-events-none select-none absolute right-28 sm:right-36 lg:right-44 bottom-3 lg:bottom-44 w-24 sm:w-28 lg:w-28 h-auto opacity-85"
+            />
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 bg-gradient-to-r from-[#0B102D]/80 via-[#0E1538]/35 to-transparent pointer-events-none"
+            />
 
-            <div className="relative space-y-4">
+            <div className="relative z-10 space-y-4 pr-4 sm:pr-8 lg:pr-4">
               <div className="inline-flex items-center gap-2 text-xs font-semibold text-amber-300 tracking-wide">
                 <span className="material-symbols-outlined text-[16px]">verified_user</span>
                 <span>Protected SLE Wallet</span>
@@ -302,23 +329,23 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
 
               <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight leading-tight text-balance">
                 {lockedUser
-                  ? 'Wallet locked for your protection.'
+                  ? 'Your vault is locked.'
                   : onboardingUser
-                    ? 'Secure your wallet before entering.'
+                    ? 'Set your vault credentials.'
                     : 'Your SLE cash-flow vault, protected from the first tap.'}
               </h1>
 
               {lockedUser ? (
-                <p className="text-sm text-white/80 leading-relaxed">
-                  Verify your 6-digit PIN or device fingerprint to reveal your balances and resume transfers.
+                <p className="text-sm text-white/80 leading-relaxed max-w-sm">
+                  Confirm your identity to reveal balances, issue virtual cards, and approve outgoing transfers.
                 </p>
               ) : onboardingUser ? (
-                <p className="text-sm text-white/80 leading-relaxed">
-                  Add a 6-digit PIN and optional device fingerprint so only you can unlock your funds.
+                <p className="text-sm text-white/80 leading-relaxed max-w-sm">
+                  Protect every sign-in and embedded checkout payment with a {APP_LOCK_CONFIG.pinLength}-digit PIN and optional device passkey.
                 </p>
               ) : (
-                <blockquote className="space-y-1.5 pt-1">
-                  <p className="text-sm text-white/85 leading-relaxed">
+                <blockquote className="space-y-1.5 pt-1 max-w-md">
+                  <p className="text-sm text-white/90 leading-relaxed">
                     “{dailyWisdom.quote}”
                   </p>
                   <footer className="text-xs font-semibold text-amber-300/95 text-right">
@@ -328,530 +355,580 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
               )}
             </div>
 
-            <div className="relative hidden lg:grid grid-cols-1 gap-3 pt-8 mt-8 border-t border-white/15">
-              <div className="flex items-start gap-3">
-                <span className="w-9 h-9 rounded-xl bg-amber-400/20 text-amber-300 flex items-center justify-center shrink-0">
-                  <span className="material-symbols-outlined text-[18px]">dialpad</span>
-                </span>
-                <div>
-                  <div className="text-sm font-semibold">6-Digit Vault PIN</div>
-                  <div className="text-xs text-white/75">
-                    Server-hashed PIN with automatic lockout protection
-                  </div>
-                </div>
+            {/* Unboxed Architectural Security Perimeter (Zero Pill / Card-in-Card Clutter) */}
+            <dl className="relative z-10 hidden lg:block divide-y divide-white/12 pt-6 mt-8 border-t border-white/15 text-xs">
+              <div className="py-3 flex items-center justify-between gap-4">
+                <dt className="font-semibold text-white">ISO 9564-1 Vault PIN</dt>
+                <dd className="text-white/75 text-right">Scrypt-hashed · Exponential lockout</dd>
               </div>
-
-              <div className="flex items-start gap-3">
-                <span className="w-9 h-9 rounded-xl bg-white/15 text-white flex items-center justify-center shrink-0">
-                  <span className="material-symbols-outlined text-[18px]">fingerprint</span>
-                </span>
-                <div>
-                  <div className="text-sm font-semibold">Biometric Fingerprint Unlock</div>
-                  <div className="text-xs text-white/75">
-                    Hardware-backed WebAuthn passkeys on supported devices
-                  </div>
-                </div>
+              <div className="py-3 flex items-center justify-between gap-4">
+                <dt className="font-semibold text-white">FIDO2 Passkeys</dt>
+                <dd className="text-white/75 text-right">Biometrics stay inside device enclave</dd>
               </div>
-            </div>
+              <div className="py-3 flex items-center justify-between gap-4">
+                <dt className="font-semibold text-white">Dynamic-Linked SCA</dt>
+                <dd className="text-white/75 text-right">120s cryptographic proof per payout</dd>
+              </div>
+            </dl>
           </section>
 
-          {/* Right Interactive Security / Auth Card */}
-          <section className="lg:col-span-7 bg-surface-card border border-border rounded-3xl p-6 sm:p-8 flex flex-col justify-center">
-            {pendingPayCode && !lockedUser && !onboardingUser && (
-              <div className="mb-5 p-3.5 rounded-2xl bg-primary-soft border border-primary/20 flex items-center gap-3 text-xs">
-                <span className="material-symbols-outlined text-primary text-[18px] shrink-0">
-                  qr_code_2
-                </span>
-                <div>
-                  <span className="font-semibold text-ink">Payment code {pendingPayCode} ready.</span>{' '}
-                  <span className="text-ink-muted">Authenticate to review and pay.</span>
-                </div>
-              </div>
-            )}
-
-            {error && (
-              <div
-                role="alert"
-                className="mb-5 p-3.5 rounded-2xl bg-danger-soft border border-danger/20 text-danger text-xs font-medium flex items-center gap-2.5"
-              >
-                <span className="material-symbols-outlined text-[17px] shrink-0">error</span>
-                <span>{error}</span>
-              </div>
-            )}
-
-            {infoMsg && (
-              <div
-                role="status"
-                className="mb-5 p-3.5 rounded-2xl bg-success-soft border border-success/20 text-success text-xs font-medium flex items-center gap-2.5"
-              >
-                <span className="material-symbols-outlined text-[17px] shrink-0">check_circle</span>
-                <span>{infoMsg}</span>
-              </div>
-            )}
-
-            {/* CASE 1: SESSION LOCKED SCREEN */}
-            {lockedUser ? (
-              <div className="space-y-6">
-                <div className="flex items-center justify-between gap-3 pb-4 border-b border-border">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <span className="w-11 h-11 rounded-full bg-gradient-to-br from-[#1C2A6E] to-[#2B3FE0] text-white font-display text-sm font-bold flex items-center justify-center shrink-0">
-                      {getInitials(lockedUser.name)}
-                    </span>
-                    <div className="min-w-0">
-                      <h2 className="font-display text-base font-bold text-ink truncate">
-                        {lockedUser.name}
-                      </h2>
-                      <p className="text-xs font-mono text-ink-muted truncate">{lockedUser.handle}</p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setUnlockPin('');
-                      setError(null);
-                      onSwitchAccount();
-                    }}
-                    className="text-xs font-semibold text-primary hover:underline cursor-pointer whitespace-nowrap"
-                  >
-                    Switch account
-                  </button>
-                </div>
-
-                <PinPad
-                  value={unlockPin}
-                  onChange={setUnlockPin}
-                  onComplete={handleUnlockPinComplete}
-                  disabled={busy || biometricBusy}
-                  error={Boolean(error)}
-                  label={busy ? 'Verifying 6-digit PIN...' : 'Enter your 6-digit PIN to unlock'}
-                  showBiometricKey={biometricsAvailable && lockedUser.biometricsEnabled}
-                  onBiometricPress={handleUnlockBiometric}
-                  biometricLoading={biometricBusy}
-                />
-
-                {biometricsAvailable && lockedUser.biometricsEnabled && (
-                  <button
-                    type="button"
-                    disabled={busy || biometricBusy}
-                    onClick={handleUnlockBiometric}
-                    className="w-full h-12 rounded-2xl border border-primary/30 bg-primary-soft/60 hover:bg-primary-soft text-primary text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    <span className="material-symbols-outlined text-[20px]">fingerprint</span>
-                    <span>{biometricBusy ? 'Scanning fingerprint...' : 'Unlock with Fingerprint'}</span>
-                  </button>
-                )}
-              </div>
-            ) : onboardingUser ? (
-              /* CASE 2: REQUIRED 6-DIGIT PIN & OPTIONAL BIOMETRICS SETUP BEFORE HOMEPAGE */
-              <div className="space-y-6">
-                <div className="pb-4 border-b border-border flex items-center justify-between gap-3">
-                  <div>
-                    <h2 className="font-display text-xl font-bold text-ink">
-                      {setupStage === 'choose'
-                        ? 'Create your 6-digit PIN'
-                        : setupStage === 'confirm'
-                          ? 'Confirm your 6-digit PIN'
-                          : 'Enable Fingerprint Unlock'}
-                    </h2>
-                    <p className="text-xs text-ink-muted mt-1">
-                      Signed in as <span className="font-mono text-ink">{onboardingUser.handle}</span>
-                    </p>
-                  </div>
-                  <span className="text-xs font-semibold text-ink-subtle tabular-nums">
-                    {setupStage === 'biometric' ? 'Step 2 of 2' : 'Step 1 of 2'}
+          {/* Right Action Zone */}
+          <section className="lg:col-span-7 bg-surface-card border border-border rounded-3xl p-6 sm:p-10 flex flex-col justify-between">
+            <div className="space-y-6">
+              {pendingPayCode && !lockedUser && !onboardingUser && (
+                <div className="p-3.5 rounded-2xl bg-primary-soft border border-primary/20 flex items-center gap-3 text-xs">
+                  <span className="material-symbols-outlined text-primary text-[18px] shrink-0">
+                    qr_code_2
                   </span>
+                  <div>
+                    <span className="font-semibold text-ink">Payment code {pendingPayCode} ready.</span>{' '}
+                    <span className="text-ink-muted">Verify to review and pay.</span>
+                  </div>
                 </div>
+              )}
 
-                {setupStage === 'choose' && (
-                  <PinPad
-                    value={firstPin}
-                    onChange={setFirstPin}
-                    onComplete={handleFirstPinComplete}
-                    disabled={busy}
-                    label="Choose 6 digits for fast wallet access"
-                  />
-                )}
+              {error && (
+                <div
+                  role="alert"
+                  className="p-3.5 rounded-2xl bg-danger-soft border border-danger/25 text-danger text-xs font-medium flex items-center gap-2.5"
+                >
+                  <span className="material-symbols-outlined text-[17px] shrink-0">error</span>
+                  <span>{error}</span>
+                </div>
+              )}
 
-                {setupStage === 'confirm' && (
-                  <div className="space-y-4">
-                    <PinPad
-                      value={confirmPin}
-                      onChange={setConfirmPin}
-                      onComplete={handleConfirmPinComplete}
-                      disabled={busy}
-                      error={Boolean(error)}
-                      label={busy ? 'Securing PIN...' : 'Re-enter your 6-digit PIN to confirm'}
-                    />
+              {infoMsg && (
+                <div
+                  role="status"
+                  className="p-3.5 rounded-2xl bg-success-soft border border-success/25 text-success text-xs font-medium flex items-center gap-2.5"
+                >
+                  <span className="material-symbols-outlined text-[17px] shrink-0">check_circle</span>
+                  <span>{infoMsg}</span>
+                </div>
+              )}
+
+              {/* CASE 1: SESSION LOCKED — RECOGNIZED IDENTITY + TEMPORARY MODAL LAUNCH */}
+              {lockedUser ? (
+                <div className="space-y-7 py-2">
+                  <div className="flex items-center justify-between gap-4 pb-5 border-b border-border">
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      <span className="w-12 h-12 rounded-full bg-gradient-to-br from-[#0E1538] to-[#2B3FE0] text-white font-display text-sm font-bold flex items-center justify-center shrink-0">
+                        {getInitials(lockedUser.name)}
+                      </span>
+                      <div className="min-w-0">
+                        <h2 className="font-display text-lg font-bold text-ink truncate">
+                          {lockedUser.name}
+                        </h2>
+                        <div className="text-xs text-ink-muted flex items-center gap-2 flex-wrap">
+                          <span className="font-mono text-ink">{lockedUser.handle}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>Recognized on {deviceLabel}</span>
+                        </div>
+                      </div>
+                    </div>
+
                     <button
                       type="button"
-                      disabled={busy}
                       onClick={() => {
-                        setFirstPin('');
-                        setConfirmPin('');
                         setError(null);
-                        setSetupStage('choose');
+                        setChallengeOpen(false);
+                        onSwitchAccount();
                       }}
-                      className="w-full text-center text-xs font-semibold text-primary hover:underline cursor-pointer"
+                      className="text-xs font-semibold text-primary hover:underline cursor-pointer whitespace-nowrap shrink-0"
                     >
-                      Start over with a different PIN
+                      Switch account
                     </button>
                   </div>
-                )}
 
-                {setupStage === 'biometric' && (
-                  <div className="space-y-5">
-                    <div className="p-5 rounded-2xl bg-surface-muted border border-border text-center space-y-3">
-                      <div className="w-14 h-14 mx-auto rounded-2xl bg-primary-soft text-primary flex items-center justify-center">
-                        <span className="material-symbols-outlined text-[30px]">fingerprint</span>
+                  <div className="space-y-4">
+                    <div className="space-y-1.5">
+                      <div className="font-display text-xl font-bold text-ink">
+                        Ready to continue
                       </div>
-                      <div className="space-y-1">
-                        <div className="font-display text-base font-bold text-ink">
-                          Link Fingerprint / Biometrics
-                        </div>
-                        <p className="text-xs text-ink-muted max-w-sm mx-auto leading-relaxed">
-                          Unlock Anbarr Pay with your device fingerprint or Face ID in addition to your 6-digit PIN.
-                        </p>
-                      </div>
+                      <p className="text-sm text-ink-muted leading-relaxed">
+                        Verify with your {biometricsAvailable && lockedUser.biometricsEnabled ? 'fingerprint sensor or 6-digit PIN' : '6-digit PIN'}. Biometric data stays safely on your device.
+                      </p>
                     </div>
 
-                    <div className="space-y-2.5">
-                      <button
-                        type="button"
-                        disabled={biometricBusy}
-                        onClick={handleEnrollBiometricDuringSetup}
-                        className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
-                      >
-                        <span className="material-symbols-outlined text-[20px]">fingerprint</span>
-                        <span>{biometricBusy ? 'Waiting for sensor...' : 'Enable Fingerprint'}</span>
-                      </button>
+                    <button
+                      type="button"
+                      onClick={openLockedChallenge}
+                      className="w-full h-13 rounded-2xl bg-primary hover:bg-primary-hover active:scale-[0.99] text-on-primary text-sm font-semibold inline-flex items-center justify-center gap-2.5 transition-all cursor-pointer"
+                    >
+                      <span className="material-symbols-outlined text-[20px]">
+                        {biometricsAvailable && lockedUser.biometricsEnabled ? 'fingerprint' : 'dialpad'}
+                      </span>
+                      <span>
+                        {biometricsAvailable && lockedUser.biometricsEnabled
+                          ? 'Unlock with PIN or Fingerprint'
+                          : 'Enter 6-Digit PIN'}
+                      </span>
+                    </button>
 
+                    <div className="flex items-center justify-between pt-2 text-xs text-ink-muted">
+                      <span>Balances stay hidden until verified</span>
                       <button
                         type="button"
-                        disabled={biometricBusy}
                         onClick={() => {
-                          if (setupSnapshot) onSecurityComplete(setupSnapshot);
+                          setAuthTab('login');
+                          setUsePasswordLogin(true);
+                          onSwitchAccount();
                         }}
-                        className="w-full h-11 rounded-2xl border border-border hover:bg-surface-muted text-sm font-semibold text-ink transition-colors cursor-pointer"
+                        className="font-semibold text-primary hover:underline cursor-pointer whitespace-nowrap"
                       >
-                        Continue to Wallet with PIN Only
+                        Forgot PIN?
                       </button>
                     </div>
                   </div>
-                )}
-              </div>
-            ) : (
-              /* CASE 3: INITIAL AUTHENTICATION (SIGN IN WITH PIN / BIOMETRICS / PASSWORD OR REGISTER) */
-              <div className="space-y-5">
-                <div className="grid grid-cols-2 gap-1 p-1 bg-surface-muted rounded-2xl">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAuthTab('login');
-                      setError(null);
-                    }}
-                    className={`h-10 text-xs font-semibold rounded-xl transition-colors cursor-pointer whitespace-nowrap ${
-                      authTab === 'login'
-                        ? 'bg-surface-card text-ink shadow-xs'
-                        : 'text-ink-muted hover:text-ink'
-                    }`}
-                  >
-                    Sign In
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAuthTab('register');
-                      setError(null);
-                    }}
-                    className={`h-10 text-xs font-semibold rounded-xl transition-colors cursor-pointer whitespace-nowrap ${
-                      authTab === 'register'
-                        ? 'bg-surface-card text-ink shadow-xs'
-                        : 'text-ink-muted hover:text-ink'
-                    }`}
-                  >
-                    Create Account
-                  </button>
                 </div>
-
-                {authTab === 'login' ? (
-                  <div className="space-y-4">
+              ) : onboardingUser ? (
+                /* CASE 2: REQUIRED 6-DIGIT PIN & OPTIONAL BIOMETRICS SETUP BEFORE HOMEPAGE */
+                <div className="space-y-6">
+                  <div className="pb-4 border-b border-border flex items-center justify-between gap-3">
                     <div>
-                      <label htmlFor="entry-id" className="block text-xs font-semibold text-ink mb-1.5">
-                        Email or @handle
-                      </label>
-                      <input
-                        id="entry-id"
-                        type="text"
-                        required
-                        value={identifier}
-                        onChange={(e) => setIdentifier(e.target.value)}
-                        placeholder="@handle or email@example.com"
-                        className="w-full h-11 px-3.5 rounded-xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
+                      <h2 className="font-display text-xl font-bold text-ink">
+                        {setupStage === 'choose'
+                          ? 'Create your 6-digit PIN'
+                          : setupStage === 'confirm'
+                            ? 'Confirm your 6-digit PIN'
+                            : 'Add Fingerprint / Passkey'}
+                      </h2>
+                      <p className="text-xs text-ink-muted mt-1">
+                        {setupStage === 'choose'
+                          ? 'Avoid identical or sequential numbers such as 111111 or 123456.'
+                          : setupStage === 'confirm'
+                            ? `Verifying PIN for ${onboardingUser.handle}`
+                            : 'Optional 1-tap unlock for faster sign-ins and checkout approvals'}
+                      </p>
+                    </div>
+                    <span className="text-xs font-semibold text-ink-subtle tabular-nums whitespace-nowrap">
+                      {setupStage === 'biometric' ? 'Step 2 of 2' : 'Step 1 of 2'}
+                    </span>
+                  </div>
+
+                  {setupStage === 'choose' && (
+                    <PinPad
+                      value={firstPin}
+                      onChange={(val) => {
+                        setFirstPin(val);
+                        if (error) setError(null);
+                      }}
+                      onComplete={handleFirstPinComplete}
+                      disabled={busy}
+                      error={Boolean(error)}
+                      label="Choose 6 digits for your Anbarr vault"
+                    />
+                  )}
+
+                  {setupStage === 'confirm' && (
+                    <div className="space-y-4">
+                      <PinPad
+                        value={confirmPin}
+                        onChange={(val) => {
+                          setConfirmPin(val);
+                          if (error) setError(null);
+                        }}
+                        onComplete={handleConfirmPinComplete}
+                        disabled={busy}
+                        error={Boolean(error)}
+                        label={busy ? 'Securing vault PIN...' : 'Re-enter your 6-digit PIN to confirm'}
                       />
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          setFirstPin('');
+                          setConfirmPin('');
+                          setError(null);
+                          setSetupStage('choose');
+                        }}
+                        className="w-full text-center text-xs font-semibold text-primary hover:underline cursor-pointer"
+                      >
+                        Choose a different PIN
+                      </button>
+                    </div>
+                  )}
+
+                  {setupStage === 'biometric' && (
+                    <div className="space-y-5">
+                      <div className="py-4 text-center space-y-3">
+                        <div className="w-16 h-16 mx-auto rounded-full bg-primary-soft text-primary flex items-center justify-center">
+                          <span className="material-symbols-outlined text-[32px]">fingerprint</span>
+                        </div>
+                        <div className="space-y-1.5">
+                          <div className="font-display text-lg font-bold text-ink">
+                            Unlock with {deviceLabel}
+                          </div>
+                          <p className="text-xs text-ink-muted max-w-sm mx-auto leading-relaxed">
+                            Your fingerprint or face data stays encrypted on your device. Anbarr Pay only receives a cryptographic proof.
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="space-y-2.5">
+                        <button
+                          type="button"
+                          disabled={biometricBusy}
+                          onClick={handleEnrollBiometricDuringSetup}
+                          className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                        >
+                          <span className="material-symbols-outlined text-[20px]">fingerprint</span>
+                          <span>{biometricBusy ? 'Confirm on your device...' : 'Enable Biometric Unlock'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={biometricBusy}
+                          onClick={() => {
+                            if (setupSnapshot) onSecurityComplete(setupSnapshot);
+                          }}
+                          className="w-full h-11 rounded-2xl border border-border hover:bg-surface-muted text-sm font-semibold text-ink transition-colors cursor-pointer"
+                        >
+                          Skip for now · Continue with PIN
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                /* CASE 3: STREAMLINED SIGN IN / CREATE ACCOUNT */
+                <div className="space-y-6">
+                  <div className="flex items-center justify-between gap-4 pb-4 border-b border-border">
+                    <div>
+                      <h2 className="font-display text-xl font-bold text-ink">
+                        {authTab === 'login' ? 'Sign in to Anbarr Pay' : 'Open your SLE wallet'}
+                      </h2>
+                      <p className="text-xs text-ink-muted mt-0.5">
+                        {authTab === 'login'
+                          ? `Use your ${APP_LOCK_CONFIG.pinLength}-digit PIN, device fingerprint, or password`
+                          : 'Set up your personal or merchant wallet in under a minute'}
+                      </p>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-1 p-1 bg-surface-muted rounded-xl">
+                    <div className="grid grid-cols-2 gap-1 p-1 bg-surface-muted rounded-xl shrink-0">
                       <button
                         type="button"
                         onClick={() => {
-                          setLoginMethod('pin');
+                          setAuthTab('login');
                           setError(null);
                         }}
-                        className={`h-9 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-                          loginMethod === 'pin'
+                        className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                          authTab === 'login'
                             ? 'bg-surface-card text-ink shadow-xs'
                             : 'text-ink-muted hover:text-ink'
                         }`}
                       >
-                        6-Digit PIN
+                        Sign In
                       </button>
                       <button
                         type="button"
                         onClick={() => {
-                          setLoginMethod('password');
+                          setAuthTab('register');
                           setError(null);
                         }}
-                        className={`h-9 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-                          loginMethod === 'password'
+                        className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                          authTab === 'register'
                             ? 'bg-surface-card text-ink shadow-xs'
                             : 'text-ink-muted hover:text-ink'
                         }`}
                       >
-                        Password
+                        Register
                       </button>
                     </div>
+                  </div>
 
-                    {loginMethod === 'pin' ? (
-                      <div className="space-y-4 pt-1">
-                        <PinPad
-                          value={loginPin}
-                          onChange={setLoginPin}
-                          onComplete={handlePinSignIn}
-                          disabled={busy || biometricBusy}
-                          error={Boolean(error)}
-                          label={busy ? 'Signing in...' : 'Enter your 6-digit PIN'}
-                          showBiometricKey={biometricsAvailable}
-                          onBiometricPress={handleBiometricSignIn}
-                          biometricLoading={biometricBusy}
+                  {authTab === 'login' ? (
+                    <div className="space-y-5">
+                      <div>
+                        <div className="flex items-center justify-between gap-2 mb-1.5">
+                          <label htmlFor="entry-id" className="text-xs font-semibold text-ink">
+                            Account @handle or email
+                          </label>
+                          {isRecognizedDevice && (
+                            <span className="text-[11px] font-medium text-success">
+                              Recognized on {deviceLabel}
+                            </span>
+                          )}
+                        </div>
+                        <input
+                          id="entry-id"
+                          type="text"
+                          required
+                          value={identifier}
+                          onChange={(e) => {
+                            setIdentifier(e.target.value);
+                            if (error) setError(null);
+                          }}
+                          placeholder="@handle or email@example.com"
+                          className="w-full h-12 px-4 rounded-2xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
                         />
+                      </div>
 
-                        {biometricsAvailable && (
+                      {!usePasswordLogin ? (
+                        <div className="space-y-4">
                           <button
                             type="button"
-                            disabled={busy || biometricBusy}
-                            onClick={handleBiometricSignIn}
-                            className="w-full h-11 rounded-2xl border border-primary/30 bg-primary-soft/60 hover:bg-primary-soft text-primary text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
+                            onClick={openSignInChallenge}
+                            className="w-full h-13 rounded-2xl bg-primary hover:bg-primary-hover active:scale-[0.99] text-on-primary text-sm font-semibold inline-flex items-center justify-center gap-2.5 transition-all cursor-pointer"
                           >
-                            <span className="material-symbols-outlined text-[19px]">fingerprint</span>
+                            <span className="material-symbols-outlined text-[20px]">
+                              {biometricsAvailable ? 'fingerprint' : 'dialpad'}
+                            </span>
                             <span>
-                              {biometricBusy ? 'Verifying fingerprint...' : 'Sign In with Fingerprint'}
+                              {biometricsAvailable
+                                ? 'Continue with PIN or Fingerprint'
+                                : `Continue with ${APP_LOCK_CONFIG.pinLength}-Digit PIN`}
                             </span>
                           </button>
-                        )}
-                      </div>
-                    ) : (
-                      <form onSubmit={handlePasswordOrRegisterSubmit} className="space-y-4">
-                        <div>
-                          <label
-                            htmlFor="entry-password"
-                            className="block text-xs font-semibold text-ink mb-1.5"
-                          >
-                            Password
-                          </label>
-                          <div className="relative">
-                            <input
-                              id="entry-password"
-                              type={showPassword ? 'text' : 'password'}
-                              required
-                              minLength={8}
-                              value={password}
-                              onChange={(e) => setPassword(e.target.value)}
-                              placeholder="Enter your password"
-                              className="w-full h-11 pl-3.5 pr-11 rounded-xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
-                            />
+
+                          <div className="pt-2 flex items-center justify-between gap-3 text-xs">
+                            <span className="text-ink-muted">
+                              Verifies PIN while listening for biometrics
+                            </span>
                             <button
                               type="button"
-                              aria-label={showPassword ? 'Hide password' : 'Show password'}
-                              onClick={() => setShowPassword(!showPassword)}
-                              className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 flex items-center justify-center text-ink-subtle hover:text-ink cursor-pointer"
+                              onClick={() => {
+                                setUsePasswordLogin(true);
+                                setError(null);
+                              }}
+                              className="font-semibold text-primary hover:underline cursor-pointer whitespace-nowrap shrink-0"
                             >
-                              <span className="material-symbols-outlined text-[18px]">
-                                {showPassword ? 'visibility_off' : 'visibility'}
-                              </span>
+                              Use password
                             </button>
                           </div>
                         </div>
+                      ) : (
+                        <form onSubmit={handlePasswordOrRegisterSubmit} className="space-y-4">
+                          <div>
+                            <div className="flex items-center justify-between gap-2 mb-1.5">
+                              <label
+                                htmlFor="entry-password"
+                                className="text-xs font-semibold text-ink"
+                              >
+                                Password
+                              </label>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setUsePasswordLogin(false);
+                                  setError(null);
+                                }}
+                                className="text-xs font-semibold text-primary hover:underline cursor-pointer"
+                              >
+                                Use PIN or Fingerprint instead
+                              </button>
+                            </div>
+                            <div className="relative">
+                              <input
+                                id="entry-password"
+                                type={showPassword ? 'text' : 'password'}
+                                required
+                                minLength={8}
+                                value={password}
+                                onChange={(e) => setPassword(e.target.value)}
+                                placeholder="Enter your password"
+                                className="w-full h-12 pl-4 pr-11 rounded-2xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
+                              />
+                              <button
+                                type="button"
+                                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                                onClick={() => setShowPassword(!showPassword)}
+                                className="absolute right-2.5 top-1/2 -translate-y-1/2 w-9 h-9 flex items-center justify-center text-ink-subtle hover:text-ink cursor-pointer"
+                              >
+                                <span className="material-symbols-outlined text-[18px]">
+                                  {showPassword ? 'visibility_off' : 'visibility'}
+                                </span>
+                              </button>
+                            </div>
+                          </div>
 
-                        <button
-                          type="submit"
-                          disabled={busy}
-                          className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold transition-colors cursor-pointer"
-                        >
-                          {busy ? 'Signing in...' : 'Sign In'}
-                        </button>
+                          <div className="flex flex-col sm:flex-row gap-2.5">
+                            <button
+                              type="submit"
+                              disabled={busy}
+                              className="flex-1 h-12 rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold transition-colors cursor-pointer"
+                            >
+                              {busy ? 'Signing in...' : 'Sign In'}
+                            </button>
 
-                        {biometricsAvailable && (
-                          <button
-                            type="button"
-                            disabled={busy || biometricBusy}
-                            onClick={handleBiometricSignIn}
-                            className="w-full h-11 rounded-2xl border border-border hover:bg-surface-muted text-xs sm:text-sm font-semibold text-ink inline-flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
-                          >
-                            <span className="material-symbols-outlined text-[19px] text-primary">
-                              fingerprint
-                            </span>
-                            <span>Sign In with Fingerprint</span>
-                          </button>
-                        )}
-                      </form>
-                    )}
-                  </div>
-                ) : (
-                  <form onSubmit={handlePasswordOrRegisterSubmit} className="space-y-4">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                      <div>
-                        <label htmlFor="reg-name" className="block text-xs font-semibold text-ink mb-1.5">
-                          Full or Business Name
-                        </label>
-                        <input
-                          id="reg-name"
-                          type="text"
-                          required
-                          value={name}
-                          onChange={(e) => setName(e.target.value)}
-                          placeholder="e.g. Salone Roasters"
-                          className="w-full h-10 px-3 rounded-xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
-                        />
-                      </div>
-
-                      <div>
-                        <label htmlFor="reg-handle" className="block text-xs font-semibold text-ink mb-1.5">
-                          Anbarr @handle
-                        </label>
-                        <div className="flex items-center h-10 px-3 rounded-xl border border-border bg-surface focus-within:border-primary">
-                          <span className="text-sm text-ink-subtle font-mono mr-1">@</span>
+                            {biometricsAvailable && (
+                              <button
+                                type="button"
+                                disabled={busy || biometricBusy}
+                                onClick={handleBiometricSignIn}
+                                className="h-12 px-4 rounded-2xl border border-border hover:bg-surface-muted text-xs sm:text-sm font-semibold text-ink inline-flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                              >
+                                <span className="material-symbols-outlined text-[19px] text-primary">
+                                  fingerprint
+                                </span>
+                                <span>Fingerprint</span>
+                              </button>
+                            )}
+                          </div>
+                        </form>
+                      )}
+                    </div>
+                  ) : (
+                    <form onSubmit={handlePasswordOrRegisterSubmit} className="space-y-4">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                        <div>
+                          <label htmlFor="reg-name" className="block text-xs font-semibold text-ink mb-1.5">
+                            Full or Business Name
+                          </label>
                           <input
-                            id="reg-handle"
+                            id="reg-name"
                             type="text"
                             required
-                            value={handle}
-                            onChange={(e) =>
-                              setHandle(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, ''))
-                            }
-                            placeholder="yourname"
-                            className="w-full bg-transparent text-sm text-ink font-mono placeholder:text-ink-subtle focus:outline-none"
+                            value={name}
+                            onChange={(e) => setName(e.target.value)}
+                            placeholder="e.g. Salone Roasters"
+                            className="w-full h-11 px-3.5 rounded-xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
+                          />
+                        </div>
+
+                        <div>
+                          <label htmlFor="reg-handle" className="block text-xs font-semibold text-ink mb-1.5">
+                            Anbarr @handle
+                          </label>
+                          <div className="flex items-center h-11 px-3.5 rounded-xl border border-border bg-surface focus-within:border-primary">
+                            <span className="text-sm text-ink-subtle font-mono mr-1">@</span>
+                            <input
+                              id="reg-handle"
+                              type="text"
+                              required
+                              value={handle}
+                              onChange={(e) =>
+                                setHandle(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, ''))
+                              }
+                              placeholder="yourname"
+                              className="w-full bg-transparent text-sm text-ink font-mono placeholder:text-ink-subtle focus:outline-none"
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                        <div>
+                          <label htmlFor="reg-email" className="block text-xs font-semibold text-ink mb-1.5">
+                            Email Address
+                          </label>
+                          <input
+                            id="reg-email"
+                            type="email"
+                            required
+                            value={email}
+                            onChange={(e) => setEmail(e.target.value)}
+                            placeholder="you@business.sl"
+                            className="w-full h-11 px-3.5 rounded-xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
+                          />
+                        </div>
+
+                        <div>
+                          <label htmlFor="reg-phone" className="block text-xs font-semibold text-ink mb-1.5">
+                            Phone Number (Optional)
+                          </label>
+                          <input
+                            id="reg-phone"
+                            type="tel"
+                            value={phone}
+                            onChange={(e) => setPhone(e.target.value)}
+                            placeholder="+232 76 000 000"
+                            className="w-full h-11 px-3.5 rounded-xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
                           />
                         </div>
                       </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                      <div>
-                        <label htmlFor="reg-email" className="block text-xs font-semibold text-ink mb-1.5">
-                          Email Address
-                        </label>
-                        <input
-                          id="reg-email"
-                          type="email"
-                          required
-                          value={email}
-                          onChange={(e) => setEmail(e.target.value)}
-                          placeholder="you@business.sl"
-                          className="w-full h-10 px-3 rounded-xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
-                        />
-                      </div>
 
                       <div>
-                        <label htmlFor="reg-phone" className="block text-xs font-semibold text-ink mb-1.5">
-                          Phone Number (Optional)
+                        <span className="block text-xs font-semibold text-ink mb-1.5">Account Role</span>
+                        <div className="grid grid-cols-2 gap-3">
+                          <button
+                            type="button"
+                            onClick={() => setRole('merchant')}
+                            className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
+                              role === 'merchant'
+                                ? 'border-primary bg-primary-soft/60 text-ink'
+                                : 'border-border bg-surface text-ink-muted hover:border-border-strong'
+                            }`}
+                          >
+                            <div className="text-xs font-semibold text-ink">Business / Merchant</div>
+                            <div className="text-[11px] text-ink-muted mt-0.5">
+                              Gateway checkout, payouts, cards
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRole('buyer')}
+                            className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
+                              role === 'buyer'
+                                ? 'border-primary bg-primary-soft/60 text-ink'
+                                : 'border-border bg-surface text-ink-muted hover:border-border-strong'
+                            }`}
+                          >
+                            <div className="text-xs font-semibold text-ink">Personal Wallet</div>
+                            <div className="text-[11px] text-ink-muted mt-0.5">
+                              Send money, pay bills, cards
+                            </div>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label htmlFor="reg-password" className="block text-xs font-semibold text-ink mb-1.5">
+                          Password
                         </label>
-                        <input
-                          id="reg-phone"
-                          type="tel"
-                          value={phone}
-                          onChange={(e) => setPhone(e.target.value)}
-                          placeholder="+232 76 000 000"
-                          className="w-full h-10 px-3 rounded-xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
-                        />
+                        <div className="relative">
+                          <input
+                            id="reg-password"
+                            type={showPassword ? 'text' : 'password'}
+                            required
+                            minLength={8}
+                            value={password}
+                            onChange={(e) => setPassword(e.target.value)}
+                            placeholder="Minimum 8 characters"
+                            className="w-full h-11 pl-3.5 pr-11 rounded-xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
+                          />
+                          <button
+                            type="button"
+                            aria-label={showPassword ? 'Hide password' : 'Show password'}
+                            onClick={() => setShowPassword(!showPassword)}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 flex items-center justify-center text-ink-subtle hover:text-ink cursor-pointer"
+                          >
+                            <span className="material-symbols-outlined text-[18px]">
+                              {showPassword ? 'visibility_off' : 'visibility'}
+                            </span>
+                          </button>
+                        </div>
                       </div>
-                    </div>
 
-                    <div>
-                      <span className="block text-xs font-semibold text-ink mb-1.5">Account Role</span>
-                      <div className="grid grid-cols-2 gap-3">
-                        <button
-                          type="button"
-                          onClick={() => setRole('merchant')}
-                          className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
-                            role === 'merchant'
-                              ? 'border-primary bg-primary-soft/60 text-ink'
-                              : 'border-border bg-surface text-ink-muted hover:border-border-strong'
-                          }`}
-                        >
-                          <div className="text-xs font-semibold text-ink">Business / Merchant</div>
-                          <div className="text-[11px] text-ink-muted mt-0.5">
-                            Payment links, payouts, team cards
-                          </div>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setRole('buyer')}
-                          className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
-                            role === 'buyer'
-                              ? 'border-primary bg-primary-soft/60 text-ink'
-                              : 'border-border bg-surface text-ink-muted hover:border-border-strong'
-                          }`}
-                        >
-                          <div className="text-xs font-semibold text-ink">Personal Wallet</div>
-                          <div className="text-[11px] text-ink-muted mt-0.5">
-                            Send money, pay bills, cards
-                          </div>
-                        </button>
-                      </div>
-                    </div>
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold transition-colors cursor-pointer"
+                      >
+                        {busy ? 'Creating account...' : 'Continue to PIN & Biometrics'}
+                      </button>
+                    </form>
+                  )}
+                </div>
+              )}
+            </div>
 
-                    <div>
-                      <label htmlFor="reg-password" className="block text-xs font-semibold text-ink mb-1.5">
-                        Password
-                      </label>
-                      <div className="relative">
-                        <input
-                          id="reg-password"
-                          type={showPassword ? 'text' : 'password'}
-                          required
-                          minLength={8}
-                          value={password}
-                          onChange={(e) => setPassword(e.target.value)}
-                          placeholder="Minimum 8 characters"
-                          className="w-full h-10 pl-3 pr-10 rounded-xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
-                        />
-                        <button
-                          type="button"
-                          aria-label={showPassword ? 'Hide password' : 'Show password'}
-                          onClick={() => setShowPassword(!showPassword)}
-                          className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 flex items-center justify-center text-ink-subtle hover:text-ink cursor-pointer"
-                        >
-                          <span className="material-symbols-outlined text-[18px]">
-                            {showPassword ? 'visibility_off' : 'visibility'}
-                          </span>
-                        </button>
-                      </div>
-                    </div>
-
-                    <button
-                      type="submit"
-                      disabled={busy}
-                      className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold transition-colors cursor-pointer"
-                    >
-                      {busy ? 'Creating account...' : 'Continue to PIN & Biometrics Setup'}
-                    </button>
-                  </form>
-                )}
-              </div>
-            )}
+            {/* Quiet Fintech Trust Footer Inside Form Perimeter */}
+            <div className="pt-5 mt-6 border-t border-border flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-subtle">
+              <span className="font-mono">
+                {typeof window !== 'undefined' ? window.location.host : 'anbarr.pay'}
+              </span>
+              <span>Encrypted session · Scrypt &amp; WebAuthn verified</span>
+            </div>
           </section>
         </div>
       </main>
+
+      <SecurityChallengeModal
+        open={challengeOpen}
+        context={challengeContext}
+        onClose={() => setChallengeOpen(false)}
+      />
     </div>
   );
 };

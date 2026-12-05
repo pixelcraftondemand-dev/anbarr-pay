@@ -1,0 +1,327 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { api, formatShortDate, formatSLE, setAuthToken } from '../../lib/api';
+import { GatewayCheckoutSession, LedgerTransaction, WorkspaceSnapshot } from '../../types';
+import { AuthGate } from '../AuthGate';
+import {
+  SecurityChallengeContext,
+  SecurityChallengeModal,
+} from '../SecurityChallengeModal';
+
+export const GatewayCheckoutScreen: React.FC = () => {
+  const [session, setSession] = useState<GatewayCheckoutSession | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
+  const [paidTx, setPaidTx] = useState<LedgerTransaction | null>(null);
+  const [proofSig, setProofSig] = useState<string | null>(null);
+  const [paying, setPaying] = useState(false);
+  const [payError, setPayError] = useState<string | null>(null);
+
+  const [challengeOpen, setChallengeOpen] = useState(false);
+  const [challengeContext, setChallengeContext] = useState<SecurityChallengeContext | null>(null);
+
+  const params = new URLSearchParams(window.location.search);
+  const sessionParam = params.get('session');
+  const pkParam = params.get('pk');
+  const amountParam = params.get('amount');
+  const titleParam = params.get('title');
+  const referenceParam = params.get('reference') || undefined;
+  const returnUrlParam = params.get('returnUrl') || undefined;
+  const parentOriginParam = params.get('parentOrigin') || undefined;
+
+  const postToHost = useCallback(
+    (type: 'anbarr:payment.success' | 'anbarr:payment.close' | 'anbarr:payment.error', data?: unknown, s?: GatewayCheckoutSession | null) => {
+      if (window.parent === window) return;
+      const targetSession = s ?? session;
+      const allowed = targetSession?.allowedOrigins ?? [];
+      let targetOrigin: string | null = null;
+      if (targetSession?.parentOrigin) {
+        targetOrigin = targetSession.parentOrigin;
+      } else if (parentOriginParam && (allowed.includes('*') || allowed.includes(parentOriginParam))) {
+        targetOrigin = parentOriginParam;
+      } else if (allowed.includes('*')) {
+        targetOrigin = '*';
+      }
+      if (!targetOrigin) return;
+      window.parent.postMessage({ type, data }, targetOrigin);
+    },
+    [session, parentOriginParam],
+  );
+
+  useEffect(() => {
+    let active = true;
+    const init = async () => {
+      setLoading(true);
+      setLoadError(null);
+      try {
+        if (sessionParam) {
+          const res = await api.getGatewaySession(sessionParam);
+          if (active) setSession(res.session);
+        } else if (pkParam && amountParam && titleParam) {
+          const parsedAmount = Number(amountParam);
+          if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+            throw new Error('Checkout amount must be a positive SLE figure.');
+          }
+          const res = await api.createGatewaySession({
+            publicKey: pkParam,
+            amount: parsedAmount,
+            title: titleParam,
+            reference: referenceParam,
+            returnUrl: returnUrlParam,
+            parentOrigin: parentOriginParam,
+          });
+          if (active) setSession(res.session);
+        } else {
+          throw new Error('Missing checkout session ID or merchant publishable key.');
+        }
+      } catch (err) {
+        if (active) {
+          setLoadError(err instanceof Error ? err.message : 'Unable to load Anbarr Pay checkout.');
+        }
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+    void init();
+    return () => {
+      active = false;
+    };
+  }, [sessionParam, pkParam, amountParam, titleParam, referenceParam, returnUrlParam, parentOriginParam]);
+
+  const handleOpenSecurityChallenge = () => {
+    if (!session || !snapshot) return;
+    setPayError(null);
+    setChallengeContext({
+      mode: 'gateway-pay',
+      identifier: snapshot.user.handle,
+      displayName: snapshot.user.name,
+      biometricsEnrolled: snapshot.user.biometricsEnabled,
+      sessionId: session.id,
+      merchantName: session.merchantName,
+      amount: session.amount,
+      onAuthorized: async (scaToken) => {
+        setPaying(true);
+        setPayError(null);
+        try {
+          const res = await api.payGatewaySession(session.id, scaToken);
+          setSession(res.session);
+          setPaidTx(res.transaction);
+          setProofSig(res.proofSignature);
+          setSnapshot(res.snapshot);
+          postToHost(
+            'anbarr:payment.success',
+            {
+              sessionId: res.session.id,
+              transactionId: res.transaction.id,
+              amount: res.session.amount,
+              currency: 'SLE',
+              merchantHandle: res.session.merchantHandle,
+              payerHandle: res.session.payerHandle,
+              reference: res.session.reference,
+              proofSignature: res.proofSignature,
+            },
+            res.session,
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Payment settlement failed.';
+          setPayError(msg);
+          postToHost('anbarr:payment.error', { message: msg }, session);
+        } finally {
+          setPaying(false);
+        }
+      },
+    });
+    setChallengeOpen(true);
+  };
+
+  return (
+    <div className="min-h-screen bg-surface text-ink flex items-center justify-center p-4">
+      <div className="w-full max-w-md bg-surface-card border border-border rounded-3xl shadow-xl overflow-hidden">
+        {/* Compact Branded Merchant Header */}
+        <div className="bg-gradient-to-br from-[#0E1538] via-[#1C2A6E] to-[#2B3FE0] text-white p-5 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <img src="/icon.svg" alt="" className="w-8 h-8 rounded-xl shrink-0" />
+            <div className="min-w-0">
+              <div className="font-display text-sm font-bold tracking-tight truncate">
+                Anbarr Pay Gateway
+              </div>
+              <div className="text-[11px] text-amber-300 font-medium truncate">
+                ISO &amp; SCA Protected Checkout
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            aria-label="Cancel and close checkout"
+            onClick={() => postToHost('anbarr:payment.close')}
+            className="w-9 h-9 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
+          >
+            <span className="material-symbols-outlined text-[18px]">close</span>
+          </button>
+        </div>
+
+        <div className="p-5 sm:p-6 space-y-5">
+          {loading ? (
+            <div className="py-12 text-center space-y-2">
+              <div className="text-sm font-semibold text-ink">Preparing encrypted checkout...</div>
+              <div className="text-xs text-ink-muted">Validating merchant session</div>
+            </div>
+          ) : loadError || !session ? (
+            <div className="py-8 text-center space-y-4">
+              <div className="w-12 h-12 mx-auto rounded-2xl bg-danger-soft text-danger flex items-center justify-center">
+                <span className="material-symbols-outlined text-[24px]">error</span>
+              </div>
+              <div className="space-y-1">
+                <h1 className="font-display text-lg font-bold text-ink">Checkout Unavailable</h1>
+                <p className="text-xs text-ink-muted">{loadError || 'Invalid checkout session.'}</p>
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Merchant Order Summary */}
+              <div className="p-4 rounded-2xl bg-surface-muted border border-border space-y-2">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-ink-muted truncate">
+                      {session.merchantName} ({session.merchantHandle})
+                    </div>
+                    <h1 className="font-display text-base font-bold text-ink truncate mt-0.5">
+                      {session.title}
+                    </h1>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <div className="font-display text-xl font-bold text-ink tabular-nums">
+                      {formatSLE(session.amount)}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between text-[11px] font-mono text-ink-subtle pt-1 border-t border-border/70">
+                  <span>{session.id}</span>
+                  <span>{session.reference ? `Ref: ${session.reference}` : 'Instant Settlement'}</span>
+                </div>
+              </div>
+
+              {session.status === 'paid' && paidTx ? (
+                <div className="space-y-4 py-2">
+                  <div className="p-4 rounded-2xl bg-success-soft border border-success/20 text-center space-y-2">
+                    <span className="material-symbols-outlined text-success text-[30px]">
+                      check_circle
+                    </span>
+                    <div className="font-display text-base font-bold text-ink">Payment Confirmed</div>
+                    <p className="text-xs text-ink-muted">
+                      Paid {formatSLE(session.amount)} to {session.merchantName} on{' '}
+                      {formatShortDate(paidTx.createdAt)}.
+                    </p>
+                  </div>
+
+                  <dl className="divide-y divide-border text-xs">
+                    <div className="py-2 flex justify-between gap-3">
+                      <dt className="text-ink-muted">Transaction ID</dt>
+                      <dd className="font-mono font-semibold text-ink">{paidTx.id}</dd>
+                    </div>
+                    {proofSig && (
+                      <div className="py-2 flex justify-between gap-3">
+                        <dt className="text-ink-muted">HMAC Proof</dt>
+                        <dd className="font-mono text-ink truncate max-w-[190px]">{proofSig}</dd>
+                      </div>
+                    )}
+                  </dl>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (session.returnUrl) {
+                        window.location.assign(session.returnUrl);
+                      } else {
+                        postToHost('anbarr:payment.close');
+                      }
+                    }}
+                    className="w-full h-11 rounded-2xl bg-primary hover:bg-primary-hover text-on-primary text-sm font-semibold cursor-pointer"
+                  >
+                    {session.returnUrl ? 'Return to Merchant' : 'Done'}
+                  </button>
+                </div>
+              ) : session.status !== 'open' ? (
+                <div className="p-4 rounded-2xl bg-surface-muted text-xs text-ink-muted text-center">
+                  This checkout session is {session.status}. Return to the merchant site to start a new order.
+                </div>
+              ) : !snapshot ? (
+                <div className="space-y-3">
+                  <AuthGate
+                    title="Sign in to pay"
+                    subtitle="Use your Anbarr Pay buyer account to authorize this payment."
+                    onSuccess={(snap) => setSnapshot(snap)}
+                  />
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  <div className="p-4 rounded-2xl border border-border bg-surface flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-ink truncate">
+                        {snapshot.user.name} ({snapshot.user.handle})
+                      </div>
+                      <div className="text-xs text-ink-muted mt-0.5">
+                        Available: <span className="font-mono font-bold text-ink">{formatSLE(snapshot.user.balance)}</span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthToken(null);
+                        setSnapshot(null);
+                      }}
+                      className="text-xs font-semibold text-primary hover:underline cursor-pointer shrink-0"
+                    >
+                      Switch
+                    </button>
+                  </div>
+
+                  {payError && (
+                    <div
+                      role="alert"
+                      className="p-3 rounded-xl bg-danger-soft border border-danger/20 text-xs font-medium text-danger"
+                    >
+                      {payError}
+                    </div>
+                  )}
+
+                  {snapshot.user.id === session.merchantId ? (
+                    <div className="p-3.5 rounded-xl bg-warning-soft text-xs font-medium text-ink">
+                      You are signed in as the merchant receiving this payment. Switch to a buyer account to complete test checkout.
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={paying}
+                      onClick={handleOpenSecurityChallenge}
+                      className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    >
+                      <span className="material-symbols-outlined text-[19px]">verified_user</span>
+                      <span>
+                        {paying
+                          ? 'Settling Payment...'
+                          : `Authorize & Pay ${formatSLE(session.amount)}`}
+                      </span>
+                    </button>
+                  )}
+
+                  <p className="text-[11px] text-center text-ink-muted">
+                    Protected by dynamic-linked PIN &amp; FIDO2 fingerprint verification.
+                  </p>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+
+      <SecurityChallengeModal
+        open={challengeOpen}
+        context={challengeContext}
+        onClose={() => setChallengeOpen(false)}
+      />
+    </div>
+  );
+};

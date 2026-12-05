@@ -27,7 +27,9 @@ export const GatewayCheckoutScreen: React.FC = () => {
   const amountParam = params.get('amount');
   const titleParam = params.get('title');
   const referenceParam = params.get('reference') || undefined;
+  const customerEmailParam = params.get('customerEmail') || undefined;
   const returnUrlParam = params.get('returnUrl') || undefined;
+  const cancelUrlParam = params.get('cancelUrl') || undefined;
   const parentOriginParam = params.get('parentOrigin') || undefined;
 
   const postToHost = useCallback(
@@ -68,7 +70,9 @@ export const GatewayCheckoutScreen: React.FC = () => {
             amount: parsedAmount,
             title: titleParam,
             reference: referenceParam,
+            customerEmail: customerEmailParam,
             returnUrl: returnUrlParam,
+            cancelUrl: cancelUrlParam,
             parentOrigin: parentOriginParam,
           });
           if (active) setSession(res.session);
@@ -87,7 +91,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [sessionParam, pkParam, amountParam, titleParam, referenceParam, returnUrlParam, parentOriginParam]);
+  }, [sessionParam, pkParam, amountParam, titleParam, referenceParam, customerEmailParam, returnUrlParam, cancelUrlParam, parentOriginParam]);
 
   const handleOpenSecurityChallenge = () => {
     if (!session || !snapshot) return;
@@ -155,7 +159,13 @@ export const GatewayCheckoutScreen: React.FC = () => {
           <button
             type="button"
             aria-label="Cancel and close checkout"
-            onClick={() => postToHost('anbarr:payment.close')}
+            onClick={() => {
+              if (window.parent === window && session?.cancelUrl) {
+                window.location.assign(session.cancelUrl);
+              } else {
+                postToHost('anbarr:payment.close');
+              }
+            }}
             className="w-9 h-9 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
           >
             <span className="material-symbols-outlined text-[18px]">close</span>

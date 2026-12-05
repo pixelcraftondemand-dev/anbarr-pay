@@ -2,6 +2,7 @@ import type {
   AccountRole,
   DirectoryUser,
   GatewayCheckoutSession,
+  IntegrationOverview,
   LedgerTransaction,
   MarketplaceListing,
   MarketplaceOrder,
@@ -12,6 +13,10 @@ import type {
   SecurityAuditEvent,
   TransactionType,
   VirtualCard,
+  WebhookDelivery,
+  WebhookEndpoint,
+  WebhookEndpointMode,
+  WebhookEventType,
   WorkspaceSnapshot,
 } from '../types';
 
@@ -218,6 +223,24 @@ export const api = {
     return request<{ users: DirectoryUser[] }>(`/api/directory?q=${encodeURIComponent(q)}`);
   },
 
+  authorizeScaAction(payload: {
+    action: 'transfer' | 'withdraw' | 'card_reveal' | 'key_manage';
+    target?: string;
+    amount?: number;
+    method: 'pin' | 'biometric';
+    pin?: string;
+    challengeId?: string;
+    credentialId?: string;
+    clientDataJSON?: string;
+    authenticatorData?: string;
+    signature?: string;
+  }) {
+    return request<{ scaToken: string; expiresInSeconds: number }>('/api/auth/sca-authorize', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   deposit(payload: { amount: number; channel: PaymentChannel; note: string }) {
     return request<{ transaction: LedgerTransaction; snapshot: WorkspaceSnapshot }>(
       '/api/wallet/deposit',
@@ -225,7 +248,12 @@ export const api = {
     );
   },
 
-  withdraw(payload: { amount: number; channel: PaymentChannel; destination: string }) {
+  withdraw(payload: {
+    amount: number;
+    channel: PaymentChannel;
+    destination: string;
+    scaToken: string;
+  }) {
     return request<{ transaction: LedgerTransaction; snapshot: WorkspaceSnapshot }>(
       '/api/wallet/withdraw',
       { method: 'POST', body: JSON.stringify(payload) },
@@ -239,14 +267,18 @@ export const api = {
     recipientName?: string;
     note: string;
     useEscrow: boolean;
+    scaToken: string;
+    idempotencyKey?: string;
   }) {
+    const { idempotencyKey, ...body } = payload;
     return request<{
       transaction: LedgerTransaction;
       order?: MarketplaceOrder;
       snapshot: WorkspaceSnapshot;
     }>('/api/transfers', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
+      body: JSON.stringify(body),
     });
   },
 
@@ -354,6 +386,13 @@ export const api = {
     });
   },
 
+  revealCardDetails(id: string, scaToken: string) {
+    return request<{ cardId: string; fullNumber: string; cvv: string; expiry: string }>(
+      `/api/cards/${encodeURIComponent(id)}/reveal`,
+      { method: 'POST', body: JSON.stringify({ scaToken }) },
+    );
+  },
+
   fundCard(id: string, amount: number) {
     return request<{ card: VirtualCard; snapshot: WorkspaceSnapshot }>(
       `/api/cards/${encodeURIComponent(id)}/fund`,
@@ -401,6 +440,7 @@ export const api = {
     label: string;
     allowedOrigins: string[];
     webhookUrl?: string;
+    scaToken: string;
   }) {
     return request<{
       key: MerchantGatewayKey;
@@ -412,9 +452,98 @@ export const api = {
     });
   },
 
-  revokeGatewayKey(id: string) {
+  updateGatewayKey(
+    id: string,
+    payload: { label?: string; allowedOrigins?: string[]; scaToken: string },
+  ) {
+    return request<{ key: MerchantGatewayKey }>(`/api/integrations/keys/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  revokeGatewayKey(id: string, scaToken: string) {
     return request<{ ok: boolean }>(`/api/gateway/keys/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+      body: JSON.stringify({ scaToken }),
+    });
+  },
+
+  getIntegrationOverview() {
+    return request<IntegrationOverview>('/api/integrations/overview');
+  },
+
+  rotateGatewayKey(id: string, scaToken: string) {
+    return request<{ key: MerchantGatewayKey; secretKey: string }>(
+      `/api/integrations/keys/${encodeURIComponent(id)}/rotate`,
+      { method: 'POST', body: JSON.stringify({ scaToken }) },
+    );
+  },
+
+  createWebhookEndpoint(payload: {
+    label: string;
+    url?: string;
+    mode?: WebhookEndpointMode;
+    events: WebhookEventType[];
+  }) {
+    return request<{ webhook: WebhookEndpoint; signingSecret: string }>(
+      '/api/integrations/webhooks',
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+  },
+
+  updateWebhookEndpoint(
+    id: string,
+    payload: {
+      active?: boolean;
+      label?: string;
+      url?: string;
+      mode?: WebhookEndpointMode;
+      events?: WebhookEventType[];
+      rotateSecret?: boolean;
+    },
+  ) {
+    return request<{ webhook: WebhookEndpoint; signingSecret?: string }>(
+      `/api/integrations/webhooks/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+    );
+  },
+
+  deleteWebhookEndpoint(id: string) {
+    return request<{ ok: boolean }>(`/api/integrations/webhooks/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  testWebhookEndpoint(id: string) {
+    return request<{ delivery: WebhookDelivery }>(
+      `/api/integrations/webhooks/${encodeURIComponent(id)}/test`,
+      { method: 'POST' },
+    );
+  },
+
+  redeliverWebhook(deliveryId: string) {
+    return request<{ delivery: WebhookDelivery }>(
+      `/api/integrations/webhooks/deliveries/${encodeURIComponent(deliveryId)}/redeliver`,
+      { method: 'POST' },
+    );
+  },
+
+  expireGatewaySession(sessionId: string) {
+    return request<{ session: GatewayCheckoutSession }>(
+      `/api/integrations/sessions/${encodeURIComponent(sessionId)}/expire`,
+      { method: 'POST' },
+    );
+  },
+
+  refundGatewaySession(sessionId: string, payload: { amount?: number; reason?: string } = {}) {
+    return request<{
+      session: GatewayCheckoutSession;
+      refundAmount: number;
+      snapshot: WorkspaceSnapshot;
+    }>(`/api/integrations/sessions/${encodeURIComponent(sessionId)}/refund`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   },
 
@@ -423,7 +552,9 @@ export const api = {
     amount: number;
     title: string;
     reference?: string;
+    customerEmail?: string;
     returnUrl?: string;
+    cancelUrl?: string;
     parentOrigin?: string;
   }) {
     return request<{ session: GatewayCheckoutSession }>('/api/gateway/sessions', {

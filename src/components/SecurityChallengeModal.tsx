@@ -34,6 +34,18 @@ export type SecurityChallengeContext =
       merchantName: string;
       amount: number;
       onAuthorized: (scaToken: string) => Promise<void> | void;
+    }
+  | {
+      mode: 'action-sca';
+      identifier: string;
+      displayName: string;
+      biometricsEnrolled: boolean;
+      action: 'transfer' | 'withdraw' | 'card_reveal' | 'key_manage';
+      target?: string;
+      amount?: number;
+      title: string;
+      subtitle: string;
+      onAuthorized: (scaToken: string) => Promise<void> | void;
     };
 
 interface SecurityChallengeModalProps {
@@ -94,6 +106,20 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({
         if (controller.signal.aborted || resolvedRef.current) return;
         setBusy(true);
         const sca = await api.authorizeGatewaySession(context.sessionId, {
+          method: 'biometric',
+          ...assertion,
+        });
+        resolvedRef.current = true;
+        await context.onAuthorized(sca.scaToken);
+        onClose();
+      } else if (context.mode === 'action-sca') {
+        const assertion = await captureBiometricAssertion(context.identifier, controller.signal);
+        if (controller.signal.aborted || resolvedRef.current) return;
+        setBusy(true);
+        const sca = await api.authorizeScaAction({
+          action: context.action,
+          target: context.target,
+          amount: context.amount,
           method: 'biometric',
           ...assertion,
         });
@@ -174,6 +200,17 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({
         setAuthToken(res.token);
         context.onVerified(res.snapshot);
         onClose();
+      } else if (context.mode === 'action-sca') {
+        const sca = await api.authorizeScaAction({
+          action: context.action,
+          target: context.target,
+          amount: context.amount,
+          method: 'pin',
+          pin: completedPin,
+        });
+        resolvedRef.current = true;
+        await context.onAuthorized(sca.scaToken);
+        onClose();
       } else {
         const sca = await api.authorizeGatewaySession(context.sessionId, {
           method: 'pin',
@@ -224,6 +261,15 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({
                   </h2>
                   <p className="text-xs text-ink-muted truncate">
                     Pay {context.merchantName} · {context.displayName}
+                  </p>
+                </>
+              ) : context.mode === 'action-sca' ? (
+                <>
+                  <h2 className="font-display text-base font-bold text-ink truncate">
+                    {context.title}
+                  </h2>
+                  <p className="text-xs text-ink-muted truncate">
+                    {context.subtitle}
                   </p>
                 </>
               ) : (
@@ -321,7 +367,7 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({
 
           <div className="pt-2 border-t border-border flex items-center justify-between gap-3 text-[11px] text-ink-subtle">
             <span>Biometrics stay on device · ISO PIN check</span>
-            {context.mode !== 'gateway-pay' && context.onFallbackPassword && (
+            {context.mode !== 'gateway-pay' && context.mode !== 'action-sca' && context.onFallbackPassword && (
               <button
                 type="button"
                 onClick={() => {

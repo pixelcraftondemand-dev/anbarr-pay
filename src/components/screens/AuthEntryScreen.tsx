@@ -29,7 +29,13 @@ interface AuthEntryScreenProps {
   onUnlockSuccess: (snapshot: WorkspaceSnapshot) => void;
   onSecurityComplete: (snapshot: WorkspaceSnapshot) => void;
   onSwitchAccount: () => void;
-  onStartPinUnlock?: (identifier: string) => void;
+  onStartPinUnlock?: (profile: {
+    id: string;
+    name: string;
+    handle: string;
+    phone?: string;
+    biometricsEnabled: boolean;
+  }) => void;
 }
 
 function getInitials(name: string): string {
@@ -55,9 +61,6 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
   onSwitchAccount,
   onStartPinUnlock,
 }) => {
-  const [authTab, setAuthTab] = useState<'login' | 'register'>('login');
-  const [usePasswordLogin, setUsePasswordLogin] = useState(false);
-
   const [savedHandle, setSavedHandle] = useState(() => {
     try {
       return localStorage.getItem(LAST_HANDLE_STORAGE_KEY) || '';
@@ -65,6 +68,10 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
       return '';
     }
   });
+  const [authTab, setAuthTab] = useState<'login' | 'register'>(() =>
+    savedHandle ? 'login' : 'register',
+  );
+  const [usePasswordLogin, setUsePasswordLogin] = useState(false);
   const [identifier, setIdentifier] = useState(savedHandle);
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -136,7 +143,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
     setChallengeOpen(true);
   };
 
-  const openSignInChallenge = () => {
+  const openSignInChallenge = async () => {
     const cleanId = identifier.trim();
     if (!cleanId) {
       setError('Enter your @handle or email address first.');
@@ -144,9 +151,24 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
     }
     setError(null);
     if (onStartPinUnlock) {
-      rememberIdentifier(cleanId);
-      onStartPinUnlock(cleanId);
-      return;
+      setBusy(true);
+      try {
+        const res = await api.getUnlockProfile(cleanId);
+        if (!res.found || !res.profile) {
+          setError(
+            `No account found for ${cleanId}. Switch to Register to create your wallet and ${APP_LOCK_CONFIG.pinLength}-digit PIN.`,
+          );
+          return;
+        }
+        rememberIdentifier(res.profile.handle);
+        onStartPinUnlock(res.profile);
+        return;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to look up account.');
+        return;
+      } finally {
+        setBusy(false);
+      }
     }
     setChallengeContext({
       mode: 'pin-signin',
@@ -179,7 +201,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
   const handleConfirmPinComplete = async (pin: string) => {
     if (pin !== firstPin) {
       setConfirmPin('');
-      setError('PINs did not match. Re-enter your 6-digit PIN.');
+      setError(`PINs did not match. Re-enter your ${APP_LOCK_CONFIG.pinLength}-digit PIN.`);
       return;
     }
     setError(null);
@@ -194,7 +216,9 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
       }
     } catch (err) {
       setConfirmPin('');
-      setError(err instanceof Error ? err.message : 'Unable to save 6-digit PIN.');
+      setError(
+        err instanceof Error ? err.message : `Unable to save ${APP_LOCK_CONFIG.pinLength}-digit PIN.`,
+      );
     } finally {
       setBusy(false);
     }
@@ -446,7 +470,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
                         Ready to continue
                       </div>
                       <p className="text-sm text-ink-muted leading-relaxed">
-                        Verify with your {biometricsAvailable && lockedUser.biometricsEnabled ? 'fingerprint sensor or 6-digit PIN' : '6-digit PIN'}. Biometric data stays safely on your device.
+                        Verify with your {biometricsAvailable && lockedUser.biometricsEnabled ? `fingerprint sensor or ${APP_LOCK_CONFIG.pinLength}-digit PIN` : `${APP_LOCK_CONFIG.pinLength}-digit PIN`}. Biometric data stays safely on your device.
                       </p>
                     </div>
 
@@ -461,7 +485,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
                       <span>
                         {biometricsAvailable && lockedUser.biometricsEnabled
                           ? 'Unlock with PIN or Fingerprint'
-                          : 'Enter 6-Digit PIN'}
+                          : `Enter ${APP_LOCK_CONFIG.pinLength}-Digit PIN`}
                       </span>
                     </button>
 
@@ -482,20 +506,20 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
                   </div>
                 </div>
               ) : onboardingUser ? (
-                /* CASE 2: REQUIRED 6-DIGIT PIN & OPTIONAL BIOMETRICS SETUP BEFORE HOMEPAGE */
+                /* CASE 2: REQUIRED PIN & OPTIONAL BIOMETRICS SETUP BEFORE HOMEPAGE */
                 <div className="space-y-6">
                   <div className="pb-4 border-b border-border flex items-center justify-between gap-3">
                     <div>
                       <h2 className="font-display text-xl font-bold text-ink">
                         {setupStage === 'choose'
-                          ? 'Create your 6-digit PIN'
+                          ? `Create your ${APP_LOCK_CONFIG.pinLength}-digit PIN`
                           : setupStage === 'confirm'
-                            ? 'Confirm your 6-digit PIN'
+                            ? `Confirm your ${APP_LOCK_CONFIG.pinLength}-digit PIN`
                             : 'Add Fingerprint / Passkey'}
                       </h2>
                       <p className="text-xs text-ink-muted mt-1">
                         {setupStage === 'choose'
-                          ? 'Avoid identical or sequential numbers such as 111111 or 123456.'
+                          ? 'Avoid identical or sequential numbers.'
                           : setupStage === 'confirm'
                             ? `Verifying PIN for ${onboardingUser.handle}`
                             : 'Optional 1-tap unlock for faster sign-ins and checkout approvals'}
@@ -516,7 +540,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
                       onComplete={handleFirstPinComplete}
                       disabled={busy}
                       error={Boolean(error)}
-                      label="Choose 6 digits for your Anbarr vault"
+                      label={`Choose ${APP_LOCK_CONFIG.pinLength} digits for your Anbarr vault`}
                     />
                   )}
 
@@ -531,7 +555,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
                         onComplete={handleConfirmPinComplete}
                         disabled={busy}
                         error={Boolean(error)}
-                        label={busy ? 'Securing vault PIN...' : 'Re-enter your 6-digit PIN to confirm'}
+                        label={busy ? 'Securing vault PIN...' : `Re-enter your ${APP_LOCK_CONFIG.pinLength}-digit PIN to confirm`}
                       />
                       <button
                         type="button"
@@ -668,16 +692,19 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
                         <div className="space-y-4">
                           <button
                             type="button"
-                            onClick={openSignInChallenge}
-                            className="w-full h-13 rounded-2xl bg-primary hover:bg-primary-hover active:scale-[0.99] text-on-primary text-sm font-semibold inline-flex items-center justify-center gap-2.5 transition-all cursor-pointer"
+                            disabled={busy}
+                            onClick={() => void openSignInChallenge()}
+                            className="w-full h-13 rounded-2xl bg-primary hover:bg-primary-hover active:scale-[0.99] disabled:opacity-60 text-on-primary text-sm font-semibold inline-flex items-center justify-center gap-2.5 transition-all cursor-pointer"
                           >
                             <span className="material-symbols-outlined text-[20px]">
                               {biometricsAvailable ? 'fingerprint' : 'dialpad'}
                             </span>
                             <span>
-                              {biometricsAvailable
-                                ? 'Continue with PIN or Fingerprint'
-                                : `Continue with ${APP_LOCK_CONFIG.pinLength}-Digit PIN`}
+                              {busy
+                                ? 'Checking account...'
+                                : biometricsAvailable
+                                  ? 'Continue with PIN or Fingerprint'
+                                  : `Continue with ${APP_LOCK_CONFIG.pinLength}-Digit PIN`}
                             </span>
                           </button>
 
@@ -913,12 +940,10 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
               )}
             </div>
 
-            {/* Quiet Fintech Trust Footer Inside Form Perimeter */}
+            {/* Minimal Copyright Footer */}
             <div className="pt-5 mt-6 border-t border-border flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-subtle">
-              <span className="font-mono">
-                {typeof window !== 'undefined' ? window.location.host : 'anbarr.pay'}
-              </span>
-              <span>Encrypted session · Scrypt &amp; WebAuthn verified</span>
+              <span>© {new Date().getFullYear()} Anbarr Pay. All rights reserved.</span>
+              <span>Privacy · Terms</span>
             </div>
           </section>
         </div>

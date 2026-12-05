@@ -195,8 +195,8 @@ export const LockScreen: React.FC<LockScreenProps> = ({
       style={{ fontFamily: '"Inter", system-ui, -apple-system, BlinkMacSystemFont, sans-serif' }}
     >
       <div className="mx-auto h-full w-full max-w-[430px] min-w-[320px] px-6 pb-safe flex flex-col justify-between">
-        {/* Top section (~35% height): top space, 48px logo, greeting, helper, PIN dots */}
-        <div className="pt-8 min-[700px]:pt-[48px] flex-1 max-h-[38dvh] flex flex-col items-center justify-center text-center">
+        {/* Top section (~35% height): 48px top space, 48px logo, greeting, helper, PIN dots */}
+        <div className="pt-[48px] flex flex-col items-center justify-start text-center">
           <div className="w-12 h-12 rounded-2xl bg-[#2B3FE0] dark:bg-[#5E7BFF] flex items-center justify-center shrink-0">
             <svg
               width="24"
@@ -214,7 +214,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
             </svg>
           </div>
 
-          <h1 className="mt-4 min-[700px]:mt-5 text-[22px] font-semibold leading-tight tracking-tight text-[#0B0F14] dark:text-[#F8FAFC]">
+          <h1 className="mt-5 text-[22px] font-semibold leading-tight tracking-tight text-[#0B0F14] dark:text-[#F8FAFC]">
             {headingText}
           </h1>
 
@@ -222,7 +222,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
             {helperText}
           </p>
 
-          <div className="mt-5 min-[700px]:mt-6">
+          <div className="mt-6">
             <PinDots
               length={lock.pinLength}
               filledCount={lock.digits.length}
@@ -238,15 +238,15 @@ export const LockScreen: React.FC<LockScreenProps> = ({
         </div>
 
         {/* Bottom section: 3x4 keypad + Forgot PIN? */}
-        <div className="pb-4 min-[700px]:pb-6 flex flex-col items-center">
-          {lock.requiresFullLogin ? (
+        <div className="pb-4 sm:pb-6 flex flex-col items-center">
+          {lock.requiresFullLogin || lock.accountNotFound ? (
             <div className="w-full max-w-[300px] pb-8 space-y-3 text-center">
               <button
                 type="button"
                 onClick={onRequireFullLogin}
                 className="w-full h-12 rounded-full bg-[#2B3FE0] dark:bg-[#5E7BFF] text-white text-[14px] font-semibold cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B3FE0]"
               >
-                Sign in with email and password
+                {lock.accountNotFound ? 'Sign in or create account' : 'Sign in with email and password'}
               </button>
             </div>
           ) : (
@@ -262,7 +262,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 onBiometric={() => void lock.triggerBiometrics()}
               />
 
-              <div className="mt-4 min-[700px]:mt-6 min-h-[48px] flex items-center justify-center">
+              <div className="mt-5 min-h-[48px] flex items-center justify-center gap-4">
                 {lock.mode === 'unlock' ? (
                   <button
                     type="button"

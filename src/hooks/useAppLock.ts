@@ -84,6 +84,7 @@ export function useAppLock({
   const [biometricAvailable, setBiometricAvailable] = useState(false);
   const [biometricPrompting, setBiometricPrompting] = useState(false);
   const [biometricFailures, setBiometricFailures] = useState(0);
+  const [accountNotFound, setAccountNotFound] = useState(false);
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
 
   const verifyingRef = useRef(false);
@@ -111,6 +112,7 @@ export function useAppLock({
     setPersistedLockout(loadLockoutState(userId));
     autoPromptedRef.current = false;
     setBiometricFailures(0);
+    setAccountNotFound(false);
   }, [userId]);
 
   useEffect(() => {
@@ -421,7 +423,17 @@ export function useAppLock({
           } catch (err) {
             const rawMsg = err instanceof Error ? err.message : '';
             if (rawMsg.toLowerCase().includes('account not found')) {
-              onRequireFullLogin();
+              const notFoundMsg = 'Account not found. Check your handle or register first.';
+              setAccountNotFound(true);
+              setError(notFoundMsg);
+              setLiveAnnouncement(notFoundMsg);
+              setVisualStatus('error');
+              setShakeTrigger((c) => c + 1);
+              triggerVibration(APP_LOCK_CONFIG.hapticErrorPattern);
+              window.setTimeout(() => {
+                setDigits('');
+                setVisualStatus('idle');
+              }, APP_LOCK_CONFIG.wrongPinShakeMs);
               return;
             }
             // If offline and PBKDF2 local digest verified cleanly, allow unlock in offline PWA mode
@@ -522,6 +534,7 @@ export function useAppLock({
     totalFailures: persistedLockout.totalFailures,
     biometricAvailable: mode === 'unlock' && biometricsEnabled && biometricAvailable,
     biometricPrompting,
+    accountNotFound,
     liveAnnouncement,
     appendDigit,
     backspace,

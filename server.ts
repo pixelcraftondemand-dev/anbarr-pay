@@ -1,676 +1,166 @@
-import 'dotenv/config';
-if (!process.env.DISABLE_HMR) {
-  process.env.DISABLE_HMR = 'true';
-}
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import express, { type Request, type Response, type NextFunction } from 'express';
+import { fileURLToPath } from 'node:url';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import {
+  AnbarrDatabase,
+  fromMinor,
+  toMinor,
+  type StoredCard,
+  type StoredCheckoutSession,
+  type StoredListing,
+  type StoredMerchantKey,
+  type StoredMeter,
+  type StoredOrder,
+  type StoredPaymentRequest,
+  type StoredRecipient,
+  type StoredSecurityEvent,
+  type StoredTransaction,
+  type StoredUser,
+  type StoredWebhookDelivery,
+  type StoredWebhookEndpoint,
+  type WebhookEndpointMode,
+  type WebhookEventType,
+} from './server/db';
+import {
+  dispatchExternalPayoutRail,
+  dispatchPinResetOtp,
+  generateUtilityToken,
+  generateVirtualCardPanDetails,
+} from './server/rails';
+import {
+  createRateLimiter,
+  hashPassword,
+  hashSha256,
+  isValidPin,
+  normalizeHandle,
+  sanitizeText,
+  sendPinnedHttpsWebhook,
+  signGatewayPayload,
+  signWebhookHeader,
+  validateHttpsWebhookUrl,
+  validateIsoPinStrength,
+  verifyPassword,
+  verifySha256TimingSafe,
+  verifyWebhookSignatureHeader,
+} from './server/security';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
-const IS_PROD = process.env.NODE_ENV === 'production';
+const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7;
+const SCA_TTL_MS = 120 * 1000;
+const RESERVE_BPS = 1500; // 15% of settled gateway checkouts held in merchant refund reserve
 
-const DATA_DIR = path.resolve(process.cwd(), '.data');
-const STORE_FILE = path.resolve(DATA_DIR, 'anbarr-store.json');
-if (!STORE_FILE.startsWith(DATA_DIR + path.sep)) {
-  throw new Error('Invalid data store path');
+const PIN_LOCKOUT_STEPS_MS = [30 * 1000, 5 * 60 * 1000, 30 * 60 * 1000] as const;
+const MAX_PIN_ATTEMPTS_PER_ROUND = 5;
+const MAX_TOTAL_PIN_ATTEMPTS = 10;
+
+const VALID_CHANNELS = new Set(['anbarr', 'orange', 'africell', 'qmoney', 'bank']);
+const VALID_CATEGORIES = new Set(['Goods', 'Services', 'Wholesale', 'Digital']);
+const VALID_PROVIDERS = new Set(['EDSA', 'NRA', 'GUMA', 'Airtime']);
+const VALID_WEBHOOK_EVENTS: Set<WebhookEventType> = new Set([
+  'checkout.session.created',
+  'payment.succeeded',
+  'payment.refunded',
+  'checkout.session.expired',
+  'webhook.test',
+]);
+const WEBHOOK_RETRY_DELAYS_MS = [5_000, 30_000, 120_000] as const;
+
+const KYC_LIMITS = {
+  standard: {
+    perTransactionMax: 2_500,
+    dailyOutflowMax: 5_000,
+    maxWalletBalance: 25_000,
+    maxVirtualCards: 2,
+  },
+  verified: {
+    perTransactionMax: 250_000,
+    dailyOutflowMax: 1_000_000,
+    maxWalletBalance: 5_000_000,
+    maxVirtualCards: 10,
+  },
+} as const;
+
+export interface AppServerOptions {
+  dbPath?: string;
+  isProd?: boolean;
+  attachVite?: boolean;
+  disableWorker?: boolean;
 }
 
-interface StoredBiometricCredential {
-  id: string;
-  publicKeySpki: string;
-  algorithm: number;
-  counter: number;
-  deviceLabel: string;
-  createdAt: string;
+function roundMoney(n: number): number {
+  return fromMinor(toMinor(n));
 }
 
-interface StoredUser {
-  id: string;
-  name: string;
-  handle: string;
-  email: string;
-  phone: string;
-  role: 'buyer' | 'merchant';
-  kycTier: 'standard' | 'verified';
-  idReference?: string;
-  passwordHash: string;
-  passwordSalt: string;
-  pinHash?: string;
-  pinSalt?: string;
-  failedPinAttempts?: number;
-  totalFailedPinAttempts?: number;
-  pinLockedUntil?: number;
-  pinLockoutTier?: number;
-  biometricPreviewEnabled?: boolean;
-  biometricCredentials?: StoredBiometricCredential[];
-  balance: number;
-  createdAt: string;
+function parsePositiveAmount(raw: unknown, max = 100_000_000): number | null {
+  const num = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(num) || num <= 0 || num > max) return null;
+  const rounded = roundMoney(num);
+  return rounded > 0 ? rounded : null;
 }
 
-interface StoredTransaction {
-  id: string;
-  userId: string;
-  type:
-    | 'deposit'
-    | 'withdrawal'
-    | 'transfer_out'
-    | 'transfer_in'
-    | 'escrow_hold'
-    | 'escrow_release'
-    | 'escrow_refund'
-    | 'card_load'
-    | 'card_unload'
-    | 'bill_payment'
-    | 'gateway_checkout';
-  status: 'completed' | 'in_escrow' | 'refunded';
-  amount: number;
-  fee: number;
-  direction: 'credit' | 'debit';
-  channel: 'anbarr' | 'orange' | 'africell' | 'qmoney' | 'bank';
-  counterpartyName: string;
-  counterpartyHandle?: string;
-  note: string;
-  orderId?: string;
-  receiptToken?: string;
-  createdAt: string;
-  balanceAfter: number;
+function newId(prefix: string): string {
+  return `${prefix}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 }
 
-interface StoredListing {
-  id: string;
-  sellerId: string;
-  sellerName: string;
-  sellerHandle: string;
-  title: string;
-  description: string;
-  category: 'Goods' | 'Services' | 'Wholesale' | 'Digital';
-  price: number;
-  escrowEnabled: boolean;
-  active: boolean;
-  createdAt: string;
+function computeTransferFee(channel: string, amount: number): number {
+  if (channel === 'anbarr' || channel === 'bank') return 0;
+  return Math.min(25, roundMoney(amount * 0.005));
 }
 
-interface StoredOrder {
-  id: string;
-  listingId?: string;
-  title: string;
-  buyerId: string;
-  buyerName: string;
-  buyerHandle: string;
-  sellerId: string;
-  sellerName: string;
-  sellerHandle: string;
-  quantity: number;
-  totalAmount: number;
-  note: string;
-  status: 'in_escrow' | 'completed' | 'refunded';
-  createdAt: string;
-  updatedAt: string;
-}
-
-interface StoredPaymentRequest {
-  code: string;
-  creatorId: string;
-  creatorName: string;
-  creatorHandle: string;
-  title: string;
-  amount: number;
-  status: 'open' | 'paid' | 'cancelled';
-  paidByHandle?: string;
-  createdAt: string;
-  paidAt?: string;
-}
-
-interface StoredCard {
-  id: string;
-  userId: string;
-  label: string;
-  last4: string;
-  maskedNumber: string;
-  fullNumber: string;
-  expiry: string;
-  cvv: string;
-  balance: number;
-  monthlyLimit: number;
-  frozen: boolean;
-  createdAt: string;
-}
-
-interface StoredRecipient {
-  id: string;
-  ownerId: string;
-  name: string;
-  handleOrAccount: string;
-  channel: 'anbarr' | 'orange' | 'africell' | 'qmoney' | 'bank';
-  createdAt: string;
-}
-
-interface StoredMeter {
-  id: string;
-  ownerId: string;
-  provider: 'EDSA' | 'NRA' | 'GUMA' | 'Airtime';
-  accountNumber: string;
-  label: string;
-  createdAt: string;
-}
-
-interface StoredMerchantKey {
-  id: string;
-  ownerId: string;
-  label: string;
-  publicKey: string;
-  secretKeyHash: string;
-  secretKeyPrefix: string;
-  webhookSecret: string;
-  allowedOrigins: string[];
-  webhookUrl?: string;
-  active: boolean;
-  createdAt: string;
-}
-
-interface StoredCheckoutSession {
-  id: string;
-  merchantId: string;
-  merchantName: string;
-  merchantHandle: string;
-  publicKey: string;
-  amount: number;
-  title: string;
-  reference?: string;
-  returnUrl?: string;
-  parentOrigin?: string;
-  allowedOrigins: string[];
-  status: 'open' | 'paid' | 'expired';
-  payerId?: string;
-  payerHandle?: string;
-  transactionId?: string;
-  proofSignature?: string;
-  createdAt: string;
-  expiresAt: string;
-  paidAt?: string;
-}
-
-interface StoredSecurityEvent {
-  id: string;
-  userId: string;
-  eventType:
-    | 'login_success'
-    | 'login_failed'
-    | 'pin_changed'
-    | 'pin_locked'
-    | 'biometric_enrolled'
-    | 'biometric_removed'
-    | 'biometric_verified'
-    | 'sca_authorized'
-    | 'gateway_key_created'
-    | 'gateway_key_revoked'
-    | 'gateway_payment';
-  method: 'pin' | 'biometric' | 'password' | 'gateway' | 'system';
-  outcome: 'success' | 'blocked' | 'failure';
-  detail: string;
-  createdAt: string;
-}
-
-interface StoreData {
-  users: StoredUser[];
-  transactions: StoredTransaction[];
-  listings: StoredListing[];
-  orders: StoredOrder[];
-  paymentRequests: StoredPaymentRequest[];
-  cards: StoredCard[];
-  recipients: StoredRecipient[];
-  meters: StoredMeter[];
-  merchantKeys: StoredMerchantKey[];
-  checkoutSessions: StoredCheckoutSession[];
-  securityEvents: StoredSecurityEvent[];
-}
-
-interface SessionRecord {
-  userId: string;
-  expiresAt: number;
-}
-
-interface WebAuthnChallengeRecord {
-  challenge: string;
-  challengeId: string;
-  userId?: string;
-  rpId: string;
-  type: 'register' | 'login';
-  expiresAt: number;
-}
-
-interface ScaAuthorizationRecord {
-  token: string;
-  userId: string;
-  sessionId: string;
-  amount: number;
-  method: 'pin' | 'biometric';
-  expiresAt: number;
-}
-
-interface PinResetOtpRecord {
-  userId: string;
-  otpHash: string;
-  otpSalt: string;
-  attempts: number;
-  expiresAt: number;
-}
-
-interface PinResetTokenRecord {
-  userId: string;
-  expiresAt: number;
-}
-
-const sessions = new Map<string, SessionRecord>();
-const webauthnChallenges = new Map<string, WebAuthnChallengeRecord>();
-const scaAuthorizations = new Map<string, ScaAuthorizationRecord>();
-const pinResetOtps = new Map<string, PinResetOtpRecord>();
-const pinResetTokens = new Map<string, PinResetTokenRecord>();
-
-function emptyStore(): StoreData {
-  return {
-    users: [],
-    transactions: [],
-    listings: [],
-    orders: [],
-    paymentRequests: [],
-    cards: [],
-    recipients: [],
-    meters: [],
-    merchantKeys: [],
-    checkoutSessions: [],
-    securityEvents: [],
-  };
-}
-
-function loadStore(): StoreData {
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
+function sanitizeMetadata(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= 12) break;
+    const cleanKey = sanitizeText(k, 40);
+    if (!cleanKey) continue;
+    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+      out[cleanKey] = String(v).slice(0, 160);
+      count += 1;
     }
-    if (!fs.existsSync(STORE_FILE)) {
-      const initial = emptyStore();
-      fs.writeFileSync(STORE_FILE, JSON.stringify(initial, null, 2), 'utf8');
-      return initial;
-    }
-    const raw = fs.readFileSync(STORE_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<StoreData>;
-    return {
-      users: Array.isArray(parsed.users) ? parsed.users : [],
-      transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
-      listings: Array.isArray(parsed.listings) ? parsed.listings : [],
-      orders: Array.isArray(parsed.orders) ? parsed.orders : [],
-      paymentRequests: Array.isArray(parsed.paymentRequests) ? parsed.paymentRequests : [],
-      cards: Array.isArray(parsed.cards) ? parsed.cards : [],
-      recipients: Array.isArray(parsed.recipients) ? parsed.recipients : [],
-      meters: Array.isArray(parsed.meters) ? parsed.meters : [],
-      merchantKeys: Array.isArray(parsed.merchantKeys) ? parsed.merchantKeys : [],
-      checkoutSessions: Array.isArray(parsed.checkoutSessions) ? parsed.checkoutSessions : [],
-      securityEvents: Array.isArray(parsed.securityEvents) ? parsed.securityEvents : [],
-    };
-  } catch {
-    return emptyStore();
   }
+  return count > 0 ? out : undefined;
 }
 
-const store: StoreData = loadStore();
-
-function saveStore(): void {
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    fs.writeFileSync(STORE_FILE, JSON.stringify(store, null, 2), 'utf8');
-  } catch (err) {
-    console.error('Failed to persist store:', err);
-  }
-}
-
-function roundMoney(value: number): number {
-  return Math.round(value * 100) / 100;
-}
-
-function parsePositiveAmount(raw: unknown, max = 10_000_000): number | null {
-  const num =
-    typeof raw === 'number'
-      ? raw
-      : typeof raw === 'string'
-        ? Number(raw.replace(/,/g, '').trim())
-        : NaN;
-  if (!Number.isFinite(num) || num <= 0 || num > max) {
-    return null;
-  }
-  return roundMoney(num);
-}
-
-function sanitizeText(raw: unknown, maxLen: number): string {
-  if (typeof raw !== 'string') return '';
-  return raw.trim().slice(0, maxLen);
-}
-
-function normalizeHandle(raw: unknown): string {
-  if (typeof raw !== 'string') return '';
-  return raw.trim().toLowerCase().replace(/^@+/, '').replace(/[^a-z0-9_]/g, '');
-}
-
-const SCRYPT_PARAMS = { N: 16384, r: 8, p: 1 } as const;
-
-function hashPassword(password: string, salt: string): string {
-  return crypto.scryptSync(password, salt, 64, SCRYPT_PARAMS).toString('hex');
-}
-
-function verifyPassword(password: string, salt: string, expectedHash: string): boolean {
-  const computed = crypto.scryptSync(password, salt, 64, SCRYPT_PARAMS);
-  const expected = Buffer.from(expectedHash, 'hex');
-  if (computed.length !== expected.length) return false;
-  return crypto.timingSafeEqual(computed, expected);
-}
-
-function hashSecretKey(secretKey: string): string {
-  return crypto.createHash('sha256').update(secretKey, 'utf8').digest('hex');
-}
-
-function verifySecretKey(secretKey: string, expectedHash: string): boolean {
-  const computed = Buffer.from(hashSecretKey(secretKey), 'hex');
-  const expected = Buffer.from(expectedHash, 'hex');
-  if (computed.length !== expected.length) return false;
-  return crypto.timingSafeEqual(computed, expected);
-}
-
-function createSession(userId: string): string {
-  const token = crypto.randomBytes(32).toString('hex');
-  sessions.set(token, {
-    userId,
-    expiresAt: Date.now() + 24 * 60 * 60 * 1000,
-  });
-  return token;
-}
-
-function getSessionUser(req: Request): StoredUser | null {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return null;
-  }
-  const token = authHeader.slice('Bearer '.length).trim();
-  if (!token) return null;
-  const session = sessions.get(token);
-  if (!session) return null;
-  if (Date.now() > session.expiresAt) {
-    sessions.delete(token);
-    return null;
-  }
-  return store.users.find((u) => u.id === session.userId) ?? null;
-}
-
-function requireAuth(req: Request, res: Response, next: NextFunction): void {
-  const user = getSessionUser(req);
-  if (!user) {
-    res.status(401).json({ error: 'Authentication required' });
-    return;
-  }
-  res.locals.user = user;
-  next();
-}
-
-function recordSecurityEvent(
-  userId: string,
-  eventType: StoredSecurityEvent['eventType'],
-  method: StoredSecurityEvent['method'],
-  outcome: StoredSecurityEvent['outcome'],
-  detail: string,
-): void {
-  store.securityEvents.push({
-    id: newId('SEC'),
-    userId,
-    eventType,
-    method,
-    outcome,
-    detail: sanitizeText(detail, 180),
-    createdAt: new Date().toISOString(),
-  });
-  if (store.securityEvents.length > 1500) {
-    store.securityEvents.splice(0, store.securityEvents.length - 1500);
-  }
-}
-
-function isValidPin(pin: unknown): pin is string {
-  return typeof pin === 'string' && /^(?:\d{4}|\d{6})$/.test(pin);
-}
-
-/** Reject weak repeated, sequential, or predictable numeric PINs (supports 4-digit and 6-digit lengths). */
-function validateIsoPinStrength(pin: string): string | null {
-  if (!isValidPin(pin)) {
-    return 'PIN must be 4 or 6 numeric digits.';
-  }
-  if (/^(\d)\1+$/.test(pin)) {
-    return `Avoid repeated digits like ${pin}.`;
-  }
-  const digits = pin.split('').map(Number);
-  const ascending = digits.every((d, i) => i === 0 || d === (digits[i - 1] + 1) % 10);
-  const descending = digits.every((d, i) => i === 0 || (d + 1) % 10 === digits[i - 1]);
-  if (ascending || descending) {
-    return `Avoid sequential PINs like ${pin}.`;
-  }
-  if (
-    pin.length === 4 &&
-    (/^(\d{2})\1$/.test(pin) || /^(\d)\1(\d)\2$/.test(pin) || pin === '2580' || pin === '0852')
-  ) {
-    return 'Avoid predictable repeating or keypad patterns.';
-  }
-  if (
-    pin.length === 6 &&
-    (/^(\d{2})\1\1$/.test(pin) || /^(\d)\1(\d)\2(\d)\3$/.test(pin) || /^(\d{3})\1$/.test(pin))
-  ) {
-    return 'Avoid predictable repeating PIN patterns.';
-  }
-  return null;
-}
-
-const PIN_LOCKOUT_DURATIONS_MS = [
-  30 * 1000,
-  5 * 60 * 1000,
-  30 * 60 * 1000,
-] as const;
-
-function verifyUserPinWithLockout(
-  user: StoredUser,
-  pin: string,
-): { ok: true } | { ok: false; status: number; error: string } {
-  const now = Date.now();
-  if ((user.totalFailedPinAttempts || 0) >= 10) {
-    return {
-      ok: false,
-      status: 423,
-      error: 'Too many failed PIN attempts. Sign in with email and password.',
-    };
-  }
-  if (user.pinLockedUntil && now < user.pinLockedUntil) {
-    const secs = Math.max(1, Math.ceil((user.pinLockedUntil - now) / 1000));
-    recordSecurityEvent(user.id, 'login_failed', 'pin', 'blocked', `PIN attempt during active ${secs}s lockout`);
-    saveStore();
-    return {
-      ok: false,
-      status: 429,
-      error: `Too many failed PIN attempts. Try again in ${secs}s.`,
-    };
-  }
-  if (!user.pinHash || !user.pinSalt) {
-    return { ok: false, status: 400, error: 'PIN has not been set up for this account.' };
-  }
-  if (!verifyPassword(pin, user.pinSalt, user.pinHash)) {
-    const nextAttempts = (user.failedPinAttempts || 0) + 1;
-    const nextTotal = (user.totalFailedPinAttempts || 0) + 1;
-    user.failedPinAttempts = nextAttempts;
-    user.totalFailedPinAttempts = nextTotal;
-
-    if (nextTotal >= 10) {
-      user.failedPinAttempts = 0;
-      user.pinLockedUntil = undefined;
-      recordSecurityEvent(user.id, 'pin_locked', 'pin', 'blocked', 'Account locked after 10 total failed PIN attempts');
-      saveStore();
-      return {
-        ok: false,
-        status: 423,
-        error: 'Too many failed PIN attempts. Sign in with email and password.',
-      };
-    }
-
-    if (nextAttempts >= 5) {
-      const tier = Math.min(user.pinLockoutTier || 0, PIN_LOCKOUT_DURATIONS_MS.length - 1);
-      const durationMs = PIN_LOCKOUT_DURATIONS_MS[tier];
-      const secs = Math.round(durationMs / 1000);
-      user.pinLockedUntil = now + durationMs;
-      user.failedPinAttempts = 0;
-      user.pinLockoutTier = (user.pinLockoutTier || 0) + 1;
-      recordSecurityEvent(user.id, 'pin_locked', 'pin', 'blocked', `PIN locked for ${secs}s after 5 failed attempts`);
-      saveStore();
-      return {
-        ok: false,
-        status: 429,
-        error: `Too many failed PIN attempts. Try again in ${secs}s.`,
-      };
-    }
-
-    const left = 5 - nextAttempts;
-    recordSecurityEvent(
-      user.id,
-      'login_failed',
-      'pin',
-      'failure',
-      `Incorrect PIN (${left} ${left === 1 ? 'attempt' : 'attempts'} left)`,
-    );
-    saveStore();
-    return {
-      ok: false,
-      status: 401,
-      error: `Incorrect PIN. ${left} ${left === 1 ? 'attempt' : 'attempts'} left.`,
-    };
-  }
-  user.failedPinAttempts = 0;
-  user.totalFailedPinAttempts = 0;
-  user.pinLockedUntil = undefined;
-  user.pinLockoutTier = 0;
-  saveStore();
-  return { ok: true };
-}
-
-function isOriginAllowed(origin: string | undefined, allowedOrigins: string[]): boolean {
-  if (allowedOrigins.includes('*')) return true;
-  if (!origin) return false;
-  return allowedOrigins.some((allowed) => allowed.toLowerCase() === origin.toLowerCase());
-}
-
-function isPrivateOrLoopbackHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
-  if (
-    lower === 'localhost' ||
-    lower === '127.0.0.1' ||
-    lower === '::1' ||
-    lower === '0.0.0.0' ||
-    lower.endsWith('.local') ||
-    lower.endsWith('.internal')
-  ) {
-    return true;
-  }
-  if (/^10\./.test(lower) || /^192\.168\./.test(lower) || /^169\.254\./.test(lower)) {
-    return true;
-  }
-  const m172 = /^172\.(\d+)\./.exec(lower);
-  if (m172) {
-    const second = Number(m172[1]);
-    if (second >= 16 && second <= 31) return true;
-  }
-  return false;
-}
-
-function validateHttpsWebhookUrl(raw: unknown): { ok: true; url?: string } | { ok: false; error: string } {
-  const clean = sanitizeText(raw, 300);
-  if (!clean) return { ok: true, url: undefined };
+function sanitizeRedirectUrl(raw: unknown): string | undefined {
+  const clean = sanitizeText(raw, 240);
+  if (!clean) return undefined;
   try {
     const parsed = new URL(clean);
-    if (parsed.protocol !== 'https:') {
-      return { ok: false, error: 'Webhook URL must use HTTPS.' };
-    }
-    if (isPrivateOrLoopbackHost(parsed.hostname)) {
-      return { ok: false, error: 'Webhook URL cannot point to loopback or private network addresses.' };
-    }
-    return { ok: true, url: parsed.toString() };
-  } catch {
-    return { ok: false, error: 'Enter a valid HTTPS webhook URL.' };
-  }
-}
-
-function signGatewayPayload(payload: Record<string, unknown>, secret: string): string {
-  return crypto
-    .createHmac('sha256', secret)
-    .update(JSON.stringify(payload), 'utf8')
-    .digest('hex');
-}
-
-function verifyGatewayBiometricAssertion(
-  user: StoredUser,
-  payload: {
-    challengeId: string;
-    credentialId: string;
-    clientDataJSON: string;
-    authenticatorData: string;
-    signature: string;
-  },
-): { ok: true } | { ok: false; error: string } {
-  const record = webauthnChallenges.get(payload.challengeId);
-  webauthnChallenges.delete(payload.challengeId);
-  if (!record || record.type !== 'login' || record.userId !== user.id || Date.now() > record.expiresAt) {
-    return { ok: false, error: 'Biometric challenge expired or mismatched. Try again.' };
-  }
-  const cred = user.biometricCredentials?.find((c) => c.id === payload.credentialId);
-  if (!cred) {
-    return { ok: false, error: 'Biometric credential not linked to your wallet.' };
-  }
-  try {
-    const clientData = JSON.parse(
-      Buffer.from(payload.clientDataJSON, 'base64url').toString('utf8'),
-    ) as { type?: string; challenge?: string; origin?: string };
     if (
-      clientData.type !== 'webauthn.get' ||
-      clientData.challenge !== record.challenge ||
-      !clientData.origin ||
-      !isAllowedWebAuthnOrigin(clientData.origin, record.rpId)
+      parsed.protocol === 'https:' ||
+      (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1'))
     ) {
-      return { ok: false, error: 'Biometric origin or challenge mismatch.' };
+      return parsed.toString();
     }
-
-    const authData = Buffer.from(payload.authenticatorData, 'base64url');
-    if (authData.length < 37) {
-      return { ok: false, error: 'Invalid authenticator assertion.' };
-    }
-    const expectedRpHash = crypto.createHash('sha256').update(record.rpId).digest();
-    if (!crypto.timingSafeEqual(authData.subarray(0, 32), expectedRpHash)) {
-      return { ok: false, error: 'Biometric RP ID hash mismatch.' };
-    }
-    if ((authData[32] & 0x01) === 0 || (authData[32] & 0x04) === 0) {
-      return { ok: false, error: 'Biometric user verification (UP+UV) is required by FIDO2/ISO policy.' };
-    }
-    const nextCounter = authData.readUInt32BE(33);
-    if (cred.counter > 0 && nextCounter > 0 && nextCounter <= cred.counter) {
-      return { ok: false, error: 'Biometric replay counter rejected.' };
-    }
-
-    const validSig = verifyWebAuthnAssertionSignature(
-      cred.publicKeySpki,
-      payload.authenticatorData,
-      payload.clientDataJSON,
-      payload.signature,
-    );
-    if (!validSig) {
-      return { ok: false, error: 'Biometric cryptographic signature failed.' };
-    }
-
-    cred.counter = nextCounter;
-    return { ok: true };
   } catch {
-    return { ok: false, error: 'Unable to parse biometric assertion.' };
+    // ignore invalid URL
+  }
+  return undefined;
+}
+
+function parseWebhookEvents(raw: unknown): WebhookEventType[] {
+  if (!Array.isArray(raw)) {
+    return ['checkout.session.created', 'payment.succeeded', 'payment.refunded', 'checkout.session.expired'];
+  }
+  const filtered = raw.filter(
+    (ev): ev is WebhookEventType => typeof ev === 'string' && VALID_WEBHOOK_EVENTS.has(ev as WebhookEventType),
+  );
+  return filtered.length > 0 ? Array.from(new Set(filtered)) : ['payment.succeeded', 'payment.refunded'];
+}
+
+function isOriginAllowed(originHeader: string | undefined, allowedOrigins: string[]): boolean {
+  if (allowedOrigins.includes('*')) return true;
+  if (!originHeader) return false;
+  try {
+    const origin = new URL(originHeader).origin;
+    return allowedOrigins.includes(origin);
+  } catch {
+    return false;
   }
 }
 
@@ -716,112 +206,133 @@ function verifyWebAuthnAssertionSignature(
   }
 }
 
-function toPublicProfile(user: StoredUser) {
-  const escrowHeldBalance = roundMoney(
-    store.orders
-      .filter((o) => o.buyerId === user.id && o.status === 'in_escrow')
-      .reduce((acc, o) => acc + o.totalAmount, 0),
-  );
+function toPublicCard(card: StoredCard) {
   return {
-    id: user.id,
-    name: user.name,
-    handle: '@' + user.handle,
-    email: user.email,
-    phone: user.phone,
-    role: user.role,
-    kycTier: user.kycTier || 'standard',
-    idReference: user.idReference,
-    hasPin: Boolean(user.pinHash && user.pinSalt),
-    biometricsEnabled:
-      (user.biometricCredentials?.length ?? 0) > 0 || Boolean(user.biometricPreviewEnabled),
-    biometricDevices: (user.biometricCredentials ?? []).map((c) => ({
-      id: c.id,
-      deviceLabel: c.deviceLabel,
-      createdAt: c.createdAt,
-    })),
-    balance: roundMoney(user.balance),
-    escrowHeldBalance,
-    createdAt: user.createdAt,
+    id: card.id,
+    userId: card.userId,
+    label: card.label,
+    last4: card.last4,
+    maskedNumber: card.maskedNumber,
+    expiry: card.expiry,
+    balance: roundMoney(card.balance),
+    monthlyLimit: roundMoney(card.monthlyLimit),
+    frozen: card.frozen,
+    createdAt: card.createdAt,
   };
 }
 
-function buildSnapshot(user: StoredUser) {
-  const userTxs = store.transactions
-    .filter((t) => t.userId === user.id)
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-
+function toPublicGatewayKey(k: StoredMerchantKey) {
   return {
-    user: toPublicProfile(user),
-    transactions: userTxs.slice(0, 15),
-    totalTransactions: userTxs.length,
-    orders: store.orders
-      .filter((o) => o.buyerId === user.id || o.sellerId === user.id)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-    paymentRequests: store.paymentRequests
-      .filter((p) => p.creatorId === user.id)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-    cards: store.cards
-      .filter((c) => c.userId === user.id)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-    recipients: store.recipients
-      .filter((r) => r.ownerId === user.id)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-    meters: store.meters
-      .filter((m) => m.ownerId === user.id)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    id: k.id,
+    label: k.label,
+    publicKey: k.publicKey,
+    secretKeyPrefix: k.secretKeyPrefix,
+    allowedOrigins: k.allowedOrigins,
+    webhookUrl: k.webhookUrl,
+    active: k.active,
+    lastUsedAt: k.lastUsedAt,
+    createdAt: k.createdAt,
   };
 }
 
-function newId(prefix: string): string {
-  return `${prefix}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+function toPublicWebhookEndpoint(w: StoredWebhookEndpoint) {
+  return {
+    id: w.id,
+    label: w.label,
+    url: w.url,
+    mode: w.mode,
+    secretPrefix: w.secretPrefix,
+    events: w.events,
+    active: w.active,
+    lastStatus: w.lastStatus,
+    lastDeliveryAt: w.lastDeliveryAt,
+    createdAt: w.createdAt,
+  };
 }
 
-function generateCardDetails() {
-  const digits = Array.from({ length: 12 }, () => crypto.randomInt(0, 10)).join('');
-  const fullRaw = '4520' + digits;
-  const fullNumber = fullRaw.replace(/(.{4})/g, '$1 ').trim();
-  const last4 = fullRaw.slice(-4);
-  const maskedNumber = `•••• •••• •••• ${last4}`;
-  const now = new Date();
-  const expMonth = String(now.getMonth() + 1).padStart(2, '0');
-  const expYear = String((now.getFullYear() + 3) % 100).padStart(2, '0');
-  const cvv = String(crypto.randomInt(100, 1000));
-  return { fullNumber, last4, maskedNumber, expiry: `${expMonth}/${expYear}`, cvv };
+function toPublicWebhookDelivery(d: StoredWebhookDelivery) {
+  return {
+    id: d.id,
+    endpointId: d.endpointId,
+    endpointUrl: d.endpointUrl,
+    eventId: d.eventId,
+    eventType: d.eventType,
+    sessionId: d.sessionId,
+    status: d.status,
+    httpStatus: d.httpStatus,
+    responseSnippet: d.responseSnippet,
+    errorMessage: d.errorMessage,
+    attemptCount: d.attemptCount,
+    maxAttempts: d.maxAttempts,
+    latencyMs: d.latencyMs,
+    payloadJson: d.payloadJson,
+    nextRetryAt: d.nextRetryAt,
+    createdAt: d.createdAt,
+    deliveredAt: d.deliveredAt,
+  };
 }
 
-function generateUtilityToken(): string {
-  const groups = Array.from({ length: 5 }, () =>
-    String(crypto.randomInt(1000, 10000)),
-  );
-  return groups.join('-');
+function toPublicGatewayCheckoutView(s: StoredCheckoutSession) {
+  return {
+    id: s.id,
+    merchantId: s.merchantId,
+    merchantName: s.merchantName,
+    merchantHandle: s.merchantHandle,
+    publicKey: s.publicKey,
+    amount: s.amount,
+    refundedAmount: s.refundedAmount || 0,
+    reservedAmount: s.reservedAmount || 0,
+    title: s.title,
+    reference: s.reference,
+    returnUrl: s.returnUrl,
+    cancelUrl: s.cancelUrl,
+    parentOrigin: s.parentOrigin,
+    allowedOrigins: s.allowedOrigins,
+    status: s.status,
+    createdAt: s.createdAt,
+    expiresAt: s.expiresAt,
+    paidAt: s.paidAt,
+    refundedAt: s.refundedAt,
+  };
 }
 
-function computeTransferFee(channel: string, amount: number): number {
-  if (channel === 'anbarr') return 0;
-  if (channel === 'bank') return 0;
-  // Transparent 0.5% cap at SLE 25 for cross-network mobile money payouts
-  return Math.min(25, roundMoney(amount * 0.005));
+function toPublicSession(s: StoredCheckoutSession) {
+  return {
+    ...toPublicGatewayCheckoutView(s),
+    customerEmail: s.customerEmail,
+    metadata: s.metadata,
+    payerHandle: s.payerHandle,
+    transactionId: s.transactionId,
+    proofSignature: s.proofSignature,
+  };
 }
 
-const VALID_CHANNELS = new Set(['anbarr', 'orange', 'africell', 'qmoney', 'bank']);
-const VALID_CATEGORIES = new Set(['Goods', 'Services', 'Wholesale', 'Digital']);
-const VALID_PROVIDERS = new Set(['EDSA', 'NRA', 'GUMA', 'Airtime']);
+export async function createServerApp(options: AppServerOptions = {}) {
+  const IS_PROD = options.isProd ?? process.env.NODE_ENV === 'production';
+  const SANDBOX_DEPOSITS_ALLOWED = !IS_PROD || process.env.ALLOW_SANDBOX_DEPOSITS === 'true';
 
-async function startServer() {
+  const db = new AnbarrDatabase(options.dbPath);
+  if (!options.dbPath) {
+    db.migrateLegacyJsonIfEmpty(path.resolve(process.cwd(), '.data', 'anbarr-store.json'));
+  }
+
   const app = express();
   app.use(express.json({ limit: '100kb' }));
 
-  // ISO-aligned transport hardening without blocking external iframe gateway embeds
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     next();
   });
 
-  // CORS preflight & origin-checked headers for third-party gateway session calls
+  // Scoped CORS for third-party gateway session creation & status lookup only (never on /authorize or /pay)
   app.use('/api/gateway/sessions', (req, res, next) => {
     const reqOrigin = req.get('origin');
-    if (reqOrigin) {
+    const subPath = req.path;
+    const isCorsCapable =
+      subPath === '/' || subPath === '' || /^\/[^/]+$/.test(subPath);
+
+    if (reqOrigin && isCorsCapable) {
       res.setHeader('Access-Control-Allow-Origin', reqOrigin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -834,11 +345,761 @@ async function startServer() {
     next();
   });
 
+  const authLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 30,
+    message: 'Too many authentication attempts from this IP. Wait a few minutes and try again.',
+  });
+  const otpLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 8,
+    message: 'Too many verification code requests. Please wait before trying again.',
+  });
+  const apiV1Limiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    max: 120,
+    message: 'API rate limit exceeded. Slow down requests and retry with Idempotency-Key.',
+  });
+
+  function recordSecurityEvent(
+    userId: string,
+    eventType: StoredSecurityEvent['eventType'],
+    method: StoredSecurityEvent['method'],
+    outcome: StoredSecurityEvent['outcome'],
+    detail: string,
+  ): void {
+    db.insertSecurityEvent({
+      id: newId('SEC'),
+      userId,
+      eventType,
+      method,
+      outcome,
+      detail,
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  function createSession(userId: string): string {
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    db.saveSession(hashSha256(rawToken), userId, Date.now() + SESSION_TTL_MS);
+    return rawToken;
+  }
+
+  function getSessionUser(req: Request): StoredUser | null {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+    const token = authHeader.slice('Bearer '.length).trim();
+    if (!token || token.startsWith('sk_anbarr_')) return null;
+    const userId = db.getSessionUserId(token);
+    if (!userId) return null;
+    return db.getUserById(userId);
+  }
+
+  function requireAuth(req: Request, res: Response, next: NextFunction): void {
+    const user = getSessionUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required. Please sign in.' });
+      return;
+    }
+    res.locals.user = user;
+    next();
+  }
+
+  function requireSecretApiKey(req: Request, res: Response, next: NextFunction): void {
+    const authHeader = req.headers.authorization;
+    const token = authHeader?.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '';
+    if (!token || !token.startsWith('sk_anbarr_')) {
+      res.status(401).json({ error: 'Valid secret API key (Authorization: Bearer sk_anbarr_...) required.' });
+      return;
+    }
+    const activeKeys = db.getAllActiveKeys();
+    const key = activeKeys.find((k) => verifySha256TimingSafe(token, k.secretKeyHash));
+    if (!key) {
+      res.status(401).json({ error: 'Invalid or revoked secret API key.' });
+      return;
+    }
+    const merchant = db.getUserById(key.ownerId);
+    if (!merchant) {
+      res.status(401).json({ error: 'Merchant account unavailable.' });
+      return;
+    }
+    key.lastUsedAt = new Date().toISOString();
+    db.updateMerchantKey(key);
+    res.locals.merchantKey = key;
+    res.locals.merchantUser = merchant;
+    next();
+  }
+
+  function toPublicProfile(user: StoredUser) {
+    const escrowHeldBalance = db.getUserEscrowHeldBalance(user.id);
+    const tier = user.kycTier || 'standard';
+    const baseLimits = KYC_LIMITS[tier];
+    const dailyOutflowUsed = db.getUserDailyOutflow(user.id);
+    return {
+      id: user.id,
+      name: user.name,
+      handle: '@' + user.handle,
+      email: user.email,
+      phone: user.phone,
+      role: user.role,
+      kycTier: tier,
+      idReference: user.idReference,
+      hasPin: Boolean(user.pinHash && user.pinSalt),
+      biometricsEnabled:
+        (user.biometricCredentials?.length ?? 0) > 0 || Boolean(user.biometricPreviewEnabled),
+      biometricDevices: (user.biometricCredentials ?? []).map((c) => ({
+        id: c.id,
+        deviceLabel: c.deviceLabel,
+        createdAt: c.createdAt,
+      })),
+      balance: roundMoney(user.balance),
+      reservedBalance: roundMoney(user.reservedBalance),
+      escrowHeldBalance,
+      limits: {
+        tier,
+        perTransactionMax: baseLimits.perTransactionMax,
+        dailyOutflowMax: baseLimits.dailyOutflowMax,
+        dailyOutflowUsed,
+        maxWalletBalance: baseLimits.maxWalletBalance,
+        maxVirtualCards: baseLimits.maxVirtualCards,
+      },
+      sandboxDepositsAllowed: SANDBOX_DEPOSITS_ALLOWED,
+      createdAt: user.createdAt,
+    };
+  }
+
+  function buildSnapshot(user: StoredUser) {
+    const freshUser = db.getUserById(user.id) ?? user;
+    const txPage = db.getUserTransactions(freshUser.id, { limit: 15, offset: 0 });
+    return {
+      user: toPublicProfile(freshUser),
+      transactions: txPage.transactions,
+      totalTransactions: txPage.total,
+      orders: db.getUserOrders(freshUser.id),
+      paymentRequests: db.getUserPaymentRequests(freshUser.id),
+      cards: db.getUserCards(freshUser.id).map(toPublicCard),
+      recipients: db.getUserRecipients(freshUser.id),
+      meters: db.getUserMeters(freshUser.id),
+    };
+  }
+
+  function checkOutflowLimits(
+    user: StoredUser,
+    totalOutflowAmount: number,
+  ): { ok: true } | { ok: false; error: string } {
+    const tier = user.kycTier || 'standard';
+    const limits = KYC_LIMITS[tier];
+    if (toMinor(totalOutflowAmount) > toMinor(limits.perTransactionMax)) {
+      return {
+        ok: false,
+        error: `${tier === 'standard' ? 'Standard tier' : 'Account'} limit is SLE ${limits.perTransactionMax.toLocaleString()} per transaction. Verify NIN/ID to raise limits.`,
+      };
+    }
+    const usedToday = db.getUserDailyOutflow(user.id);
+    if (toMinor(usedToday + totalOutflowAmount) > toMinor(limits.dailyOutflowMax)) {
+      const remaining = Math.max(0, fromMinor(toMinor(limits.dailyOutflowMax) - toMinor(usedToday)));
+      return {
+        ok: false,
+        error: `Daily limit of SLE ${limits.dailyOutflowMax.toLocaleString()} exceeded (SLE ${remaining.toFixed(2)} left today). Verify NIN/ID for higher limits.`,
+      };
+    }
+    return { ok: true };
+  }
+
+  function checkBalanceCap(
+    user: StoredUser,
+    incomingAmount: number,
+  ): { ok: true } | { ok: false; error: string } {
+    const tier = user.kycTier || 'standard';
+    const limits = KYC_LIMITS[tier];
+    if (toMinor(user.balance + incomingAmount) > toMinor(limits.maxWalletBalance)) {
+      return {
+        ok: false,
+        error: `Wallet balance cap for ${tier} accounts is SLE ${limits.maxWalletBalance.toLocaleString()}. Verify NIN/ID to raise limits.`,
+      };
+    }
+    return { ok: true };
+  }
+
+  function verifyUserPinWithLockout(
+    user: StoredUser,
+    pin: string,
+  ): { ok: true } | { ok: false; status: number; error: string } {
+    if (!user.pinHash || !user.pinSalt) {
+      return { ok: false, status: 400, error: 'PIN is not set on this account.' };
+    }
+
+    const now = Date.now();
+    if (user.totalFailedPinAttempts >= MAX_TOTAL_PIN_ATTEMPTS) {
+      return {
+        ok: false,
+        status: 423,
+        error: 'Too many failed PIN attempts. Sign in with your email and password to unlock.',
+      };
+    }
+    if (user.pinLockedUntil && now < user.pinLockedUntil) {
+      const secs = Math.max(1, Math.ceil((user.pinLockedUntil - now) / 1000));
+      return {
+        ok: false,
+        status: 423,
+        error: `Too many failed attempts. Try again in ${secs}s.`,
+      };
+    }
+
+    if (user.pinLockedUntil && now >= user.pinLockedUntil) {
+      user.pinLockedUntil = undefined;
+      user.failedPinAttempts = 0;
+    }
+
+    if (verifyPassword(pin, user.pinSalt, user.pinHash)) {
+      user.failedPinAttempts = 0;
+      user.totalFailedPinAttempts = 0;
+      user.pinLockedUntil = undefined;
+      user.pinLockoutTier = 0;
+      db.updateUser(user);
+      return { ok: true };
+    }
+
+    user.failedPinAttempts += 1;
+    user.totalFailedPinAttempts += 1;
+
+    if (user.totalFailedPinAttempts >= MAX_TOTAL_PIN_ATTEMPTS) {
+      user.pinLockedUntil = undefined;
+      recordSecurityEvent(user.id, 'pin_locked', 'pin', 'blocked', 'Account locked after 10 wrong PIN attempts');
+      db.updateUser(user);
+      return {
+        ok: false,
+        status: 423,
+        error: 'Too many failed PIN attempts. Sign in with your email and password.',
+      };
+    }
+
+    if (user.failedPinAttempts >= MAX_PIN_ATTEMPTS_PER_ROUND) {
+      const tier = Math.min(user.pinLockoutTier, PIN_LOCKOUT_STEPS_MS.length - 1);
+      const lockMs = PIN_LOCKOUT_STEPS_MS[tier];
+      user.pinLockedUntil = now + lockMs;
+      user.pinLockoutTier = tier + 1;
+      user.failedPinAttempts = 0;
+      recordSecurityEvent(
+        user.id,
+        'pin_locked',
+        'pin',
+        'blocked',
+        `PIN temporarily locked for ${Math.round(lockMs / 1000)}s after repeated failures`,
+      );
+      db.updateUser(user);
+      const secs = Math.ceil(lockMs / 1000);
+      return { ok: false, status: 423, error: `Too many failed attempts. Try again in ${secs}s.` };
+    }
+
+    const attemptsLeft = MAX_PIN_ATTEMPTS_PER_ROUND - user.failedPinAttempts;
+    recordSecurityEvent(user.id, 'login_failed', 'pin', 'failure', `Incorrect PIN entered (${attemptsLeft} attempts left)`);
+    db.updateUser(user);
+    return {
+      ok: false,
+      status: 401,
+      error: `Incorrect PIN. ${attemptsLeft} ${attemptsLeft === 1 ? 'attempt' : 'attempts'} left.`,
+    };
+  }
+
+  function verifyBiometricAssertionForUser(
+    user: StoredUser,
+    payload: {
+      challengeId: string;
+      credentialId: string;
+      clientDataJSON: string;
+      authenticatorData: string;
+      signature: string;
+    },
+  ): { ok: true } | { ok: false; error: string } {
+    const record = db.consumeWebAuthnChallenge(payload.challengeId);
+    if (!record || record.type !== 'login' || record.userId !== user.id) {
+      return { ok: false, error: 'Biometric challenge expired or mismatched. Try again.' };
+    }
+    const cred = user.biometricCredentials.find((c) => c.id === payload.credentialId);
+    if (!cred) {
+      return { ok: false, error: 'Biometric credential not linked to your wallet.' };
+    }
+    try {
+      const clientData = JSON.parse(
+        Buffer.from(payload.clientDataJSON, 'base64url').toString('utf8'),
+      ) as { type?: string; challenge?: string; origin?: string };
+      if (
+        clientData.type !== 'webauthn.get' ||
+        clientData.challenge !== record.challenge ||
+        !clientData.origin ||
+        !isAllowedWebAuthnOrigin(clientData.origin, record.rpId)
+      ) {
+        return { ok: false, error: 'Biometric origin or challenge mismatch.' };
+      }
+
+      const authData = Buffer.from(payload.authenticatorData, 'base64url');
+      if (authData.length < 37) {
+        return { ok: false, error: 'Invalid authenticator assertion.' };
+      }
+      const expectedRpHash = crypto.createHash('sha256').update(record.rpId).digest();
+      if (!crypto.timingSafeEqual(authData.subarray(0, 32), expectedRpHash)) {
+        return { ok: false, error: 'Biometric RP ID hash mismatch.' };
+      }
+      if ((authData[32] & 0x01) === 0 || (authData[32] & 0x04) === 0) {
+        return { ok: false, error: 'Biometric user verification (UP+UV) is required.' };
+      }
+      const nextCounter = authData.readUInt32BE(33);
+      if (cred.counter > 0 && nextCounter > 0 && nextCounter <= cred.counter) {
+        return { ok: false, error: 'Biometric replay counter rejected.' };
+      }
+
+      const validSig = verifyWebAuthnAssertionSignature(
+        cred.publicKeySpki,
+        payload.authenticatorData,
+        payload.clientDataJSON,
+        payload.signature,
+      );
+      if (!validSig) {
+        return { ok: false, error: 'Biometric cryptographic signature failed.' };
+      }
+
+      cred.counter = nextCounter;
+      db.updateUser(user);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Unable to parse biometric assertion.' };
+    }
+  }
+
+  function consumeAndVerifySca(
+    userId: string,
+    rawToken: string,
+    expectedAction: string,
+    expectedTarget: string,
+    expectedAmountMinor: number,
+  ): { ok: true; method: 'pin' | 'biometric' } | { ok: false; error: string } {
+    if (!rawToken) {
+      return { ok: false, error: 'Strong Customer Authentication (PIN or fingerprint) is required.' };
+    }
+    const rec = db.consumeScaAuthorization(rawToken);
+    if (
+      !rec ||
+      rec.userId !== userId ||
+      rec.action !== expectedAction ||
+      rec.target !== expectedTarget ||
+      rec.amountMinor !== expectedAmountMinor
+    ) {
+      recordSecurityEvent(
+        userId,
+        'login_failed',
+        'system',
+        'blocked',
+        `Rejected ${expectedAction} (${expectedTarget}): invalid or mismatched SCA token`,
+      );
+      return { ok: false, error: 'Security verification expired or did not match this action. Please re-verify.' };
+    }
+    return { ok: true, method: rec.method };
+  }
+
+  async function executeWebhookDeliveryAttempt(delivery: StoredWebhookDelivery): Promise<void> {
+    const endpoint = delivery.endpointId === 'KEY-WEBHOOK' ? null : db.getWebhookById(delivery.endpointId);
+    if (delivery.endpointId !== 'KEY-WEBHOOK' && !endpoint) {
+      delivery.status = 'failed';
+      delivery.errorMessage = 'Webhook endpoint was deleted.';
+      delivery.nextRetryAt = undefined;
+      delivery.lockedUntil = undefined;
+      db.updateDelivery(delivery);
+      return;
+    }
+
+    const secret =
+      endpoint?.secret ||
+      db.getActiveKeysForUser(delivery.ownerId).find((k) => k.webhookUrl === delivery.endpointUrl)?.webhookSecret ||
+      '';
+
+    if (!secret) {
+      delivery.status = 'failed';
+      delivery.errorMessage = 'Webhook signing secret unavailable.';
+      delivery.nextRetryAt = undefined;
+      delivery.lockedUntil = undefined;
+      db.updateDelivery(delivery);
+      return;
+    }
+
+    const timestampSec = Math.floor(Date.now() / 1000);
+    const signatureHeader = signWebhookHeader(timestampSec, delivery.payloadJson, secret);
+    const startedAt = Date.now();
+    delivery.attemptCount += 1;
+
+    if (endpoint?.mode === 'sandbox_inbox' || delivery.endpointUrl === 'sandbox://inbox') {
+      const sigValid = verifyWebhookSignatureHeader(delivery.payloadJson, signatureHeader, secret);
+      db.insertSandboxInboxMessage({
+        id: newId('INB'),
+        ownerId: delivery.ownerId,
+        eventId: delivery.eventId,
+        eventType: delivery.eventType,
+        signatureHeader,
+        signatureValid: sigValid,
+        payloadJson: delivery.payloadJson,
+        createdAt: new Date().toISOString(),
+      });
+      delivery.latencyMs = Math.max(1, Date.now() - startedAt);
+      delivery.httpStatus = 200;
+      delivery.responseSnippet = 'Delivered to built-in Sandbox Webhook Inbox';
+      delivery.status = 'delivered';
+      delivery.errorMessage = undefined;
+      delivery.nextRetryAt = undefined;
+      delivery.lockedUntil = undefined;
+      delivery.deliveredAt = new Date().toISOString();
+      if (endpoint) {
+        endpoint.lastStatus = 200;
+        endpoint.lastDeliveryAt = delivery.deliveredAt;
+        db.updateWebhookEndpoint(endpoint);
+      }
+      db.updateDelivery(delivery);
+      return;
+    }
+
+    try {
+      const response = await sendPinnedHttpsWebhook(
+        delivery.endpointUrl,
+        {
+          'Content-Type': 'application/json',
+          'User-Agent': 'AnbarrPay-Webhooks/1.0',
+          'X-Anbarr-Event': delivery.eventType,
+          'X-Anbarr-Delivery': delivery.id,
+          'X-Anbarr-Signature': signatureHeader,
+        },
+        delivery.payloadJson,
+        5000,
+      );
+
+      delivery.latencyMs = Date.now() - startedAt;
+      delivery.httpStatus = response.status;
+      delivery.responseSnippet = response.bodyText.slice(0, 200);
+      delivery.lockedUntil = undefined;
+
+      if (endpoint) {
+        endpoint.lastStatus = response.status;
+        endpoint.lastDeliveryAt = new Date().toISOString();
+        db.updateWebhookEndpoint(endpoint);
+      }
+
+      if (response.status >= 200 && response.status < 300) {
+        delivery.status = 'delivered';
+        delivery.errorMessage = undefined;
+        delivery.nextRetryAt = undefined;
+        delivery.deliveredAt = new Date().toISOString();
+        db.updateDelivery(delivery);
+        return;
+      }
+
+      delivery.errorMessage = `HTTP ${response.status}`;
+    } catch (err) {
+      delivery.latencyMs = Date.now() - startedAt;
+      delivery.lockedUntil = undefined;
+      delivery.errorMessage = err instanceof Error ? err.message.slice(0, 140) : 'Network error';
+    }
+
+    if (delivery.attemptCount < delivery.maxAttempts) {
+      const delayMs =
+        WEBHOOK_RETRY_DELAYS_MS[Math.min(delivery.attemptCount - 1, WEBHOOK_RETRY_DELAYS_MS.length - 1)];
+      delivery.status = 'retrying';
+      delivery.nextRetryAt = new Date(Date.now() + delayMs).toISOString();
+    } else {
+      delivery.status = 'failed';
+      delivery.nextRetryAt = undefined;
+    }
+    db.updateDelivery(delivery);
+  }
+
+  function dispatchMerchantWebhookEvent(
+    ownerId: string,
+    eventType: WebhookEventType,
+    data: Record<string, unknown>,
+    sessionId?: string,
+    specificEndpointId?: string,
+  ): StoredWebhookDelivery[] {
+    const createdAt = new Date().toISOString();
+    const eventId = newId('EVT');
+    const payloadJson = JSON.stringify({
+      id: eventId,
+      type: eventType,
+      createdAt,
+      data,
+    });
+
+    const endpoints = db.getWebhooksForUser(ownerId).filter(
+      (ep) => ep.active && (!specificEndpointId ? ep.events.includes(eventType) : ep.id === specificEndpointId),
+    );
+
+    const extraUrls = new Set<string>();
+    if (!specificEndpointId) {
+      for (const k of db.getActiveKeysForUser(ownerId)) {
+        if (k.webhookUrl && !endpoints.some((ep) => ep.url === k.webhookUrl)) {
+          extraUrls.add(k.webhookUrl);
+        }
+      }
+    }
+
+    const deliveries: StoredWebhookDelivery[] = [];
+    for (const ep of endpoints) {
+      const d: StoredWebhookDelivery = {
+        id: newId('DLV'),
+        ownerId,
+        endpointId: ep.id,
+        endpointUrl: ep.url,
+        eventId,
+        eventType,
+        sessionId,
+        status: 'retrying',
+        attemptCount: 0,
+        maxAttempts: 4,
+        payloadJson,
+        createdAt,
+      };
+      db.insertDelivery(d);
+      deliveries.push(d);
+    }
+
+    for (const legacyUrl of extraUrls) {
+      const d: StoredWebhookDelivery = {
+        id: newId('DLV'),
+        ownerId,
+        endpointId: 'KEY-WEBHOOK',
+        endpointUrl: legacyUrl,
+        eventId,
+        eventType,
+        sessionId,
+        status: 'retrying',
+        attemptCount: 0,
+        maxAttempts: 4,
+        payloadJson,
+        createdAt,
+      };
+      db.insertDelivery(d);
+      deliveries.push(d);
+    }
+
+    for (const d of deliveries) {
+      void executeWebhookDeliveryAttempt(d);
+    }
+    return deliveries;
+  }
+
+  function createCheckoutSessionRecord(params: {
+    merchant: StoredUser;
+    key: StoredMerchantKey;
+    amount: number;
+    title: string;
+    reference?: string;
+    customerEmail?: string;
+    metadata?: Record<string, string>;
+    returnUrl?: string;
+    cancelUrl?: string;
+    parentOrigin?: string;
+    expiresInMinutes?: number;
+  }): StoredCheckoutSession {
+    const now = Date.now();
+    const ttlMinutes = Math.min(Math.max(params.expiresInMinutes ?? 15, 5), 1440);
+    const sessionRecord: StoredCheckoutSession = {
+      id: newId('CHK'),
+      merchantId: params.merchant.id,
+      merchantName: params.merchant.name,
+      merchantHandle: '@' + params.merchant.handle,
+      publicKey: params.key.publicKey,
+      amount: params.amount,
+      refundedAmount: 0,
+      reservedAmount: 0,
+      title: params.title,
+      reference: params.reference,
+      customerEmail: params.customerEmail,
+      metadata: params.metadata,
+      returnUrl: params.returnUrl,
+      cancelUrl: params.cancelUrl,
+      parentOrigin: params.parentOrigin,
+      allowedOrigins: params.key.allowedOrigins,
+      status: 'open',
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + ttlMinutes * 60 * 1000).toISOString(),
+    };
+    db.insertCheckoutSession(sessionRecord);
+    dispatchMerchantWebhookEvent(
+      params.merchant.id,
+      'checkout.session.created',
+      {
+        sessionId: sessionRecord.id,
+        amount: sessionRecord.amount,
+        currency: 'SLE',
+        title: sessionRecord.title,
+        reference: sessionRecord.reference || null,
+        customerEmail: sessionRecord.customerEmail || null,
+        metadata: sessionRecord.metadata || null,
+        status: sessionRecord.status,
+        expiresAt: sessionRecord.expiresAt,
+      },
+      sessionRecord.id,
+    );
+    return sessionRecord;
+  }
+
+  function executeGatewayRefund(
+    sessionId: string,
+    merchantId: string,
+    requestedAmount?: number | null,
+    reason?: string,
+  ):
+    | { ok: true; refundAmount: number; merchantTx: StoredTransaction; session: StoredCheckoutSession; merchant: StoredUser }
+    | { ok: false; status: number; error: string } {
+    const res = db.runInTransaction(() => {
+      const sessionRecord = db.getCheckoutSessionById(sessionId);
+      if (!sessionRecord || sessionRecord.merchantId !== merchantId) {
+        return { ok: false as const, status: 404, error: 'Checkout session not found.' };
+      }
+      if (sessionRecord.status !== 'paid') {
+        return { ok: false as const, status: 400, error: `Cannot refund a session with status "${sessionRecord.status}".` };
+      }
+      const alreadyRefundedMinor = toMinor(sessionRecord.refundedAmount || 0);
+      const totalMinor = toMinor(sessionRecord.amount);
+      const remainingMinor = totalMinor - alreadyRefundedMinor;
+      if (remainingMinor <= 0) {
+        return { ok: false as const, status: 400, error: 'Checkout session is already fully refunded.' };
+      }
+      const refundMinor =
+        requestedAmount !== undefined && requestedAmount !== null ? toMinor(requestedAmount) : remainingMinor;
+      if (refundMinor <= 0 || refundMinor > remainingMinor) {
+        return {
+          ok: false as const,
+          status: 400,
+          error: `Refund amount must be between SLE 0.01 and SLE ${fromMinor(remainingMinor).toFixed(2)}.`,
+        };
+      }
+
+      const merchant = db.getUserById(merchantId);
+      const payer = sessionRecord.payerId ? db.getUserById(sessionRecord.payerId) : null;
+      if (!merchant || !payer) {
+        return { ok: false as const, status: 404, error: 'Merchant or original payer wallet unavailable.' };
+      }
+
+      const sessionReserveMinor = toMinor(sessionRecord.reservedAmount || 0);
+      const merchantReserveMinor = toMinor(merchant.reservedBalance);
+      const merchantAvailableMinor = toMinor(merchant.balance);
+
+      const fromReserveMinor = Math.min(refundMinor, sessionReserveMinor, merchantReserveMinor);
+      const fromAvailableMinor = refundMinor - fromReserveMinor;
+      if (merchantAvailableMinor < fromAvailableMinor) {
+        return {
+          ok: false as const,
+          status: 400,
+          error: `Insufficient merchant available balance after ${fromMinor(fromReserveMinor).toFixed(2)} refund reserve.`,
+        };
+      }
+
+      const refundAmount = fromMinor(refundMinor);
+      const nowIso = new Date().toISOString();
+      merchant.reservedBalance = fromMinor(merchantReserveMinor - fromReserveMinor);
+      merchant.balance = fromMinor(merchantAvailableMinor - fromAvailableMinor);
+      payer.balance = fromMinor(toMinor(payer.balance) + refundMinor);
+
+      const cleanReason = sanitizeText(reason, 80) || 'Merchant refund';
+
+      const merchantTx: StoredTransaction = {
+        id: newId('TXN'),
+        userId: merchant.id,
+        type: 'gateway_checkout',
+        status: 'refunded',
+        amount: refundAmount,
+        fee: 0,
+        direction: 'debit',
+        channel: 'anbarr',
+        counterpartyName: payer.name,
+        counterpartyHandle: '@' + payer.handle,
+        note: `Refund · ${sessionRecord.title} (${cleanReason})`,
+        orderId: sessionRecord.id,
+        createdAt: nowIso,
+        balanceAfter: merchant.balance,
+      };
+
+      const payerTx: StoredTransaction = {
+        id: newId('TXN'),
+        userId: payer.id,
+        type: 'gateway_checkout',
+        status: 'refunded',
+        amount: refundAmount,
+        fee: 0,
+        direction: 'credit',
+        channel: 'anbarr',
+        counterpartyName: merchant.name,
+        counterpartyHandle: '@' + merchant.handle,
+        note: `Refund received · ${sessionRecord.title}`,
+        orderId: sessionRecord.id,
+        createdAt: nowIso,
+        balanceAfter: payer.balance,
+      };
+
+      sessionRecord.reservedAmount = fromMinor(sessionReserveMinor - fromReserveMinor);
+      sessionRecord.refundedAmount = fromMinor(alreadyRefundedMinor + refundMinor);
+      if (toMinor(sessionRecord.refundedAmount) >= totalMinor) {
+        sessionRecord.status = 'refunded';
+      }
+      sessionRecord.refundedAt = nowIso;
+
+      db.updateUser(merchant);
+      db.updateUser(payer);
+      db.updateCheckoutSession(sessionRecord);
+      db.insertTransaction(merchantTx);
+      db.insertTransaction(payerTx);
+      recordSecurityEvent(
+        merchant.id,
+        'gateway_refund',
+        'gateway',
+        'success',
+        `Refunded SLE ${refundAmount} on ${sessionRecord.id} to @${payer.handle}`,
+      );
+
+      return {
+        ok: true as const,
+        refundAmount,
+        merchantTx,
+        session: sessionRecord,
+        merchant,
+        payerHandle: '@' + payer.handle,
+        cleanReason,
+        nowIso,
+      };
+    });
+
+    if (res.ok === false) return res;
+
+    dispatchMerchantWebhookEvent(
+      merchantId,
+      'payment.refunded',
+      {
+        sessionId: res.session.id,
+        refundTransactionId: res.merchantTx.id,
+        originalTransactionId: res.session.transactionId || null,
+        refundAmount: res.refundAmount,
+        totalRefunded: res.session.refundedAmount,
+        currency: 'SLE',
+        reason: res.cleanReason,
+        payerHandle: res.payerHandle,
+        reference: res.session.reference || null,
+        refundedAt: res.nowIso,
+      },
+      res.session.id,
+    );
+
+    return {
+      ok: true,
+      refundAmount: res.refundAmount,
+      merchantTx: res.merchantTx,
+      session: res.session,
+      merchant: res.merchant,
+    };
+  }
+
+  // ==================== HEALTH & AUTH ====================
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
   });
 
-  app.post('/api/auth/register', (req, res) => {
+  app.post('/api/auth/register', authLimiter, (req, res) => {
     const name = sanitizeText(req.body?.name, 80);
     const handle = normalizeHandle(req.body?.handle);
     const email = sanitizeText(req.body?.email, 120).toLowerCase();
@@ -863,12 +1124,14 @@ async function startServer() {
       return;
     }
 
-    if (store.users.some((u) => u.handle === handle)) {
-      res.status(409).json({ error: 'That @handle is already registered.' });
-      return;
-    }
-    if (store.users.some((u) => u.email === email)) {
-      res.status(409).json({ error: 'An account with this email already exists.' });
+    const existing = db.findUserByHandleOrEmailExact(handle, email);
+    if (existing) {
+      res.status(409).json({
+        error:
+          existing.handle === handle
+            ? 'That @handle is already registered.'
+            : 'An account with this email already exists.',
+      });
       return;
     }
 
@@ -883,18 +1146,23 @@ async function startServer() {
       kycTier: 'standard',
       passwordHash: hashPassword(password, salt),
       passwordSalt: salt,
+      failedPinAttempts: 0,
+      totalFailedPinAttempts: 0,
+      pinLockoutTier: 0,
+      biometricPreviewEnabled: false,
+      biometricCredentials: [],
       balance: 0,
+      reservedBalance: 0,
       createdAt: new Date().toISOString(),
     };
 
-    store.users.push(user);
+    db.insertUser(user);
     recordSecurityEvent(user.id, 'login_success', 'password', 'success', 'Account created and initial session issued');
-    saveStore();
     const token = createSession(user.id);
     res.status(201).json({ token, snapshot: buildSnapshot(user) });
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', authLimiter, (req, res) => {
     const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     if (!identifier || !password) {
@@ -902,14 +1170,10 @@ async function startServer() {
       return;
     }
 
-    const cleanHandle = identifier.replace(/^@+/, '');
-    const user = store.users.find(
-      (u) => u.email === identifier || u.handle === cleanHandle,
-    );
+    const user = db.getUserByEmailOrHandle(identifier);
     if (!user || !verifyPassword(password, user.passwordSalt, user.passwordHash)) {
       if (user) {
         recordSecurityEvent(user.id, 'login_failed', 'password', 'failure', 'Invalid password sign-in attempt');
-        saveStore();
       }
       res.status(401).json({ error: 'Invalid credentials.' });
       return;
@@ -919,22 +1183,19 @@ async function startServer() {
     user.totalFailedPinAttempts = 0;
     user.pinLockedUntil = undefined;
     user.pinLockoutTier = 0;
+    db.updateUser(user);
     recordSecurityEvent(user.id, 'login_success', 'password', 'success', 'Signed in with password');
-    saveStore();
     const token = createSession(user.id);
     res.json({ token, snapshot: buildSnapshot(user) });
   });
 
-  app.get('/api/auth/unlock-profile', (req, res) => {
+  app.get('/api/auth/unlock-profile', authLimiter, (req, res) => {
     const identifier = sanitizeText(req.query.identifier, 120).toLowerCase();
     if (!identifier) {
       res.json({ found: false });
       return;
     }
-    const cleanHandle = identifier.replace(/^@+/, '');
-    const user = store.users.find(
-      (u) => u.email === identifier || u.handle === cleanHandle,
-    );
+    const user = db.getUserByEmailOrHandle(identifier);
     if (!user || !user.pinHash || !user.pinSalt) {
       res.json({ found: false });
       return;
@@ -951,7 +1212,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/auth/login-pin', (req, res) => {
+  app.post('/api/auth/login-pin', authLimiter, (req, res) => {
     const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
     const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
     if (!identifier || !isValidPin(pin)) {
@@ -959,10 +1220,7 @@ async function startServer() {
       return;
     }
 
-    const cleanHandle = identifier.replace(/^@+/, '');
-    const user = store.users.find(
-      (u) => u.email === identifier || u.handle === cleanHandle,
-    );
+    const user = db.getUserByEmailOrHandle(identifier);
     if (!user) {
       res.status(401).json({ error: 'Account not found.' });
       return;
@@ -975,7 +1233,6 @@ async function startServer() {
     }
 
     recordSecurityEvent(user.id, 'login_success', 'pin', 'success', 'Signed in via PIN');
-    saveStore();
     const token = createSession(user.id);
     res.json({ token, snapshot: buildSnapshot(user) });
   });
@@ -993,13 +1250,14 @@ async function startServer() {
       return;
     }
 
+    let usedResetFlow = false;
     if (user.pinHash && user.pinSalt) {
       let authorized = false;
       if (resetToken) {
-        const tokenRecord = pinResetTokens.get(resetToken);
-        pinResetTokens.delete(resetToken);
-        if (tokenRecord && tokenRecord.userId === user.id && Date.now() <= tokenRecord.expiresAt) {
+        const consumed = db.consumePinResetToken(resetToken);
+        if (consumed && consumed.userId === user.id) {
           authorized = true;
+          usedResetFlow = true;
         }
       }
       if (!authorized && password && verifyPassword(password, user.passwordSalt, user.passwordHash)) {
@@ -1025,9 +1283,16 @@ async function startServer() {
     user.totalFailedPinAttempts = 0;
     user.pinLockedUntil = undefined;
     user.pinLockoutTier = 0;
+    db.updateUser(user);
     recordSecurityEvent(user.id, 'pin_changed', 'pin', 'success', `${pin.length}-digit PIN configured`);
-    saveStore();
-    res.json({ snapshot: buildSnapshot(user) });
+
+    let refreshedToken: string | undefined;
+    if (usedResetFlow) {
+      db.revokeAllUserSessions(user.id);
+      refreshedToken = createSession(user.id);
+    }
+
+    res.json({ snapshot: buildSnapshot(user), ...(refreshedToken ? { token: refreshedToken } : {}) });
   });
 
   app.post('/api/auth/verify-pin', requireAuth, (req, res) => {
@@ -1043,19 +1308,13 @@ async function startServer() {
       return;
     }
     recordSecurityEvent(user.id, 'login_success', 'pin', 'success', 'Wallet unlocked with PIN');
-    saveStore();
     res.json({ ok: true, snapshot: buildSnapshot(user) });
   });
 
-  app.post('/api/auth/pin-reset/request-otp', (req, res) => {
+  app.post('/api/auth/pin-reset/request-otp', otpLimiter, async (req, res) => {
     const sessionUser = getSessionUser(req);
     const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
-    const cleanHandle = identifier.replace(/^@+/, '');
-    const user =
-      sessionUser ??
-      (identifier
-        ? store.users.find((u) => u.email === identifier || u.handle === cleanHandle) ?? null
-        : null);
+    const user = sessionUser ?? (identifier ? db.getUserByEmailOrHandle(identifier) : null);
 
     if (!user) {
       res.status(401).json({ error: 'Account could not be identified. Sign in with email and password.' });
@@ -1072,38 +1331,37 @@ async function startServer() {
     const code = String(crypto.randomInt(100_000, 999_999));
     const otpSalt = crypto.randomBytes(16).toString('hex');
     const otpHash = hashPassword(code, otpSalt);
-    pinResetOtps.set(user.id, {
-      userId: user.id,
-      otpHash,
-      otpSalt,
-      attempts: 0,
-      expiresAt: Date.now() + 10 * 60 * 1000,
+    db.savePinResetOtp(user.id, otpHash, otpSalt, Date.now() + 10 * 60 * 1000);
+
+    const dispatch = await dispatchPinResetOtp({
+      channel,
+      destination: rawTarget,
+      code,
+      userName: user.name,
+      isProd: IS_PROD,
     });
+    if (dispatch.ok === false) {
+      res.status(503).json({ error: dispatch.error });
+      return;
+    }
 
     const destinationMasked =
       channel === 'email'
         ? rawTarget.replace(/(^.).+(@.+)$/, '$1***$2')
         : rawTarget.replace(/.(?=.{4})/g, '*');
 
-    recordSecurityEvent(user.id, 'pin_changed', 'system', 'success', `PIN reset OTP requested via ${channel}`);
-    saveStore();
-
+    recordSecurityEvent(user.id, 'pin_changed', 'system', 'success', `PIN reset OTP dispatched via ${channel}`);
     res.json({
       ok: true,
       destinationMasked,
-      sandboxCode: !IS_PROD ? code : undefined,
+      ...(dispatch.sandboxCode && !IS_PROD ? { sandboxCode: dispatch.sandboxCode } : {}),
     });
   });
 
-  app.post('/api/auth/pin-reset/verify', (req, res) => {
+  app.post('/api/auth/pin-reset/verify', otpLimiter, (req, res) => {
     const sessionUser = getSessionUser(req);
     const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
-    const cleanHandle = identifier.replace(/^@+/, '');
-    const user =
-      sessionUser ??
-      (identifier
-        ? store.users.find((u) => u.email === identifier || u.handle === cleanHandle) ?? null
-        : null);
+    const user = sessionUser ?? (identifier ? db.getUserByEmailOrHandle(identifier) : null);
 
     if (!user) {
       res.status(401).json({ error: 'Account could not be identified. Sign in with email and password.' });
@@ -1112,20 +1370,19 @@ async function startServer() {
 
     const otp = sanitizeText(req.body?.otp, 12);
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-
-    const record = pinResetOtps.get(user.id);
-    if (!record || Date.now() > record.expiresAt) {
-      pinResetOtps.delete(user.id);
+    const record = db.getPinResetOtp(user.id);
+    if (!record || Date.now() > Number(record.expires_at)) {
+      db.deletePinResetOtp(user.id);
       res.status(400).json({ error: 'Verification code expired. Request a new code.' });
       return;
     }
-    if (record.attempts >= 5) {
-      pinResetOtps.delete(user.id);
+    if (Number(record.attempts) >= 5) {
+      db.deletePinResetOtp(user.id);
       res.status(429).json({ error: 'Too many invalid codes. Request a new code.' });
       return;
     }
-    if (!otp || !verifyPassword(otp, record.otpSalt, record.otpHash)) {
-      record.attempts += 1;
+    if (!otp || !verifyPassword(otp, record.otp_salt, record.otp_hash)) {
+      db.incrementPinResetOtpAttempts(user.id);
       res.status(401).json({ error: 'Invalid verification code.' });
       return;
     }
@@ -1134,19 +1391,82 @@ async function startServer() {
       return;
     }
 
-    pinResetOtps.delete(user.id);
+    db.deletePinResetOtp(user.id);
     const resetToken = crypto.randomBytes(24).toString('hex');
-    pinResetTokens.set(resetToken, {
-      userId: user.id,
-      expiresAt: Date.now() + 5 * 60 * 1000,
-    });
-    const token = sessionUser ? undefined : createSession(user.id);
+    db.savePinResetToken(resetToken, user.id, Date.now() + 5 * 60 * 1000);
+
+    // Revoke stale sessions on password+OTP reset
+    db.revokeAllUserSessions(user.id);
+    const token = createSession(user.id);
     res.json({ ok: true, resetToken, token });
+  });
+
+  // Dynamic-linked SCA challenge endpoint for high-risk in-app actions (transfers, withdrawals, PAN reveal, API keys)
+  app.post('/api/auth/sca-authorize', requireAuth, (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const action = sanitizeText(req.body?.action, 32);
+    if (!['transfer', 'withdraw', 'card_reveal', 'key_manage'].includes(action)) {
+      res.status(400).json({ error: 'Unsupported security action.' });
+      return;
+    }
+    const target = sanitizeText(req.body?.target, 160).toLowerCase();
+    const amountMinor = req.body?.amount !== undefined && req.body?.amount !== null ? toMinor(Number(req.body.amount)) : 0;
+    if (!Number.isFinite(amountMinor) || amountMinor < 0) {
+      res.status(400).json({ error: 'Invalid amount for SCA binding.' });
+      return;
+    }
+
+    const method = req.body?.method === 'biometric' ? 'biometric' : 'pin';
+    if (method === 'pin') {
+      const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+      if (!isValidPin(pin)) {
+        res.status(400).json({ error: 'Enter a valid numeric PIN.' });
+        return;
+      }
+      const check = verifyUserPinWithLockout(user, pin);
+      if (check.ok === false) {
+        res.status(check.status).json({ error: check.error });
+        return;
+      }
+    } else {
+      const bioCheck = verifyBiometricAssertionForUser(user, {
+        challengeId: sanitizeText(req.body?.challengeId, 64),
+        credentialId: sanitizeText(req.body?.credentialId, 512),
+        clientDataJSON: typeof req.body?.clientDataJSON === 'string' ? req.body.clientDataJSON : '',
+        authenticatorData: typeof req.body?.authenticatorData === 'string' ? req.body.authenticatorData : '',
+        signature: typeof req.body?.signature === 'string' ? req.body.signature : '',
+      });
+      if (bioCheck.ok === false) {
+        recordSecurityEvent(user.id, 'login_failed', 'biometric', 'failure', `Action SCA rejected: ${bioCheck.error}`);
+        res.status(401).json({ error: bioCheck.error });
+        return;
+      }
+    }
+
+    const scaToken = `sca_${crypto.randomBytes(24).toString('hex')}`;
+    db.saveScaAuthorization(hashSha256(scaToken), {
+      userId: user.id,
+      action,
+      target,
+      amountMinor,
+      method,
+      expiresAt: Date.now() + SCA_TTL_MS,
+    });
+    recordSecurityEvent(user.id, 'sca_authorized', method, 'success', `Dynamic SCA approved for ${action}`);
+    res.json({ scaToken, expiresInSeconds: 120 });
   });
 
   app.post('/api/auth/biometric/preview', requireAuth, (req, res) => {
     const user = res.locals.user as StoredUser;
     const enabled = Boolean(req.body?.enabled);
+
+    if (enabled && IS_PROD) {
+      res.status(403).json({
+        error: 'Preview biometric simulator is disabled in production. Enroll a WebAuthn passkey on a top-level HTTPS origin.',
+      });
+      return;
+    }
+
     if (enabled) {
       const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
       if (!isValidPin(pin)) {
@@ -1159,32 +1479,29 @@ async function startServer() {
         return;
       }
       user.biometricPreviewEnabled = true;
-      recordSecurityEvent(user.id, 'biometric_enrolled', 'biometric', 'success', 'Fingerprint unlock enabled');
+      recordSecurityEvent(user.id, 'biometric_enrolled', 'biometric', 'success', 'Enabled preview biometric unlock after PIN verification');
     } else {
       user.biometricPreviewEnabled = false;
       user.biometricCredentials = [];
-      recordSecurityEvent(user.id, 'biometric_removed', 'biometric', 'success', 'Fingerprint unlock disabled');
+      recordSecurityEvent(user.id, 'biometric_removed', 'biometric', 'success', 'Disabled fingerprint unlock');
     }
-    saveStore();
+    db.updateUser(user);
     res.json({ snapshot: buildSnapshot(user) });
   });
 
   app.post('/api/auth/biometric/register/options', requireAuth, (req, res) => {
     const user = res.locals.user as StoredUser;
     const { rpId } = resolveRpContext(req);
-    const now = Date.now();
-    for (const [key, entry] of webauthnChallenges.entries()) {
-      if (now > entry.expiresAt) webauthnChallenges.delete(key);
-    }
     const challenge = crypto.randomBytes(32).toString('base64url');
-    const challengeId = newId('CHG');
-    webauthnChallenges.set(challengeId, {
-      challenge,
+    const challengeId = newId('CHL');
+
+    db.saveWebAuthnChallenge({
       challengeId,
+      challenge,
       userId: user.id,
       rpId,
       type: 'register',
-      expiresAt: now + 5 * 60 * 1000,
+      expiresAt: Date.now() + 5 * 60 * 1000,
     });
 
     res.json({
@@ -1194,7 +1511,7 @@ async function startServer() {
         rp: { name: 'Anbarr Pay', id: rpId },
         user: {
           id: Buffer.from(user.id, 'utf8').toString('base64url'),
-          name: '@' + user.handle,
+          name: `@${user.handle}`,
           displayName: user.name,
         },
         pubKeyCredParams: [
@@ -1207,10 +1524,7 @@ async function startServer() {
           userVerification: 'required',
           residentKey: 'preferred',
         },
-        excludeCredentials: (user.biometricCredentials ?? []).map((c) => ({
-          id: c.id,
-          type: 'public-key',
-        })),
+        excludeCredentials: user.biometricCredentials.map((c) => ({ id: c.id, type: 'public-key' })),
       },
     });
   });
@@ -1222,13 +1536,12 @@ async function startServer() {
     const clientDataJSON = typeof req.body?.clientDataJSON === 'string' ? req.body.clientDataJSON : '';
     const authenticatorData = typeof req.body?.authenticatorData === 'string' ? req.body.authenticatorData : '';
     const publicKeySpki = typeof req.body?.publicKeySpki === 'string' ? req.body.publicKeySpki : '';
-    const algorithm = Number(req.body?.algorithm ?? -7);
+    const algorithm = typeof req.body?.algorithm === 'number' ? req.body.algorithm : -7;
     const deviceLabel = sanitizeText(req.body?.deviceLabel, 60) || 'Device Biometrics';
 
-    const record = webauthnChallenges.get(challengeId);
-    webauthnChallenges.delete(challengeId);
-    if (!record || record.type !== 'register' || record.userId !== user.id || Date.now() > record.expiresAt) {
-      res.status(400).json({ error: 'Biometric registration challenge expired. Try again.' });
+    const record = db.consumeWebAuthnChallenge(challengeId);
+    if (!record || record.type !== 'register' || record.userId !== user.id) {
+      res.status(400).json({ error: 'Biometric enrollment challenge expired. Try again.' });
       return;
     }
 
@@ -1244,72 +1557,66 @@ async function startServer() {
         !clientData.origin ||
         !isAllowedWebAuthnOrigin(clientData.origin, record.rpId)
       ) {
-        res.status(400).json({ error: 'Biometric client attestation failed validation.' });
+        res.status(400).json({ error: 'Invalid WebAuthn origin or challenge.' });
         return;
       }
 
       const authData = Buffer.from(authenticatorData, 'base64url');
       if (authData.length < 37) {
-        res.status(400).json({ error: 'Invalid authenticator data.' });
+        res.status(400).json({ error: 'Malformed authenticator payload.' });
         return;
       }
       const expectedRpHash = crypto.createHash('sha256').update(record.rpId).digest();
       if (!crypto.timingSafeEqual(authData.subarray(0, 32), expectedRpHash)) {
-        res.status(400).json({ error: 'Biometric RP ID mismatch.' });
+        res.status(400).json({ error: 'RP ID verification failed.' });
         return;
       }
-      if ((authData[32] & 0x01) === 0) {
-        res.status(400).json({ error: 'User presence was not verified.' });
+      if ((authData[32] & 0x01) === 0 || (authData[32] & 0x04) === 0) {
+        res.status(400).json({ error: 'Device user verification (UP+UV) is required for ISO compliance.' });
         return;
       }
-      const counter = authData.readUInt32BE(33);
-
-      // Validate SPKI public key parses cleanly
       crypto.createPublicKey({
         key: Buffer.from(publicKeySpki, 'base64url'),
         format: 'der',
         type: 'spki',
       });
 
-      const list = user.biometricCredentials ?? [];
-      if (!list.some((c) => c.id === credentialId)) {
-        list.push({
+      const counter = authData.readUInt32BE(33);
+      if (!user.biometricCredentials.some((c) => c.id === credentialId)) {
+        user.biometricCredentials.push({
           id: credentialId,
           publicKeySpki,
-          algorithm: Number.isFinite(algorithm) ? algorithm : -7,
+          algorithm,
           counter,
           deviceLabel,
           createdAt: new Date().toISOString(),
         });
       }
-      user.biometricCredentials = list;
-      recordSecurityEvent(user.id, 'biometric_enrolled', 'biometric', 'success', `Enrolled passkey (${deviceLabel})`);
-      saveStore();
+      user.biometricPreviewEnabled = true;
+      db.updateUser(user);
+      recordSecurityEvent(user.id, 'biometric_enrolled', 'biometric', 'success', `Enrolled ${deviceLabel} passkey`);
       res.json({ snapshot: buildSnapshot(user) });
     } catch {
-      res.status(400).json({ error: 'Unable to verify device biometric credential.' });
+      res.status(400).json({ error: 'Failed to verify device biometric credential.' });
     }
   });
 
-  app.post('/api/auth/biometric/login/options', (req, res) => {
+  app.post('/api/auth/biometric/login/options', authLimiter, (req, res) => {
     const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
-    if (!identifier) {
-      res.status(400).json({ error: 'Enter your @handle or email first to unlock with fingerprint.' });
-      return;
-    }
-    const cleanHandle = identifier.replace(/^@+/, '');
-    const user = store.users.find((u) => u.email === identifier || u.handle === cleanHandle);
-    if (!user || !user.biometricCredentials || user.biometricCredentials.length === 0) {
-      res.status(404).json({ error: 'No biometric passkey enrolled for this account yet.' });
+    const user = identifier ? db.getUserByEmailOrHandle(identifier) : null;
+
+    if (!user || user.biometricCredentials.length === 0) {
+      res.status(404).json({ error: 'No biometric passkey enrolled for this account on this device.' });
       return;
     }
 
     const { rpId } = resolveRpContext(req);
     const challenge = crypto.randomBytes(32).toString('base64url');
-    const challengeId = newId('CHG');
-    webauthnChallenges.set(challengeId, {
-      challenge,
+    const challengeId = newId('CHL');
+
+    db.saveWebAuthnChallenge({
       challengeId,
+      challenge,
       userId: user.id,
       rpId,
       type: 'login',
@@ -1323,32 +1630,28 @@ async function startServer() {
         rpId,
         timeout: 60000,
         userVerification: 'required',
-        allowCredentials: user.biometricCredentials.map((c) => ({
-          id: c.id,
-          type: 'public-key',
-        })),
+        allowCredentials: user.biometricCredentials.map((c) => ({ id: c.id, type: 'public-key' })),
       },
     });
   });
 
-  app.post('/api/auth/biometric/login/verify', (req, res) => {
+  app.post('/api/auth/biometric/login/verify', authLimiter, (req, res) => {
     const challengeId = sanitizeText(req.body?.challengeId, 64);
     const credentialId = sanitizeText(req.body?.credentialId, 512);
     const clientDataJSON = typeof req.body?.clientDataJSON === 'string' ? req.body.clientDataJSON : '';
     const authenticatorData = typeof req.body?.authenticatorData === 'string' ? req.body.authenticatorData : '';
     const signature = typeof req.body?.signature === 'string' ? req.body.signature : '';
 
-    const record = webauthnChallenges.get(challengeId);
-    webauthnChallenges.delete(challengeId);
-    if (!record || record.type !== 'login' || Date.now() > record.expiresAt) {
+    const record = db.consumeWebAuthnChallenge(challengeId);
+    if (!record || record.type !== 'login' || !record.userId) {
       res.status(400).json({ error: 'Biometric sign-in challenge expired. Try again.' });
       return;
     }
 
-    const user = store.users.find((u) => u.id === record.userId);
-    const cred = user?.biometricCredentials?.find((c) => c.id === credentialId);
+    const user = db.getUserById(record.userId);
+    const cred = user?.biometricCredentials.find((c) => c.id === credentialId);
     if (!user || !cred) {
-      res.status(401).json({ error: 'Biometric credential not recognized for this account.' });
+      res.status(401).json({ error: 'Biometric credential not recognized.' });
       return;
     }
 
@@ -1364,31 +1667,29 @@ async function startServer() {
         !clientData.origin ||
         !isAllowedWebAuthnOrigin(clientData.origin, record.rpId)
       ) {
-        res.status(401).json({ error: 'Biometric origin or challenge mismatch.' });
+        res.status(401).json({ error: 'Invalid biometric origin or challenge.' });
         return;
       }
 
       const authData = Buffer.from(authenticatorData, 'base64url');
       if (authData.length < 37) {
-        res.status(401).json({ error: 'Invalid authenticator assertion.' });
+        res.status(401).json({ error: 'Malformed authenticator assertion.' });
         return;
       }
       const expectedRpHash = crypto.createHash('sha256').update(record.rpId).digest();
       if (!crypto.timingSafeEqual(authData.subarray(0, 32), expectedRpHash)) {
-        res.status(401).json({ error: 'Biometric domain mismatch.' });
+        res.status(401).json({ error: 'RP ID verification failed.' });
         return;
       }
       if ((authData[32] & 0x01) === 0 || (authData[32] & 0x04) === 0) {
-        recordSecurityEvent(user.id, 'login_failed', 'biometric', 'failure', 'Missing WebAuthn UP/UV biometric verification flags');
-        saveStore();
-        res.status(401).json({ error: 'User biometric verification (UP+UV) check failed.' });
+        res.status(401).json({ error: 'User verification (UP+UV) required.' });
         return;
       }
+
       const nextCounter = authData.readUInt32BE(33);
       if (cred.counter > 0 && nextCounter > 0 && nextCounter <= cred.counter) {
-        recordSecurityEvent(user.id, 'login_failed', 'biometric', 'blocked', 'Biometric replay counter rejected');
-        saveStore();
-        res.status(401).json({ error: 'Biometric replay counter rejected.' });
+        recordSecurityEvent(user.id, 'login_failed', 'biometric', 'blocked', 'Biometric assertion replay counter rejected');
+        res.status(401).json({ error: 'Biometric replay attempt detected.' });
         return;
       }
 
@@ -1399,50 +1700,52 @@ async function startServer() {
         signature,
       );
       if (!validSig) {
-        recordSecurityEvent(user.id, 'login_failed', 'biometric', 'failure', 'Invalid biometric assertion signature');
-        saveStore();
-        res.status(401).json({ error: 'Biometric cryptographic verification failed.' });
+        recordSecurityEvent(user.id, 'login_failed', 'biometric', 'failure', 'Biometric signature verification failed');
+        res.status(401).json({ error: 'Biometric signature verification failed.' });
         return;
       }
 
       cred.counter = nextCounter;
       user.failedPinAttempts = 0;
+      user.totalFailedPinAttempts = 0;
       user.pinLockedUntil = undefined;
       user.pinLockoutTier = 0;
-      recordSecurityEvent(user.id, 'biometric_verified', 'biometric', 'success', `Verified FIDO2 passkey (${cred.deviceLabel})`);
-      saveStore();
+      db.updateUser(user);
+      recordSecurityEvent(user.id, 'biometric_verified', 'biometric', 'success', `Signed in via ${cred.deviceLabel}`);
 
       const token = createSession(user.id);
       res.json({ token, snapshot: buildSnapshot(user) });
     } catch {
-      res.status(401).json({ error: 'Biometric verification failed.' });
+      res.status(401).json({ error: 'Biometric authentication failed.' });
     }
   });
 
   app.delete('/api/auth/biometric/:credId', requireAuth, (req, res) => {
     const user = res.locals.user as StoredUser;
-    const credId = req.params.credId;
-    const list = user.biometricCredentials ?? [];
-    const removed = list.find((c) => c.id === credId);
-    const next = list.filter((c) => c.id !== credId);
-    if (!removed) {
-      res.status(404).json({ error: 'Biometric credential not found.' });
+    const credId = sanitizeText(req.params.credId, 512);
+    const before = user.biometricCredentials.length;
+    user.biometricCredentials = user.biometricCredentials.filter((c) => c.id !== credId);
+    if (user.biometricCredentials.length === before) {
+      res.status(404).json({ error: 'Biometric device not found.' });
       return;
     }
-    user.biometricCredentials = next;
-    recordSecurityEvent(user.id, 'biometric_removed', 'biometric', 'success', `Removed passkey (${removed.deviceLabel})`);
-    saveStore();
+    if (user.biometricCredentials.length === 0) {
+      user.biometricPreviewEnabled = false;
+    }
+    db.updateUser(user);
+    recordSecurityEvent(user.id, 'biometric_removed', 'biometric', 'success', 'Removed enrolled passkey');
     res.json({ snapshot: buildSnapshot(user) });
   });
 
   app.post('/api/auth/logout', (req, res) => {
     const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      sessions.delete(authHeader.slice('Bearer '.length).trim());
+    if (authHeader?.startsWith('Bearer ')) {
+      db.deleteSession(authHeader.slice('Bearer '.length).trim());
     }
     res.json({ ok: true });
   });
 
+  // ==================== PROFILE, KYC & TRANSACTIONS ====================
   app.get('/api/me', requireAuth, (_req, res) => {
     const user = res.locals.user as StoredUser;
     res.json(buildSnapshot(user));
@@ -1450,32 +1753,27 @@ async function startServer() {
 
   app.get('/api/me/security-events', requireAuth, (_req, res) => {
     const user = res.locals.user as StoredUser;
-    const events = store.securityEvents
-      .filter((e) => e.userId === user.id)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .slice(0, 30)
-      .map(({ userId: _uid, ...rest }) => rest);
-    res.json({ events });
+    res.json({ events: db.getSecurityEventsForUser(user.id, 30) });
   });
 
   app.patch('/api/me/kyc', requireAuth, (req, res) => {
     const user = res.locals.user as StoredUser;
     const phone = sanitizeText(req.body?.phone, 32);
-    const idReference = sanitizeText(req.body?.idReference, 48);
-
-    if (phone.length < 6) {
-      res.status(400).json({ error: 'Enter a valid Sierra Leone or international phone number.' });
+    const idReference = sanitizeText(req.body?.idReference, 48).toUpperCase();
+    const digitsOnly = phone.replace(/[^\d]/g, '');
+    if (digitsOnly.length < 8 || digitsOnly.length > 15) {
+      res.status(400).json({ error: 'Enter a valid active phone number (8–15 digits).' });
       return;
     }
-    if (idReference.length < 5) {
-      res.status(400).json({ error: 'Enter a valid National ID (NIN) or Business Registration number.' });
+    if (!/^[A-Z0-9-]{6,32}$/.test(idReference)) {
+      res.status(400).json({ error: 'Enter a valid NIN or Business Registration reference (6–32 alphanumeric characters).' });
       return;
     }
-
     user.phone = phone;
     user.idReference = idReference;
     user.kycTier = 'verified';
-    saveStore();
+    db.updateUser(user);
+    recordSecurityEvent(user.id, 'kyc_verified', 'system', 'success', `Verified KYC ID (${idReference.slice(0, 4)}••••)`);
     res.json({ snapshot: buildSnapshot(user) });
   });
 
@@ -1483,320 +1781,455 @@ async function startServer() {
     const user = res.locals.user as StoredUser;
     const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 15));
     const offset = Math.max(0, Number(req.query.offset) || 0);
-    const q = sanitizeText(req.query.q, 80).toLowerCase();
+    const q = sanitizeText(req.query.q, 80);
     const filter = sanitizeText(req.query.filter, 20);
-
-    const all = store.transactions
-      .filter((t) => t.userId === user.id)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .filter((tx) => {
-        if (filter === 'credit' && tx.direction !== 'credit') return false;
-        if (filter === 'debit' && tx.direction !== 'debit') return false;
-        if (
-          filter === 'escrow' &&
-          tx.type !== 'escrow_hold' &&
-          tx.type !== 'escrow_release' &&
-          tx.type !== 'escrow_refund'
-        ) {
-          return false;
-        }
-        if (!q) return true;
-        return (
-          tx.counterpartyName.toLowerCase().includes(q) ||
-          (tx.counterpartyHandle?.toLowerCase().includes(q) ?? false) ||
-          tx.note.toLowerCase().includes(q) ||
-          tx.id.toLowerCase().includes(q)
-        );
-      });
-
-    const items = all.slice(offset, offset + limit);
-    res.json({
-      transactions: items,
-      total: all.length,
-      hasMore: offset + items.length < all.length,
-    });
+    res.json(db.getUserTransactions(user.id, { limit, offset, q, filter }));
   });
 
   app.get('/api/directory', requireAuth, (req, res) => {
-    const me = res.locals.user as StoredUser;
-    const query = sanitizeText(req.query.q, 60).toLowerCase().replace(/^@+/, '');
-    const matches = store.users
-      .filter((u) => u.id !== me.id)
-      .filter(
-        (u) =>
-          !query ||
-          u.handle.includes(query) ||
-          u.name.toLowerCase().includes(query),
-      )
-      .slice(0, 20)
-      .map((u) => ({
-        id: u.id,
-        name: u.name,
-        handle: '@' + u.handle,
-        role: u.role,
-      }));
+    const user = res.locals.user as StoredUser;
+    const q = sanitizeText(req.query.q, 60).toLowerCase();
+    const matches = db.searchDirectoryUsers(user.id, q).map((u) => ({
+      id: u.id,
+      name: u.name,
+      handle: '@' + u.handle,
+      role: u.role,
+    }));
     res.json({ users: matches });
   });
 
+  // ==================== WALLET DEPOSIT (SANDBOX + VERIFIED INBOUND WEBHOOK) ====================
   app.post('/api/wallet/deposit', requireAuth, (req, res) => {
-    const user = res.locals.user as StoredUser;
-    const amount = parsePositiveAmount(req.body?.amount);
-    const channel = VALID_CHANNELS.has(req.body?.channel) ? req.body.channel : 'bank';
-    const note = sanitizeText(req.body?.note, 140) || 'Wallet deposit';
-
-    if (amount === null) {
-      res.status(400).json({ error: 'Enter a valid positive amount.' });
-      return;
-    }
-
-    user.balance = roundMoney(user.balance + amount);
-    const tx: StoredTransaction = {
-      id: newId('TXN'),
-      userId: user.id,
-      type: 'deposit',
-      status: 'completed',
-      amount,
-      fee: 0,
-      direction: 'credit',
-      channel,
-      counterpartyName:
-        channel === 'orange'
-          ? 'Orange Money'
-          : channel === 'africell'
-            ? 'Afrimoney (Africell)'
-            : channel === 'qmoney'
-              ? 'QMoney'
-              : 'Bank Transfer',
-      note,
-      createdAt: new Date().toISOString(),
-      balanceAfter: user.balance,
-    };
-    store.transactions.push(tx);
-    saveStore();
-    res.status(201).json({ transaction: tx, snapshot: buildSnapshot(user) });
-  });
-
-  app.post('/api/wallet/withdraw', requireAuth, (req, res) => {
-    const user = res.locals.user as StoredUser;
-    const amount = parsePositiveAmount(req.body?.amount);
-    const channel = VALID_CHANNELS.has(req.body?.channel) ? req.body.channel : 'bank';
-    const destination = sanitizeText(req.body?.destination, 120);
-
-    if (amount === null) {
-      res.status(400).json({ error: 'Enter a valid positive amount.' });
-      return;
-    }
-    if (!destination) {
-      res.status(400).json({ error: 'Destination account or phone number is required.' });
-      return;
-    }
-
-    const fee = computeTransferFee(channel, amount);
-    const totalDebit = roundMoney(amount + fee);
-    if (user.balance < totalDebit) {
-      res.status(400).json({
-        error: `Insufficient wallet balance (requires ${totalDebit.toFixed(2)} including fee).`,
+    if (!SANDBOX_DEPOSITS_ALLOWED) {
+      res.status(403).json({
+        error: 'Self-service deposits are disabled in production. Fund via verified bank/mobile-money settlement.',
       });
       return;
     }
-
-    user.balance = roundMoney(user.balance - totalDebit);
-    const tx: StoredTransaction = {
-      id: newId('TXN'),
-      userId: user.id,
-      type: 'withdrawal',
-      status: 'completed',
-      amount,
-      fee,
-      direction: 'debit',
-      channel,
-      counterpartyName: destination,
-      note: `Payout to ${destination}`,
-      createdAt: new Date().toISOString(),
-      balanceAfter: user.balance,
-    };
-    store.transactions.push(tx);
-    saveStore();
-    res.status(201).json({ transaction: tx, snapshot: buildSnapshot(user) });
-  });
-
-  app.post('/api/transfers', requireAuth, (req, res) => {
-    const sender = res.locals.user as StoredUser;
-    const amount = parsePositiveAmount(req.body?.amount);
-    const channel = VALID_CHANNELS.has(req.body?.channel) ? req.body.channel : 'anbarr';
-    const recipientInput = sanitizeText(req.body?.recipient, 100);
-    const recipientNameOverride = sanitizeText(req.body?.recipientName, 80);
-    const note = sanitizeText(req.body?.note, 160) || 'Marketplace payment';
-    const useEscrow = Boolean(req.body?.useEscrow);
+    const user = res.locals.user as StoredUser;
+    const amount = parsePositiveAmount(req.body?.amount, 5_000_000);
+    const channel = typeof req.body?.channel === 'string' ? req.body.channel : 'orange';
+    const note = sanitizeText(req.body?.note, 80) || 'Sandbox wallet funding';
 
     if (amount === null) {
-      res.status(400).json({ error: 'Enter a valid positive amount.' });
+      res.status(400).json({ error: 'Enter a valid deposit amount (SLE).' });
       return;
     }
-    if (!recipientInput) {
-      res.status(400).json({ error: 'Enter a recipient @handle, phone number, or account.' });
-      return;
-    }
-
-    const fee = computeTransferFee(channel, amount);
-    const totalDebit = roundMoney(amount + fee);
-    if (sender.balance < totalDebit) {
-      res.status(400).json({ error: 'Insufficient wallet balance.' });
+    if (!VALID_CHANNELS.has(channel) || channel === 'anbarr') {
+      res.status(400).json({ error: 'Select a valid funding source.' });
       return;
     }
 
-    const normalizedHandle = normalizeHandle(recipientInput);
-    const matchedRecipient =
-      channel === 'anbarr'
-        ? store.users.find(
-            (u) =>
-              u.handle === normalizedHandle ||
-              u.email.toLowerCase() === recipientInput.toLowerCase(),
-          )
-        : undefined;
-
-    if (matchedRecipient && matchedRecipient.id === sender.id) {
-      res.status(400).json({ error: 'You cannot send a transfer to your own account.' });
-      return;
-    }
-    if (channel === 'anbarr' && !matchedRecipient) {
-      res.status(404).json({ error: 'No registered Anbarr Pay user found with that @handle or email.' });
-      return;
-    }
-
-    const now = new Date().toISOString();
-    sender.balance = roundMoney(sender.balance - totalDebit);
-
-    if (matchedRecipient && useEscrow) {
-      const orderId = newId('ORD');
-      const order: StoredOrder = {
-        id: orderId,
-        title: note,
-        buyerId: sender.id,
-        buyerName: sender.name,
-        buyerHandle: '@' + sender.handle,
-        sellerId: matchedRecipient.id,
-        sellerName: matchedRecipient.name,
-        sellerHandle: '@' + matchedRecipient.handle,
-        quantity: 1,
-        totalAmount: amount,
-        note,
-        status: 'in_escrow',
-        createdAt: now,
-        updatedAt: now,
-      };
-      store.orders.push(order);
-
-      const senderTx: StoredTransaction = {
+    const tx = db.runInTransaction(() => {
+      const freshUser = db.getUserById(user.id)!;
+      const capCheck = checkBalanceCap(freshUser, amount);
+      if (capCheck.ok === false) {
+        throw new Error(capCheck.error);
+      }
+      freshUser.balance = fromMinor(toMinor(freshUser.balance) + toMinor(amount));
+      const newTx: StoredTransaction = {
         id: newId('TXN'),
-        userId: sender.id,
-        type: 'escrow_hold',
-        status: 'in_escrow',
-        amount,
-        fee: 0,
-        direction: 'debit',
-        channel: 'anbarr',
-        counterpartyName: matchedRecipient.name,
-        counterpartyHandle: '@' + matchedRecipient.handle,
-        note,
-        orderId,
-        createdAt: now,
-        balanceAfter: sender.balance,
-      };
-      store.transactions.push(senderTx);
-      saveStore();
-      res.status(201).json({ transaction: senderTx, order, snapshot: buildSnapshot(sender) });
-      return;
-    }
-
-    const counterpartyName = matchedRecipient
-      ? matchedRecipient.name
-      : recipientNameOverride || recipientInput;
-    const counterpartyHandle = matchedRecipient ? '@' + matchedRecipient.handle : recipientInput;
-
-    const senderTx: StoredTransaction = {
-      id: newId('TXN'),
-      userId: sender.id,
-      type: 'transfer_out',
-      status: 'completed',
-      amount,
-      fee,
-      direction: 'debit',
-      channel,
-      counterpartyName,
-      counterpartyHandle,
-      note,
-      createdAt: now,
-      balanceAfter: sender.balance,
-    };
-    store.transactions.push(senderTx);
-
-    if (matchedRecipient) {
-      matchedRecipient.balance = roundMoney(matchedRecipient.balance + amount);
-      const receiverTx: StoredTransaction = {
-        id: newId('TXN'),
-        userId: matchedRecipient.id,
-        type: 'transfer_in',
+        userId: freshUser.id,
+        type: 'deposit',
         status: 'completed',
         amount,
         fee: 0,
         direction: 'credit',
-        channel: 'anbarr',
-        counterpartyName: sender.name,
-        counterpartyHandle: '@' + sender.handle,
+        channel: channel as StoredTransaction['channel'],
+        counterpartyName:
+          channel === 'bank'
+            ? 'Bank Top-up'
+            : channel === 'orange'
+              ? 'Orange Money'
+              : channel === 'africell'
+                ? 'Afrimoney'
+                : 'QMoney',
         note,
-        createdAt: now,
-        balanceAfter: matchedRecipient.balance,
+        createdAt: new Date().toISOString(),
+        balanceAfter: freshUser.balance,
       };
-      store.transactions.push(receiverTx);
-    }
+      db.updateUser(freshUser);
+      db.insertTransaction(newTx);
+      recordSecurityEvent(freshUser.id, 'sandbox_deposit', 'system', 'success', `Sandbox funding SLE ${amount.toFixed(2)}`);
+      return newTx;
+    });
 
-    saveStore();
-    res.status(201).json({ transaction: senderTx, snapshot: buildSnapshot(sender) });
+    res.status(201).json({ transaction: tx, snapshot: buildSnapshot(user) });
   });
 
-  app.get('/api/marketplace/listings', (req, res) => {
-    const limit = Math.min(48, Math.max(1, Number(req.query.limit) || 12));
-    const offset = Math.max(0, Number(req.query.offset) || 0);
-    const q = sanitizeText(req.query.q, 80).toLowerCase();
-    const cat = sanitizeText(req.query.category, 24);
+  // Verified external funding webhook for bank/mobile-money aggregators
+  app.post('/api/webhooks/inbound/funding', (req, res) => {
+    const secret = process.env.PAYOUT_RAIL_SECRET?.trim();
+    if (!secret) {
+      res.status(503).json({ error: 'Inbound funding verification secret is not configured.' });
+      return;
+    }
+    const sigHeader = sanitizeText(req.headers['x-anbarr-rail-signature'], 128);
+    const rawBody = JSON.stringify(req.body ?? {});
+    const expected = crypto.createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex');
+    const a = Buffer.from(sigHeader, 'hex');
+    const b = Buffer.from(expected, 'hex');
+    if (a.length === 0 || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      res.status(401).json({ error: 'Invalid funding webhook signature.' });
+      return;
+    }
 
-    const activeListings = store.listings
-      .filter((l) => l.active)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .filter((l) => {
-        if (cat && cat !== 'All' && l.category !== cat) return false;
-        if (!q) return true;
-        return (
-          l.title.toLowerCase().includes(q) ||
-          l.description.toLowerCase().includes(q) ||
-          l.sellerName.toLowerCase().includes(q) ||
-          l.sellerHandle.toLowerCase().includes(q)
-        );
+    const idemKey = sanitizeText(req.headers['idempotency-key'], 128);
+    if (!idemKey) {
+      res.status(400).json({ error: 'Idempotency-Key header is required.' });
+      return;
+    }
+    const cacheKey = `inbound:funding:${idemKey}`;
+    const cached = db.getIdempotency(cacheKey);
+    if (cached) {
+      res.status(cached.status).json(cached.body);
+      return;
+    }
+
+    const identifier = sanitizeText(req.body?.handle || req.body?.email, 120).toLowerCase();
+    const amount = parsePositiveAmount(req.body?.amount, 5_000_000);
+    const channel = typeof req.body?.channel === 'string' ? req.body.channel : 'orange';
+    const providerRef = sanitizeText(req.body?.providerRef, 80) || idemKey;
+
+    if (!identifier || amount === null || !VALID_CHANNELS.has(channel) || channel === 'anbarr') {
+      res.status(400).json({ error: 'Invalid inbound funding payload.' });
+      return;
+    }
+
+    const target = db.getUserByEmailOrHandle(identifier);
+    if (!target) {
+      res.status(404).json({ error: 'Recipient wallet not found.' });
+      return;
+    }
+
+    try {
+      const tx = db.runInTransaction(() => {
+        const fresh = db.getUserById(target.id)!;
+        const capCheck = checkBalanceCap(fresh, amount);
+        if (capCheck.ok === false) throw new Error(capCheck.error);
+        fresh.balance = fromMinor(toMinor(fresh.balance) + toMinor(amount));
+        const newTx: StoredTransaction = {
+          id: newId('TXN'),
+          userId: fresh.id,
+          type: 'deposit',
+          status: 'completed',
+          amount,
+          fee: 0,
+          direction: 'credit',
+          channel: channel as StoredTransaction['channel'],
+          counterpartyName: `${channel.toUpperCase()} Settlement`,
+          note: `Verified funding (${providerRef})`,
+          createdAt: new Date().toISOString(),
+          balanceAfter: fresh.balance,
+        };
+        db.updateUser(fresh);
+        db.insertTransaction(newTx);
+        return newTx;
+      });
+      const body = { ok: true, transactionId: tx.id };
+      db.saveIdempotency(cacheKey, 201, body);
+      res.status(201).json(body);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Funding rejected.' });
+    }
+  });
+
+  // ==================== WITHDRAWALS & TRANSFERS (ATOMIC + SCA + KYC LIMITS) ====================
+  app.post('/api/wallet/withdraw', requireAuth, async (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const amount = parsePositiveAmount(req.body?.amount);
+    const channel = typeof req.body?.channel === 'string' ? req.body.channel : 'orange';
+    const destination = sanitizeText(req.body?.destination, 80);
+    const scaToken = sanitizeText(req.body?.scaToken, 128);
+
+    if (amount === null) {
+      res.status(400).json({ error: 'Enter a valid withdrawal amount.' });
+      return;
+    }
+    if (!VALID_CHANNELS.has(channel) || channel === 'anbarr') {
+      res.status(400).json({ error: 'Select a valid payout destination channel.' });
+      return;
+    }
+    if (destination.length < 4) {
+      res.status(400).json({ error: 'Enter a destination phone number or bank account.' });
+      return;
+    }
+
+    const scaCheck = consumeAndVerifySca(user.id, scaToken, 'withdraw', destination.toLowerCase(), toMinor(amount));
+    if (scaCheck.ok === false) {
+      res.status(403).json({ error: scaCheck.error });
+      return;
+    }
+
+    const fee = computeTransferFee(channel, amount);
+    const totalDebit = fromMinor(toMinor(amount) + toMinor(fee));
+    const txId = newId('TXN');
+
+    try {
+      await dispatchExternalPayoutRail({
+        channel,
+        destination,
+        amount,
+        fee,
+        reference: txId,
       });
 
-    const page = activeListings.slice(offset, offset + limit);
-    res.json({
-      listings: page,
-      total: activeListings.length,
-      hasMore: offset + page.length < activeListings.length,
-    });
+      const tx = db.runInTransaction(() => {
+        const freshUser = db.getUserById(user.id)!;
+        const limitCheck = checkOutflowLimits(freshUser, totalDebit);
+        if (limitCheck.ok === false) throw new Error(limitCheck.error);
+        if (toMinor(freshUser.balance) < toMinor(totalDebit)) {
+          throw new Error(`Insufficient balance. Need SLE ${totalDebit.toFixed(2)} including SLE ${fee.toFixed(2)} fee.`);
+        }
+        freshUser.balance = fromMinor(toMinor(freshUser.balance) - toMinor(totalDebit));
+        const record: StoredTransaction = {
+          id: txId,
+          userId: freshUser.id,
+          type: 'withdrawal',
+          status: 'completed',
+          amount,
+          fee,
+          direction: 'debit',
+          channel: channel as StoredTransaction['channel'],
+          counterpartyName: destination,
+          note: `Payout to ${destination}`,
+          createdAt: new Date().toISOString(),
+          balanceAfter: freshUser.balance,
+        };
+        db.updateUser(freshUser);
+        db.insertTransaction(record);
+        return record;
+      });
+
+      res.status(201).json({ transaction: tx, snapshot: buildSnapshot(user) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Withdrawal failed.' });
+    }
+  });
+
+  app.post('/api/transfers', requireAuth, async (req, res) => {
+    const sender = res.locals.user as StoredUser;
+    const rawIdem = sanitizeText(req.headers['idempotency-key'], 128);
+    const idemKey = rawIdem ? `transfer:${sender.id}:${rawIdem}` : '';
+    if (idemKey) {
+      const cached = db.getIdempotency(idemKey);
+      if (cached) {
+        res.status(cached.status).json(cached.body);
+        return;
+      }
+    }
+
+    const amount = parsePositiveAmount(req.body?.amount);
+    const channel = typeof req.body?.channel === 'string' ? req.body.channel : 'anbarr';
+    const recipientInput = sanitizeText(req.body?.recipient, 100);
+    const recipientNameInput = sanitizeText(req.body?.recipientName, 80);
+    const note = sanitizeText(req.body?.note, 120) || 'Wallet transfer';
+    const useEscrow = Boolean(req.body?.useEscrow);
+    const scaToken = sanitizeText(req.body?.scaToken, 128);
+
+    if (amount === null) {
+      res.status(400).json({ error: 'Enter a valid amount greater than zero.' });
+      return;
+    }
+    if (!VALID_CHANNELS.has(channel)) {
+      res.status(400).json({ error: 'Invalid payment channel.' });
+      return;
+    }
+    if (!recipientInput) {
+      res.status(400).json({ error: 'Recipient @handle, phone number, or account is required.' });
+      return;
+    }
+
+    const scaCheck = consumeAndVerifySca(
+      sender.id,
+      scaToken,
+      'transfer',
+      recipientInput.toLowerCase(),
+      toMinor(amount),
+    );
+    if (scaCheck.ok === false) {
+      res.status(403).json({ error: scaCheck.error });
+      return;
+    }
+
+    const fee = computeTransferFee(channel, amount);
+    const totalDebit = fromMinor(toMinor(amount) + toMinor(fee));
+    const txId = newId('TXN');
+
+    if (channel !== 'anbarr') {
+      try {
+        await dispatchExternalPayoutRail({
+          channel,
+          destination: recipientInput,
+          amount,
+          fee,
+          reference: txId,
+        });
+      } catch (err) {
+        res.status(502).json({ error: err instanceof Error ? err.message : 'External payout rail error.' });
+        return;
+      }
+    }
+
+    try {
+      const result = db.runInTransaction(() => {
+        const freshSender = db.getUserById(sender.id)!;
+        const limitCheck = checkOutflowLimits(freshSender, totalDebit);
+        if (limitCheck.ok === false) throw new Error(limitCheck.error);
+        if (toMinor(freshSender.balance) < toMinor(totalDebit)) {
+          throw new Error(`Insufficient balance. Need SLE ${totalDebit.toFixed(2)} including SLE ${fee.toFixed(2)} fee.`);
+        }
+
+        const nowIso = new Date().toISOString();
+        if (channel === 'anbarr') {
+          const receiver = db.getUserByEmailOrHandle(recipientInput);
+          if (!receiver) {
+            throw new Error(`No Anbarr Pay account found matching "${recipientInput}".`);
+          }
+          if (receiver.id === freshSender.id) {
+            throw new Error('You cannot transfer funds to your own wallet.');
+          }
+
+          freshSender.balance = fromMinor(toMinor(freshSender.balance) - toMinor(amount));
+
+          if (useEscrow) {
+            const orderId = newId('ORD');
+            const order: StoredOrder = {
+              id: orderId,
+              title: note,
+              buyerId: freshSender.id,
+              buyerName: freshSender.name,
+              buyerHandle: '@' + freshSender.handle,
+              sellerId: receiver.id,
+              sellerName: receiver.name,
+              sellerHandle: '@' + receiver.handle,
+              quantity: 1,
+              totalAmount: amount,
+              note,
+              status: 'in_escrow',
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            };
+            const senderTx: StoredTransaction = {
+              id: txId,
+              userId: freshSender.id,
+              type: 'escrow_hold',
+              status: 'in_escrow',
+              amount,
+              fee: 0,
+              direction: 'debit',
+              channel: 'anbarr',
+              counterpartyName: receiver.name,
+              counterpartyHandle: '@' + receiver.handle,
+              note: `Escrow hold · ${note}`,
+              orderId,
+              createdAt: nowIso,
+              balanceAfter: freshSender.balance,
+            };
+            db.updateUser(freshSender);
+            db.insertOrder(order);
+            db.insertTransaction(senderTx);
+            return { transaction: senderTx, order, snapshotUser: freshSender };
+          }
+
+          receiver.balance = fromMinor(toMinor(receiver.balance) + toMinor(amount));
+          const senderTx: StoredTransaction = {
+            id: txId,
+            userId: freshSender.id,
+            type: 'transfer_out',
+            status: 'completed',
+            amount,
+            fee: 0,
+            direction: 'debit',
+            channel: 'anbarr',
+            counterpartyName: receiver.name,
+            counterpartyHandle: '@' + receiver.handle,
+            note,
+            createdAt: nowIso,
+            balanceAfter: freshSender.balance,
+          };
+          const receiverTx: StoredTransaction = {
+            id: newId('TXN'),
+            userId: receiver.id,
+            type: 'transfer_in',
+            status: 'completed',
+            amount,
+            fee: 0,
+            direction: 'credit',
+            channel: 'anbarr',
+            counterpartyName: freshSender.name,
+            counterpartyHandle: '@' + freshSender.handle,
+            note,
+            createdAt: nowIso,
+            balanceAfter: receiver.balance,
+          };
+          db.updateUser(freshSender);
+          db.updateUser(receiver);
+          db.insertTransaction(senderTx);
+          db.insertTransaction(receiverTx);
+          return { transaction: senderTx, snapshotUser: freshSender };
+        }
+
+        // Mobile money or Bank transfer
+        freshSender.balance = fromMinor(toMinor(freshSender.balance) - toMinor(totalDebit));
+        const senderTx: StoredTransaction = {
+          id: txId,
+          userId: freshSender.id,
+          type: 'transfer_out',
+          status: 'completed',
+          amount,
+          fee,
+          direction: 'debit',
+          channel: channel as StoredTransaction['channel'],
+          counterpartyName: recipientNameInput || recipientInput,
+          counterpartyHandle: recipientInput,
+          note,
+          createdAt: nowIso,
+          balanceAfter: freshSender.balance,
+        };
+        db.updateUser(freshSender);
+        db.insertTransaction(senderTx);
+        return { transaction: senderTx, snapshotUser: freshSender };
+      });
+
+      const body = {
+        transaction: result.transaction,
+        ...(result.order ? { order: result.order } : {}),
+        snapshot: buildSnapshot(result.snapshotUser),
+      };
+      if (idemKey) {
+        db.saveIdempotency(idemKey, 201, body);
+      }
+      res.status(201).json(body);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Transfer failed.';
+      res.status(msg.includes('No Anbarr Pay account') ? 404 : 400).json({ error: msg });
+    }
+  });
+
+  // ==================== MARKETPLACE & ESCROW ====================
+  app.get('/api/marketplace/listings', (req, res) => {
+    const q = sanitizeText(req.query.q, 80);
+    const category = sanitizeText(req.query.category, 30);
+    const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 12));
+    const offset = Math.max(0, Number(req.query.offset) || 0);
+    res.json(db.getActiveListings({ limit, offset, q, category }));
   });
 
   app.post('/api/marketplace/listings', requireAuth, (req, res) => {
     const user = res.locals.user as StoredUser;
-    const title = sanitizeText(req.body?.title, 90);
+    const title = sanitizeText(req.body?.title, 80);
     const description = sanitizeText(req.body?.description, 280);
-    const category = VALID_CATEGORIES.has(req.body?.category) ? req.body.category : 'Goods';
-    const price = parsePositiveAmount(req.body?.price);
+    const category = typeof req.body?.category === 'string' ? req.body.category : 'Goods';
+    const price = parsePositiveAmount(req.body?.price, 5_000_000);
     const escrowEnabled = req.body?.escrowEnabled !== false;
 
-    if (title.length < 3) {
-      res.status(400).json({ error: 'Listing title must be at least 3 characters.' });
+    if (title.length < 3 || description.length < 5) {
+      res.status(400).json({ error: 'Provide a clear title and description.' });
       return;
     }
-    if (price === null) {
-      res.status(400).json({ error: 'Enter a valid positive listing price.' });
+    if (!VALID_CATEGORIES.has(category) || price === null) {
+      res.status(400).json({ error: 'Provide a valid category and positive price.' });
       return;
     }
 
@@ -1807,248 +2240,222 @@ async function startServer() {
       sellerHandle: '@' + user.handle,
       title,
       description,
-      category,
+      category: category as StoredListing['category'],
       price,
       escrowEnabled,
       active: true,
       createdAt: new Date().toISOString(),
     };
-    store.listings.push(listing);
-    saveStore();
+    db.insertListing(listing);
     res.status(201).json({ listing });
   });
 
   app.delete('/api/marketplace/listings/:id', requireAuth, (req, res) => {
     const user = res.locals.user as StoredUser;
-    const listing = store.listings.find((l) => l.id === req.params.id);
+    const listing = db.getListingById(sanitizeText(req.params.id, 48));
     if (!listing || !listing.active) {
       res.status(404).json({ error: 'Listing not found.' });
       return;
     }
     if (listing.sellerId !== user.id) {
-      res.status(403).json({ error: 'Only the seller can remove this listing.' });
+      res.status(403).json({ error: 'Only the listing owner can remove it.' });
       return;
     }
-    listing.active = false;
-    saveStore();
+    db.deactivateListing(listing.id);
     res.json({ ok: true });
   });
 
   app.post('/api/marketplace/checkout', requireAuth, (req, res) => {
     const buyer = res.locals.user as StoredUser;
-    const listingId = sanitizeText(req.body?.listingId, 40);
-    const rawQty = Number(req.body?.quantity ?? 1);
-    const quantity = Number.isInteger(rawQty) && rawQty >= 1 && rawQty <= 100 ? rawQty : 0;
-    const note = sanitizeText(req.body?.note, 160);
+    const listingId = sanitizeText(req.body?.listingId, 48);
+    const quantity = Math.min(100, Math.max(1, Math.floor(Number(req.body?.quantity) || 1)));
+    const note = sanitizeText(req.body?.note, 120);
 
-    if (!listingId || quantity === 0) {
-      res.status(400).json({ error: 'Valid listing and integer quantity (1–100) are required.' });
-      return;
+    try {
+      const result = db.runInTransaction(() => {
+        const listing = db.getListingById(listingId);
+        if (!listing || !listing.active) throw new Error('Listing is no longer available.');
+        if (listing.sellerId === buyer.id) throw new Error('You cannot buy your own listing.');
+        const seller = db.getUserById(listing.sellerId);
+        const freshBuyer = db.getUserById(buyer.id)!;
+        if (!seller) throw new Error('Seller wallet not found.');
+
+        const totalAmount = fromMinor(toMinor(listing.price) * quantity);
+        const limitCheck = checkOutflowLimits(freshBuyer, totalAmount);
+        if (limitCheck.ok === false) throw new Error(limitCheck.error);
+        if (toMinor(freshBuyer.balance) < toMinor(totalAmount)) {
+          throw new Error(`Insufficient balance. Need SLE ${totalAmount.toFixed(2)}.`);
+        }
+
+        const nowIso = new Date().toISOString();
+        const orderId = newId('ORD');
+        freshBuyer.balance = fromMinor(toMinor(freshBuyer.balance) - toMinor(totalAmount));
+
+        const order: StoredOrder = {
+          id: orderId,
+          listingId: listing.id,
+          title: listing.title,
+          buyerId: freshBuyer.id,
+          buyerName: freshBuyer.name,
+          buyerHandle: '@' + freshBuyer.handle,
+          sellerId: seller.id,
+          sellerName: seller.name,
+          sellerHandle: '@' + seller.handle,
+          quantity,
+          totalAmount,
+          note: note || `${quantity}x ${listing.title}`,
+          status: listing.escrowEnabled ? 'in_escrow' : 'completed',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+
+        const buyerTx: StoredTransaction = {
+          id: newId('TXN'),
+          userId: freshBuyer.id,
+          type: listing.escrowEnabled ? 'escrow_hold' : 'transfer_out',
+          status: listing.escrowEnabled ? 'in_escrow' : 'completed',
+          amount: totalAmount,
+          fee: 0,
+          direction: 'debit',
+          channel: 'anbarr',
+          counterpartyName: seller.name,
+          counterpartyHandle: '@' + seller.handle,
+          note: `${quantity}x ${listing.title}`,
+          orderId,
+          createdAt: nowIso,
+          balanceAfter: freshBuyer.balance,
+        };
+
+        db.updateUser(freshBuyer);
+        db.insertOrder(order);
+        db.insertTransaction(buyerTx);
+
+        if (!listing.escrowEnabled) {
+          seller.balance = fromMinor(toMinor(seller.balance) + toMinor(totalAmount));
+          db.updateUser(seller);
+          db.insertTransaction({
+            id: newId('TXN'),
+            userId: seller.id,
+            type: 'transfer_in',
+            status: 'completed',
+            amount: totalAmount,
+            fee: 0,
+            direction: 'credit',
+            channel: 'anbarr',
+            counterpartyName: freshBuyer.name,
+            counterpartyHandle: '@' + freshBuyer.handle,
+            note: `Marketplace order · ${quantity}x ${listing.title}`,
+            orderId,
+            createdAt: nowIso,
+            balanceAfter: seller.balance,
+          });
+        }
+
+        return { order, buyerTx, freshBuyer };
+      });
+
+      res.status(201).json({
+        order: result.order,
+        transaction: result.buyerTx,
+        snapshot: buildSnapshot(result.freshBuyer),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Checkout failed.' });
     }
-
-    const listing = store.listings.find((l) => l.id === listingId && l.active);
-    if (!listing) {
-      res.status(404).json({ error: 'Listing is no longer available.' });
-      return;
-    }
-    if (listing.sellerId === buyer.id) {
-      res.status(400).json({ error: 'You cannot purchase your own listing.' });
-      return;
-    }
-
-    const seller = store.users.find((u) => u.id === listing.sellerId);
-    if (!seller) {
-      res.status(404).json({ error: 'Seller account not found.' });
-      return;
-    }
-
-    const totalAmount = roundMoney(listing.price * quantity);
-    if (buyer.balance < totalAmount) {
-      res.status(400).json({ error: 'Insufficient wallet balance for checkout.' });
-      return;
-    }
-
-    const now = new Date().toISOString();
-    const orderId = newId('ORD');
-    buyer.balance = roundMoney(buyer.balance - totalAmount);
-
-    const order: StoredOrder = {
-      id: orderId,
-      listingId: listing.id,
-      title: quantity > 1 ? `${listing.title} (×${quantity})` : listing.title,
-      buyerId: buyer.id,
-      buyerName: buyer.name,
-      buyerHandle: '@' + buyer.handle,
-      sellerId: seller.id,
-      sellerName: seller.name,
-      sellerHandle: '@' + seller.handle,
-      quantity,
-      totalAmount,
-      note: note || `Order for ${listing.title}`,
-      status: listing.escrowEnabled ? 'in_escrow' : 'completed',
-      createdAt: now,
-      updatedAt: now,
-    };
-    store.orders.push(order);
-
-    const buyerTx: StoredTransaction = {
-      id: newId('TXN'),
-      userId: buyer.id,
-      type: listing.escrowEnabled ? 'escrow_hold' : 'transfer_out',
-      status: listing.escrowEnabled ? 'in_escrow' : 'completed',
-      amount: totalAmount,
-      fee: 0,
-      direction: 'debit',
-      channel: 'anbarr',
-      counterpartyName: seller.name,
-      counterpartyHandle: '@' + seller.handle,
-      note: order.title,
-      orderId,
-      createdAt: now,
-      balanceAfter: buyer.balance,
-    };
-    store.transactions.push(buyerTx);
-
-    if (!listing.escrowEnabled) {
-      seller.balance = roundMoney(seller.balance + totalAmount);
-      const sellerTx: StoredTransaction = {
-        id: newId('TXN'),
-        userId: seller.id,
-        type: 'transfer_in',
-        status: 'completed',
-        amount: totalAmount,
-        fee: 0,
-        direction: 'credit',
-        channel: 'anbarr',
-        counterpartyName: buyer.name,
-        counterpartyHandle: '@' + buyer.handle,
-        note: order.title,
-        orderId,
-        createdAt: now,
-        balanceAfter: seller.balance,
-      };
-      store.transactions.push(sellerTx);
-    }
-
-    saveStore();
-    res.status(201).json({ order, transaction: buyerTx, snapshot: buildSnapshot(buyer) });
   });
 
   app.post('/api/orders/:id/release', requireAuth, (req, res) => {
     const user = res.locals.user as StoredUser;
-    const order = store.orders.find((o) => o.id === req.params.id);
-    if (!order) {
-      res.status(404).json({ error: 'Order not found.' });
-      return;
-    }
-    if (order.buyerId !== user.id) {
-      res.status(403).json({ error: 'Only the buyer can release escrow funds.' });
-      return;
-    }
-    if (order.status !== 'in_escrow') {
-      res.status(400).json({ error: 'Order is no longer in escrow.' });
-      return;
-    }
+    const orderId = sanitizeText(req.params.id, 48);
 
-    const seller = store.users.find((u) => u.id === order.sellerId);
-    if (!seller) {
-      res.status(404).json({ error: 'Seller account not found.' });
-      return;
+    try {
+      const order = db.runInTransaction(() => {
+        const existing = db.getOrderById(orderId);
+        if (!existing) throw new Error('Order not found.');
+        if (existing.buyerId !== user.id) throw new Error('Only the buyer can confirm delivery and release escrow.');
+        if (existing.status !== 'in_escrow') throw new Error('This order is no longer held in escrow.');
+        const seller = db.getUserById(existing.sellerId);
+        if (!seller) throw new Error('Seller account unavailable.');
+
+        const nowIso = new Date().toISOString();
+        seller.balance = fromMinor(toMinor(seller.balance) + toMinor(existing.totalAmount));
+        db.updateUser(seller);
+        db.updateOrderStatus(existing.id, 'completed', nowIso);
+        db.updateEscrowHoldTxStatus(existing.id, existing.buyerId, 'completed');
+        db.insertTransaction({
+          id: newId('TXN'),
+          userId: seller.id,
+          type: 'escrow_release',
+          status: 'completed',
+          amount: existing.totalAmount,
+          fee: 0,
+          direction: 'credit',
+          channel: 'anbarr',
+          counterpartyName: existing.buyerName,
+          counterpartyHandle: existing.buyerHandle,
+          note: `Escrow released · ${existing.title}`,
+          orderId: existing.id,
+          createdAt: nowIso,
+          balanceAfter: seller.balance,
+        });
+        return { ...existing, status: 'completed' as const, updatedAt: nowIso };
+      });
+      res.json({ order, snapshot: buildSnapshot(user) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Release failed.';
+      res.status(msg.includes('Only the buyer') ? 403 : msg.includes('not found') ? 404 : 400).json({ error: msg });
     }
-
-    const now = new Date().toISOString();
-    order.status = 'completed';
-    order.updatedAt = now;
-
-    const holdTx = store.transactions.find(
-      (t) => t.orderId === order.id && t.userId === order.buyerId && t.type === 'escrow_hold',
-    );
-    if (holdTx) {
-      holdTx.status = 'completed';
-    }
-
-    seller.balance = roundMoney(seller.balance + order.totalAmount);
-    const sellerTx: StoredTransaction = {
-      id: newId('TXN'),
-      userId: seller.id,
-      type: 'escrow_release',
-      status: 'completed',
-      amount: order.totalAmount,
-      fee: 0,
-      direction: 'credit',
-      channel: 'anbarr',
-      counterpartyName: user.name,
-      counterpartyHandle: '@' + user.handle,
-      note: `Escrow released: ${order.title}`,
-      orderId: order.id,
-      createdAt: now,
-      balanceAfter: seller.balance,
-    };
-    store.transactions.push(sellerTx);
-    saveStore();
-    res.json({ order, snapshot: buildSnapshot(user) });
   });
 
   app.post('/api/orders/:id/refund', requireAuth, (req, res) => {
     const user = res.locals.user as StoredUser;
-    const order = store.orders.find((o) => o.id === req.params.id);
-    if (!order) {
-      res.status(404).json({ error: 'Order not found.' });
-      return;
-    }
-    if (order.sellerId !== user.id) {
-      res.status(403).json({ error: 'Only the seller can issue an escrow refund.' });
-      return;
-    }
-    if (order.status !== 'in_escrow') {
-      res.status(400).json({ error: 'Only escrowed orders can be refunded.' });
-      return;
-    }
+    const orderId = sanitizeText(req.params.id, 48);
 
-    const buyer = store.users.find((u) => u.id === order.buyerId);
-    if (!buyer) {
-      res.status(404).json({ error: 'Buyer account not found.' });
-      return;
+    try {
+      const order = db.runInTransaction(() => {
+        const existing = db.getOrderById(orderId);
+        if (!existing) throw new Error('Order not found.');
+        if (existing.sellerId !== user.id) throw new Error('Only the seller can issue an escrow refund.');
+        if (existing.status !== 'in_escrow') throw new Error('Only in-escrow orders can be refunded.');
+        const buyer = db.getUserById(existing.buyerId);
+        if (!buyer) throw new Error('Buyer wallet not found.');
+
+        const nowIso = new Date().toISOString();
+        buyer.balance = fromMinor(toMinor(buyer.balance) + toMinor(existing.totalAmount));
+        db.updateUser(buyer);
+        db.updateOrderStatus(existing.id, 'refunded', nowIso);
+        db.updateEscrowHoldTxStatus(existing.id, existing.buyerId, 'refunded');
+        db.insertTransaction({
+          id: newId('TXN'),
+          userId: buyer.id,
+          type: 'escrow_refund',
+          status: 'refunded',
+          amount: existing.totalAmount,
+          fee: 0,
+          direction: 'credit',
+          channel: 'anbarr',
+          counterpartyName: existing.sellerName,
+          counterpartyHandle: existing.sellerHandle,
+          note: `Escrow refunded · ${existing.title}`,
+          orderId: existing.id,
+          createdAt: nowIso,
+          balanceAfter: buyer.balance,
+        });
+        return { ...existing, status: 'refunded' as const, updatedAt: nowIso };
+      });
+      res.json({ order, snapshot: buildSnapshot(user) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Refund failed.';
+      res.status(msg.includes('Only the seller') ? 403 : msg.includes('not found') ? 404 : 400).json({ error: msg });
     }
-
-    const now = new Date().toISOString();
-    order.status = 'refunded';
-    order.updatedAt = now;
-
-    const holdTx = store.transactions.find(
-      (t) => t.orderId === order.id && t.userId === buyer.id && t.type === 'escrow_hold',
-    );
-    if (holdTx) {
-      holdTx.status = 'refunded';
-    }
-
-    buyer.balance = roundMoney(buyer.balance + order.totalAmount);
-    const refundTx: StoredTransaction = {
-      id: newId('TXN'),
-      userId: buyer.id,
-      type: 'escrow_refund',
-      status: 'completed',
-      amount: order.totalAmount,
-      fee: 0,
-      direction: 'credit',
-      channel: 'anbarr',
-      counterpartyName: user.name,
-      counterpartyHandle: '@' + user.handle,
-      note: `Escrow refunded: ${order.title}`,
-      orderId: order.id,
-      createdAt: now,
-      balanceAfter: buyer.balance,
-    };
-    store.transactions.push(refundTx);
-    saveStore();
-    res.json({ order, snapshot: buildSnapshot(user) });
   });
 
+  // ==================== PAYMENT REQUESTS & UTILITIES ====================
   app.get('/api/payment-requests/:code', (req, res) => {
-    const cleanCode = sanitizeText(req.params.code, 32).toUpperCase();
-    const pr = store.paymentRequests.find((p) => p.code === cleanCode);
+    const code = sanitizeText(req.params.code, 32).toUpperCase();
+    const pr = db.getPaymentRequestByCode(code);
     if (!pr) {
-      res.status(404).json({ error: 'Payment request not found.' });
+      res.status(404).json({ error: 'Payment request code not found.' });
       return;
     }
     res.json({ paymentRequest: pr });
@@ -2056,20 +2463,15 @@ async function startServer() {
 
   app.post('/api/payment-requests', requireAuth, (req, res) => {
     const user = res.locals.user as StoredUser;
-    const title = sanitizeText(req.body?.title, 100);
-    const amount = parsePositiveAmount(req.body?.amount);
-
-    if (title.length < 2) {
-      res.status(400).json({ error: 'Enter a description for this payment link.' });
-      return;
-    }
-    if (amount === null) {
-      res.status(400).json({ error: 'Enter a valid positive amount.' });
+    const title = sanitizeText(req.body?.title, 90);
+    const amount = parsePositiveAmount(req.body?.amount, 5_000_000);
+    if (title.length < 2 || amount === null) {
+      res.status(400).json({ error: 'Provide a description and valid amount.' });
       return;
     }
 
-    const paymentRequest: StoredPaymentRequest = {
-      code: 'PAY-' + crypto.randomBytes(3).toString('hex').toUpperCase(),
+    const pr: StoredPaymentRequest = {
+      code: `PAY-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
       creatorId: user.id,
       creatorName: user.name,
       creatorHandle: '@' + user.handle,
@@ -2078,400 +2480,461 @@ async function startServer() {
       status: 'open',
       createdAt: new Date().toISOString(),
     };
-    store.paymentRequests.push(paymentRequest);
-    saveStore();
-    res.status(201).json({ paymentRequest, snapshot: buildSnapshot(user) });
+    db.insertPaymentRequest(pr);
+    res.status(201).json({ paymentRequest: pr, snapshot: buildSnapshot(user) });
   });
 
   app.post('/api/payment-requests/:code/pay', requireAuth, (req, res) => {
     const payer = res.locals.user as StoredUser;
-    const cleanCode = sanitizeText(req.params.code, 32).toUpperCase();
-    const pr = store.paymentRequests.find((p) => p.code === cleanCode);
-    if (!pr) {
-      res.status(404).json({ error: 'Payment request not found.' });
-      return;
-    }
-    if (pr.status !== 'open') {
-      res.status(400).json({ error: `Payment request is already ${pr.status}.` });
-      return;
-    }
-    if (pr.creatorId === payer.id) {
-      res.status(400).json({ error: 'You cannot pay your own payment request.' });
-      return;
-    }
-    const creator = store.users.find((u) => u.id === pr.creatorId);
-    if (!creator) {
-      res.status(404).json({ error: 'Recipient account no longer exists.' });
-      return;
-    }
-    if (payer.balance < pr.amount) {
-      res.status(400).json({ error: 'Insufficient wallet balance.' });
-      return;
-    }
+    const code = sanitizeText(req.params.code, 32).toUpperCase();
 
-    const now = new Date().toISOString();
-    payer.balance = roundMoney(payer.balance - pr.amount);
-    creator.balance = roundMoney(creator.balance + pr.amount);
-    pr.status = 'paid';
-    pr.paidByHandle = '@' + payer.handle;
-    pr.paidAt = now;
+    try {
+      const result = db.runInTransaction(() => {
+        const pr = db.getPaymentRequestByCode(code);
+        if (!pr) throw new Error('Payment link not found.');
+        if (pr.status !== 'open') throw new Error('This payment request has already been paid.');
+        if (pr.creatorId === payer.id) throw new Error('You cannot pay your own payment link.');
 
-    const payerTx: StoredTransaction = {
-      id: newId('TXN'),
-      userId: payer.id,
-      type: 'transfer_out',
-      status: 'completed',
-      amount: pr.amount,
-      fee: 0,
-      direction: 'debit',
-      channel: 'anbarr',
-      counterpartyName: creator.name,
-      counterpartyHandle: '@' + creator.handle,
-      note: `${pr.title} (${pr.code})`,
-      createdAt: now,
-      balanceAfter: payer.balance,
-    };
+        const creator = db.getUserById(pr.creatorId);
+        const freshPayer = db.getUserById(payer.id)!;
+        if (!creator) throw new Error('Recipient wallet unavailable.');
 
-    const creatorTx: StoredTransaction = {
-      id: newId('TXN'),
-      userId: creator.id,
-      type: 'transfer_in',
-      status: 'completed',
-      amount: pr.amount,
-      fee: 0,
-      direction: 'credit',
-      channel: 'anbarr',
-      counterpartyName: payer.name,
-      counterpartyHandle: '@' + payer.handle,
-      note: `${pr.title} (${pr.code})`,
-      createdAt: now,
-      balanceAfter: creator.balance,
-    };
+        const limitCheck = checkOutflowLimits(freshPayer, pr.amount);
+        if (limitCheck.ok === false) throw new Error(limitCheck.error);
+        if (toMinor(freshPayer.balance) < toMinor(pr.amount)) {
+          throw new Error(`Insufficient balance. Need SLE ${pr.amount.toFixed(2)}.`);
+        }
 
-    store.transactions.push(payerTx, creatorTx);
-    saveStore();
-    res.status(201).json({ transaction: payerTx, paymentRequest: pr, snapshot: buildSnapshot(payer) });
+        const nowIso = new Date().toISOString();
+        freshPayer.balance = fromMinor(toMinor(freshPayer.balance) - toMinor(pr.amount));
+        creator.balance = fromMinor(toMinor(creator.balance) + toMinor(pr.amount));
+
+        const payerTx: StoredTransaction = {
+          id: newId('TXN'),
+          userId: freshPayer.id,
+          type: 'transfer_out',
+          status: 'completed',
+          amount: pr.amount,
+          fee: 0,
+          direction: 'debit',
+          channel: 'anbarr',
+          counterpartyName: creator.name,
+          counterpartyHandle: '@' + creator.handle,
+          note: `Paid link ${pr.code} · ${pr.title}`,
+          createdAt: nowIso,
+          balanceAfter: freshPayer.balance,
+        };
+        const creatorTx: StoredTransaction = {
+          id: newId('TXN'),
+          userId: creator.id,
+          type: 'transfer_in',
+          status: 'completed',
+          amount: pr.amount,
+          fee: 0,
+          direction: 'credit',
+          channel: 'anbarr',
+          counterpartyName: freshPayer.name,
+          counterpartyHandle: '@' + freshPayer.handle,
+          note: `Link ${pr.code} · ${pr.title}`,
+          createdAt: nowIso,
+          balanceAfter: creator.balance,
+        };
+
+        db.updateUser(freshPayer);
+        db.updateUser(creator);
+        db.markPaymentRequestPaid(pr.code, '@' + freshPayer.handle, nowIso);
+        db.insertTransaction(payerTx);
+        db.insertTransaction(creatorTx);
+
+        return {
+          payerTx,
+          pr: { ...pr, status: 'paid' as const, paidByHandle: '@' + freshPayer.handle, paidAt: nowIso },
+          freshPayer,
+        };
+      });
+
+      res.status(201).json({
+        transaction: result.payerTx,
+        paymentRequest: result.pr,
+        snapshot: buildSnapshot(result.freshPayer),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Payment failed.';
+      res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
+    }
   });
 
   app.post('/api/meters', requireAuth, (req, res) => {
     const user = res.locals.user as StoredUser;
-    const provider = VALID_PROVIDERS.has(req.body?.provider) ? req.body.provider : 'EDSA';
-    const accountNumber = sanitizeText(req.body?.accountNumber, 48);
+    const provider = typeof req.body?.provider === 'string' ? req.body.provider : 'EDSA';
+    const accountNumber = sanitizeText(req.body?.accountNumber, 40);
     const label = sanitizeText(req.body?.label, 60);
-
-    if (accountNumber.length < 4 || label.length < 2) {
-      res.status(400).json({ error: 'Enter a meter/account number and label.' });
+    if (!VALID_PROVIDERS.has(provider) || accountNumber.length < 4 || label.length < 2) {
+      res.status(400).json({ error: 'Enter a valid biller, account/meter number, and label.' });
       return;
     }
-
     const meter: StoredMeter = {
       id: newId('MTR'),
       ownerId: user.id,
-      provider,
+      provider: provider as StoredMeter['provider'],
       accountNumber,
       label,
       createdAt: new Date().toISOString(),
     };
-    store.meters.push(meter);
-    saveStore();
+    db.insertMeter(meter);
     res.status(201).json({ meter, snapshot: buildSnapshot(user) });
   });
 
   app.delete('/api/meters/:id', requireAuth, (req, res) => {
     const user = res.locals.user as StoredUser;
-    const idx = store.meters.findIndex((m) => m.id === req.params.id && m.ownerId === user.id);
-    if (idx === -1) {
+    const deleted = db.deleteMeter(sanitizeText(req.params.id, 48), user.id);
+    if (!deleted) {
       res.status(404).json({ error: 'Saved biller not found.' });
       return;
     }
-    store.meters.splice(idx, 1);
-    saveStore();
     res.json({ snapshot: buildSnapshot(user) });
   });
 
   app.post('/api/meters/:id/pay', requireAuth, (req, res) => {
     const user = res.locals.user as StoredUser;
-    const meter = store.meters.find((m) => m.id === req.params.id && m.ownerId === user.id);
-    if (!meter) {
-      res.status(404).json({ error: 'Saved biller not found.' });
-      return;
-    }
-    const amount = parsePositiveAmount(req.body?.amount, 500_000);
+    const meterId = sanitizeText(req.params.id, 48);
+    const amount = parsePositiveAmount(req.body?.amount, 1_000_000);
     if (amount === null) {
-      res.status(400).json({ error: 'Enter a valid positive bill amount.' });
-      return;
-    }
-    if (user.balance < amount) {
-      res.status(400).json({ error: 'Insufficient wallet balance.' });
+      res.status(400).json({ error: 'Enter a valid payment amount.' });
       return;
     }
 
-    user.balance = roundMoney(user.balance - amount);
-    const receiptToken =
-      meter.provider === 'EDSA' ? generateUtilityToken() : newId('REF');
-    const tx: StoredTransaction = {
-      id: newId('TXN'),
-      userId: user.id,
-      type: 'bill_payment',
-      status: 'completed',
-      amount,
-      fee: 0,
-      direction: 'debit',
-      channel: 'anbarr',
-      counterpartyName: `${meter.provider} · ${meter.label}`,
-      counterpartyHandle: meter.accountNumber,
-      note: `${meter.provider} payment for ${meter.accountNumber}`,
-      receiptToken,
-      createdAt: new Date().toISOString(),
-      balanceAfter: user.balance,
-    };
-    store.transactions.push(tx);
-    saveStore();
-    res.status(201).json({ transaction: tx, snapshot: buildSnapshot(user) });
+    try {
+      const result = db.runInTransaction(() => {
+        const meter = db.getMeterByIdForUser(meterId, user.id);
+        if (!meter) throw new Error('Saved biller not found.');
+        const freshUser = db.getUserById(user.id)!;
+        const limitCheck = checkOutflowLimits(freshUser, amount);
+        if (limitCheck.ok === false) throw new Error(limitCheck.error);
+        if (toMinor(freshUser.balance) < toMinor(amount)) {
+          throw new Error('Insufficient wallet balance.');
+        }
+
+        freshUser.balance = fromMinor(toMinor(freshUser.balance) - toMinor(amount));
+        const receiptToken =
+          meter.provider === 'EDSA' || meter.provider === 'Airtime' ? generateUtilityToken() : undefined;
+
+        const tx: StoredTransaction = {
+          id: newId('TXN'),
+          userId: freshUser.id,
+          type: 'bill_payment',
+          status: 'completed',
+          amount,
+          fee: 0,
+          direction: 'debit',
+          channel: 'anbarr',
+          counterpartyName: `${meter.provider} · ${meter.label}`,
+          counterpartyHandle: meter.accountNumber,
+          note: `${meter.provider} payment for ${meter.accountNumber}`,
+          receiptToken,
+          createdAt: new Date().toISOString(),
+          balanceAfter: freshUser.balance,
+        };
+        db.updateUser(freshUser);
+        db.insertTransaction(tx);
+        return { tx, freshUser };
+      });
+      res.status(201).json({ transaction: result.tx, snapshot: buildSnapshot(result.freshUser) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Bill payment failed.';
+      res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
+    }
   });
 
+  // ==================== VIRTUAL CARDS (ENCRYPTED AT REST, REDACTED BY DEFAULT, SCA REVEAL) ====================
   app.post('/api/cards', requireAuth, (req, res) => {
     const user = res.locals.user as StoredUser;
     const label = sanitizeText(req.body?.label, 48);
     const monthlyLimit = parsePositiveAmount(req.body?.monthlyLimit, 1_000_000);
-    const rawInitial = req.body?.initialBalance;
-    const initialBalance =
-      rawInitial === 0 || rawInitial === '0' || rawInitial === '' || rawInitial === undefined
+    const initialLoad =
+      req.body?.initialBalance === undefined || req.body?.initialBalance === 0
         ? 0
-        : parsePositiveAmount(rawInitial, 1_000_000);
+        : parsePositiveAmount(req.body.initialBalance, 1_000_000);
 
-    if (label.length < 2) {
-      res.status(400).json({ error: 'Card label must be at least 2 characters.' });
-      return;
-    }
-    if (monthlyLimit === null) {
-      res.status(400).json({ error: 'Enter a valid monthly spend limit.' });
-      return;
-    }
-    if (initialBalance === null) {
-      res.status(400).json({ error: 'Initial card funding amount is invalid.' });
-      return;
-    }
-    if (initialBalance > user.balance) {
-      res.status(400).json({ error: 'Insufficient wallet balance to fund this card.' });
+    if (label.length < 2 || monthlyLimit === null || initialLoad === null) {
+      res.status(400).json({ error: 'Enter a card label, monthly limit, and valid initial load.' });
       return;
     }
 
-    const details = generateCardDetails();
-    const now = new Date().toISOString();
-    const card: StoredCard = {
-      id: newId('CRD'),
-      userId: user.id,
-      label,
-      last4: details.last4,
-      maskedNumber: details.maskedNumber,
-      fullNumber: details.fullNumber,
-      expiry: details.expiry,
-      cvv: details.cvv,
-      balance: initialBalance,
-      monthlyLimit,
-      frozen: false,
-      createdAt: now,
-    };
-    store.cards.push(card);
+    try {
+      const card = db.runInTransaction(() => {
+        const freshUser = db.getUserById(user.id)!;
+        const existingCards = db.getUserCards(freshUser.id);
+        const tier = freshUser.kycTier || 'standard';
+        const maxCards = KYC_LIMITS[tier].maxVirtualCards;
+        if (existingCards.length >= maxCards) {
+          throw new Error(`Maximum ${maxCards} virtual cards allowed on ${tier} tier.`);
+        }
+        if (toMinor(freshUser.balance) < toMinor(initialLoad)) {
+          throw new Error('Initial card load exceeds available wallet balance.');
+        }
 
-    if (initialBalance > 0) {
-      user.balance = roundMoney(user.balance - initialBalance);
-      store.transactions.push({
-        id: newId('TXN'),
-        userId: user.id,
-        type: 'card_load',
-        status: 'completed',
-        amount: initialBalance,
-        fee: 0,
-        direction: 'debit',
-        channel: 'anbarr',
-        counterpartyName: `${label} (•••• ${details.last4})`,
-        note: 'Initial virtual card load',
-        createdAt: now,
-        balanceAfter: user.balance,
+        const details = generateVirtualCardPanDetails();
+        const nowIso = new Date().toISOString();
+        const newCard: StoredCard = {
+          id: newId('CRD'),
+          userId: freshUser.id,
+          label,
+          last4: details.last4,
+          maskedNumber: details.maskedNumber,
+          fullNumber: details.fullNumber,
+          expiry: details.expiry,
+          cvv: details.cvv,
+          balance: initialLoad,
+          monthlyLimit,
+          frozen: false,
+          createdAt: nowIso,
+        };
+
+        if (initialLoad > 0) {
+          freshUser.balance = fromMinor(toMinor(freshUser.balance) - toMinor(initialLoad));
+          db.updateUser(freshUser);
+          db.insertTransaction({
+            id: newId('TXN'),
+            userId: freshUser.id,
+            type: 'card_load',
+            status: 'completed',
+            amount: initialLoad,
+            fee: 0,
+            direction: 'debit',
+            channel: 'anbarr',
+            counterpartyName: `${label} (••${details.last4})`,
+            note: 'Initial virtual card funding',
+            createdAt: nowIso,
+            balanceAfter: freshUser.balance,
+          });
+        }
+        db.insertCard(newCard);
+        return newCard;
       });
+      res.status(201).json({ card: toPublicCard(card), snapshot: buildSnapshot(user) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to issue virtual card.' });
+    }
+  });
+
+  app.post('/api/cards/:id/reveal', requireAuth, (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const cardId = sanitizeText(req.params.id, 48);
+    const scaToken = sanitizeText(req.body?.scaToken, 128);
+    const card = db.getCardByIdForUser(cardId, user.id);
+    if (!card) {
+      res.status(404).json({ error: 'Card not found.' });
+      return;
     }
 
-    saveStore();
-    res.status(201).json({ card, snapshot: buildSnapshot(user) });
+    const scaCheck = consumeAndVerifySca(user.id, scaToken, 'card_reveal', card.id.toLowerCase(), 0);
+    if (scaCheck.ok === false) {
+      res.status(403).json({ error: scaCheck.error });
+      return;
+    }
+
+    recordSecurityEvent(
+      user.id,
+      'card_revealed',
+      scaCheck.method,
+      'success',
+      `Revealed virtual card details ending ${card.last4}`,
+    );
+    res.json({
+      cardId: card.id,
+      fullNumber: card.fullNumber,
+      cvv: card.cvv,
+      expiry: card.expiry,
+    });
   });
 
   app.post('/api/cards/:id/fund', requireAuth, (req, res) => {
     const user = res.locals.user as StoredUser;
-    const card = store.cards.find((c) => c.id === req.params.id && c.userId === user.id);
-    if (!card) {
-      res.status(404).json({ error: 'Card not found.' });
-      return;
-    }
+    const cardId = sanitizeText(req.params.id, 48);
     const amount = parsePositiveAmount(req.body?.amount, 1_000_000);
     if (amount === null) {
-      res.status(400).json({ error: 'Enter a valid positive amount.' });
-      return;
-    }
-    if (user.balance < amount) {
-      res.status(400).json({ error: 'Insufficient wallet balance.' });
+      res.status(400).json({ error: 'Enter a valid amount.' });
       return;
     }
 
-    user.balance = roundMoney(user.balance - amount);
-    card.balance = roundMoney(card.balance + amount);
-    store.transactions.push({
-      id: newId('TXN'),
-      userId: user.id,
-      type: 'card_load',
-      status: 'completed',
-      amount,
-      fee: 0,
-      direction: 'debit',
-      channel: 'anbarr',
-      counterpartyName: `${card.label} (•••• ${card.last4})`,
-      note: 'Card top-up from wallet',
-      createdAt: new Date().toISOString(),
-      balanceAfter: user.balance,
-    });
-    saveStore();
-    res.json({ card, snapshot: buildSnapshot(user) });
+    try {
+      const card = db.runInTransaction(() => {
+        const existingCard = db.getCardByIdForUser(cardId, user.id);
+        if (!existingCard) throw new Error('Card not found.');
+        const freshUser = db.getUserById(user.id)!;
+        if (toMinor(freshUser.balance) < toMinor(amount)) {
+          throw new Error('Insufficient wallet balance.');
+        }
+
+        freshUser.balance = fromMinor(toMinor(freshUser.balance) - toMinor(amount));
+        existingCard.balance = fromMinor(toMinor(existingCard.balance) + toMinor(amount));
+        db.updateUser(freshUser);
+        db.updateCard(existingCard);
+        db.insertTransaction({
+          id: newId('TXN'),
+          userId: freshUser.id,
+          type: 'card_load',
+          status: 'completed',
+          amount,
+          fee: 0,
+          direction: 'debit',
+          channel: 'anbarr',
+          counterpartyName: `${existingCard.label} (••${existingCard.last4})`,
+          note: 'Virtual card top-up',
+          createdAt: new Date().toISOString(),
+          balanceAfter: freshUser.balance,
+        });
+        return existingCard;
+      });
+      res.json({ card: toPublicCard(card), snapshot: buildSnapshot(user) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to load card.';
+      res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
+    }
   });
 
   app.post('/api/cards/:id/unload', requireAuth, (req, res) => {
     const user = res.locals.user as StoredUser;
-    const card = store.cards.find((c) => c.id === req.params.id && c.userId === user.id);
-    if (!card) {
-      res.status(404).json({ error: 'Card not found.' });
-      return;
-    }
+    const cardId = sanitizeText(req.params.id, 48);
     const amount = parsePositiveAmount(req.body?.amount, 1_000_000);
     if (amount === null) {
-      res.status(400).json({ error: 'Enter a valid positive amount.' });
-      return;
-    }
-    if (card.balance < amount) {
-      res.status(400).json({ error: 'Insufficient card balance.' });
+      res.status(400).json({ error: 'Enter a valid amount.' });
       return;
     }
 
-    card.balance = roundMoney(card.balance - amount);
-    user.balance = roundMoney(user.balance + amount);
-    store.transactions.push({
-      id: newId('TXN'),
-      userId: user.id,
-      type: 'card_unload',
-      status: 'completed',
-      amount,
-      fee: 0,
-      direction: 'credit',
-      channel: 'anbarr',
-      counterpartyName: `${card.label} (•••• ${card.last4})`,
-      note: 'Returned from virtual card to wallet',
-      createdAt: new Date().toISOString(),
-      balanceAfter: user.balance,
-    });
-    saveStore();
-    res.json({ card, snapshot: buildSnapshot(user) });
+    try {
+      const card = db.runInTransaction(() => {
+        const existingCard = db.getCardByIdForUser(cardId, user.id);
+        if (!existingCard) throw new Error('Card not found.');
+        if (toMinor(existingCard.balance) < toMinor(amount)) {
+          throw new Error('Amount exceeds card balance.');
+        }
+
+        const freshUser = db.getUserById(user.id)!;
+        existingCard.balance = fromMinor(toMinor(existingCard.balance) - toMinor(amount));
+        freshUser.balance = fromMinor(toMinor(freshUser.balance) + toMinor(amount));
+        db.updateCard(existingCard);
+        db.updateUser(freshUser);
+        db.insertTransaction({
+          id: newId('TXN'),
+          userId: freshUser.id,
+          type: 'card_unload',
+          status: 'completed',
+          amount,
+          fee: 0,
+          direction: 'credit',
+          channel: 'anbarr',
+          counterpartyName: `${existingCard.label} (••${existingCard.last4})`,
+          note: 'Returned from virtual card to wallet',
+          createdAt: new Date().toISOString(),
+          balanceAfter: freshUser.balance,
+        });
+        return existingCard;
+      });
+      res.json({ card: toPublicCard(card), snapshot: buildSnapshot(user) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to unload card.';
+      res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
+    }
   });
 
   app.patch('/api/cards/:id', requireAuth, (req, res) => {
     const user = res.locals.user as StoredUser;
-    const card = store.cards.find((c) => c.id === req.params.id && c.userId === user.id);
+    const card = db.getCardByIdForUser(sanitizeText(req.params.id, 48), user.id);
     if (!card) {
       res.status(404).json({ error: 'Card not found.' });
       return;
     }
-
     if (typeof req.body?.frozen === 'boolean') {
       card.frozen = req.body.frozen;
     }
     if (req.body?.monthlyLimit !== undefined) {
-      const limit = parsePositiveAmount(req.body.monthlyLimit, 1_000_000);
-      if (limit === null) {
+      const nextLimit = parsePositiveAmount(req.body.monthlyLimit, 1_000_000);
+      if (nextLimit === null) {
         res.status(400).json({ error: 'Invalid monthly limit.' });
         return;
       }
-      card.monthlyLimit = limit;
+      card.monthlyLimit = nextLimit;
     }
-    saveStore();
-    res.json({ card, snapshot: buildSnapshot(user) });
+    db.updateCard(card);
+    res.json({ card: toPublicCard(card), snapshot: buildSnapshot(user) });
   });
 
   app.post('/api/recipients', requireAuth, (req, res) => {
     const user = res.locals.user as StoredUser;
-    const name = sanitizeText(req.body?.name, 80);
+    const name = sanitizeText(req.body?.name, 60);
     const handleOrAccount = sanitizeText(req.body?.handleOrAccount, 80);
-    const channel = VALID_CHANNELS.has(req.body?.channel) ? req.body.channel : 'anbarr';
-
-    if (name.length < 2 || handleOrAccount.length < 2) {
-      res.status(400).json({ error: 'Recipient name and account/@handle are required.' });
+    const channel = typeof req.body?.channel === 'string' ? req.body.channel : 'anbarr';
+    if (name.length < 2 || handleOrAccount.length < 3 || !VALID_CHANNELS.has(channel)) {
+      res.status(400).json({ error: 'Enter a valid recipient name, account, and channel.' });
       return;
     }
-
     const recipient: StoredRecipient = {
-      id: newId('RCP'),
+      id: newId('REC'),
       ownerId: user.id,
       name,
       handleOrAccount,
-      channel,
+      channel: channel as StoredRecipient['channel'],
       createdAt: new Date().toISOString(),
     };
-    store.recipients.push(recipient);
-    saveStore();
+    db.insertRecipient(recipient);
     res.status(201).json({ recipient, snapshot: buildSnapshot(user) });
   });
 
   app.delete('/api/recipients/:id', requireAuth, (req, res) => {
     const user = res.locals.user as StoredUser;
-    const idx = store.recipients.findIndex((r) => r.id === req.params.id && r.ownerId === user.id);
-    if (idx === -1) {
+    const deleted = db.deleteRecipient(sanitizeText(req.params.id, 48), user.id);
+    if (!deleted) {
       res.status(404).json({ error: 'Recipient not found.' });
       return;
     }
-    store.recipients.splice(idx, 1);
-    saveStore();
     res.json({ snapshot: buildSnapshot(user) });
   });
 
-  // --- EMBEDDABLE PAYMENT GATEWAY API ---
-  app.get('/api/gateway/keys', requireAuth, (_req, res) => {
-    const user = res.locals.user as StoredUser;
-    const keys = store.merchantKeys
-      .filter((k) => k.ownerId === user.id && k.active)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .map((k) => ({
-        id: k.id,
-        label: k.label,
-        publicKey: k.publicKey,
-        secretKeyPrefix: k.secretKeyPrefix,
-        allowedOrigins: k.allowedOrigins,
-        webhookUrl: k.webhookUrl,
-        active: k.active,
-        createdAt: k.createdAt,
-      }));
-    res.json({ keys });
-  });
-
-  app.post('/api/gateway/keys', requireAuth, (req, res) => {
-    const user = res.locals.user as StoredUser;
-    const label = sanitizeText(req.body?.label, 60) || `${user.name} Checkout`;
-    const rawOrigins: unknown[] = Array.isArray(req.body?.allowedOrigins)
-      ? req.body.allowedOrigins
-      : typeof req.body?.allowedOrigins === 'string'
-        ? req.body.allowedOrigins.split(/[\s,]+/)
-        : ['*'];
-    const allowedOrigins = rawOrigins
+  // ==================== MERCHANT GATEWAY KEYS, WEBHOOKS & WORKBENCH ====================
+  function parseAllowedOriginsInput(raw: unknown): string[] {
+    const rawList: unknown[] = Array.isArray(raw)
+      ? raw
+      : typeof raw === 'string'
+        ? raw.split(/[\s,]+/)
+        : [];
+    return rawList
       .map((o) => sanitizeText(o, 160))
       .filter((o) => {
         if (o === '*') return true;
         try {
           const parsed = new URL(o);
-          return parsed.protocol === 'https:' || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+          return (
+            parsed.protocol === 'https:' ||
+            parsed.hostname === 'localhost' ||
+            parsed.hostname === '127.0.0.1'
+          );
         } catch {
           return false;
         }
       })
       .slice(0, 10);
+  }
 
+  app.get('/api/gateway/keys', requireAuth, (_req, res) => {
+    const user = res.locals.user as StoredUser;
+    res.json({ keys: db.getActiveKeysForUser(user.id).map(toPublicGatewayKey) });
+  });
+
+  app.post('/api/gateway/keys', requireAuth, (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const scaToken = sanitizeText(req.body?.scaToken, 128);
+    const scaCheck = consumeAndVerifySca(user.id, scaToken, 'key_manage', 'create', 0);
+    if (scaCheck.ok === false) {
+      res.status(403).json({ error: scaCheck.error });
+      return;
+    }
+
+    const label = sanitizeText(req.body?.label, 60) || `${user.name} Checkout`;
+    const allowedOrigins = parseAllowedOriginsInput(req.body?.allowedOrigins);
     if (allowedOrigins.length === 0) {
-      res.status(400).json({ error: 'Provide at least one valid origin URL (or * for sandbox testing).' });
+      res.status(400).json({ error: 'Provide at least one valid HTTPS origin URL (or * for sandbox testing).' });
       return;
     }
 
@@ -2484,61 +2947,573 @@ async function startServer() {
     const publicKey = `pk_anbarr_${crypto.randomBytes(12).toString('hex')}`;
     const secretKey = `sk_anbarr_${crypto.randomBytes(24).toString('hex')}`;
     const webhookSecret = `whsec_anbarr_${crypto.randomBytes(20).toString('hex')}`;
+    const createdAt = new Date().toISOString();
 
     const record: StoredMerchantKey = {
       id: newId('KEY'),
       ownerId: user.id,
       label,
       publicKey,
-      secretKeyHash: hashSecretKey(secretKey),
+      secretKeyHash: hashSha256(secretKey),
       secretKeyPrefix: secretKey.slice(0, 16) + '••••',
       webhookSecret,
       allowedOrigins,
       webhookUrl: webhookValidation.url,
       active: true,
-      createdAt: new Date().toISOString(),
+      createdAt,
     };
 
-    store.merchantKeys.push(record);
-    recordSecurityEvent(user.id, 'gateway_key_created', 'gateway', 'success', `Created API key ${publicKey}`);
-    saveStore();
+    db.insertMerchantKey(record);
 
+    if (
+      webhookValidation.url &&
+      !db.getWebhooksForUser(user.id).some((w) => w.url === webhookValidation.url)
+    ) {
+      db.insertWebhookEndpoint({
+        id: newId('WHK'),
+        ownerId: user.id,
+        label: `${label} Webhook`,
+        url: webhookValidation.url,
+        mode: 'https',
+        secret: webhookSecret,
+        secretPrefix: webhookSecret.slice(0, 16) + '••••',
+        events: ['checkout.session.created', 'payment.succeeded', 'payment.refunded', 'checkout.session.expired'],
+        active: true,
+        createdAt,
+      });
+    }
+
+    recordSecurityEvent(user.id, 'gateway_key_created', scaCheck.method, 'success', `Created API key ${publicKey}`);
     res.status(201).json({
-      key: {
-        id: record.id,
-        label: record.label,
-        publicKey: record.publicKey,
-        secretKeyPrefix: record.secretKeyPrefix,
-        allowedOrigins: record.allowedOrigins,
-        webhookUrl: record.webhookUrl,
-        active: record.active,
-        createdAt: record.createdAt,
-      },
+      key: toPublicGatewayKey(record),
       secretKey,
       webhookSecret,
     });
   });
 
-  app.delete('/api/gateway/keys/:id', requireAuth, (req, res) => {
+  app.patch('/api/integrations/keys/:id', requireAuth, (req, res) => {
     const user = res.locals.user as StoredUser;
-    const key = store.merchantKeys.find((k) => k.id === req.params.id && k.ownerId === user.id && k.active);
+    const key = db.getKeyByIdForUser(sanitizeText(req.params.id, 48), user.id);
     if (!key) {
       res.status(404).json({ error: 'API key not found.' });
       return;
     }
+    const scaToken = sanitizeText(req.body?.scaToken, 128);
+    const scaCheck = consumeAndVerifySca(user.id, scaToken, 'key_manage', key.id.toLowerCase(), 0);
+    if (scaCheck.ok === false) {
+      res.status(403).json({ error: scaCheck.error });
+      return;
+    }
+
+    if (typeof req.body?.label === 'string') {
+      const cleanLabel = sanitizeText(req.body.label, 60);
+      if (cleanLabel.length >= 2) key.label = cleanLabel;
+    }
+    if (req.body?.allowedOrigins !== undefined) {
+      const parsed = parseAllowedOriginsInput(req.body.allowedOrigins);
+      if (parsed.length === 0) {
+        res.status(400).json({ error: 'Provide at least one valid HTTPS origin (or * for sandbox testing).' });
+        return;
+      }
+      key.allowedOrigins = parsed;
+    }
+    db.updateMerchantKey(key);
+    recordSecurityEvent(user.id, 'gateway_key_updated', scaCheck.method, 'success', `Updated origins/label on ${key.publicKey}`);
+    res.json({ key: toPublicGatewayKey(key) });
+  });
+
+  app.post('/api/integrations/keys/:id/rotate', requireAuth, (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const key = db.getKeyByIdForUser(sanitizeText(req.params.id, 48), user.id);
+    if (!key) {
+      res.status(404).json({ error: 'API key not found.' });
+      return;
+    }
+    const scaToken = sanitizeText(req.body?.scaToken, 128);
+    const scaCheck = consumeAndVerifySca(user.id, scaToken, 'key_manage', key.id.toLowerCase(), 0);
+    if (scaCheck.ok === false) {
+      res.status(403).json({ error: scaCheck.error });
+      return;
+    }
+
+    const nextSecretKey = `sk_anbarr_${crypto.randomBytes(24).toString('hex')}`;
+    key.secretKeyHash = hashSha256(nextSecretKey);
+    key.secretKeyPrefix = nextSecretKey.slice(0, 16) + '••••';
+    db.updateMerchantKey(key);
+    recordSecurityEvent(user.id, 'gateway_key_rotated', scaCheck.method, 'success', `Rotated secret for ${key.publicKey}`);
+    res.json({ key: toPublicGatewayKey(key), secretKey: nextSecretKey });
+  });
+
+  app.delete('/api/gateway/keys/:id', requireAuth, (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const key = db.getKeyByIdForUser(sanitizeText(req.params.id, 48), user.id);
+    if (!key) {
+      res.status(404).json({ error: 'API key not found.' });
+      return;
+    }
+    const scaToken = sanitizeText(req.body?.scaToken, 128);
+    const scaCheck = consumeAndVerifySca(user.id, scaToken, 'key_manage', key.id.toLowerCase(), 0);
+    if (scaCheck.ok === false) {
+      res.status(403).json({ error: scaCheck.error });
+      return;
+    }
+
     key.active = false;
-    recordSecurityEvent(user.id, 'gateway_key_revoked', 'gateway', 'success', `Revoked API key ${key.publicKey}`);
-    saveStore();
+    db.updateMerchantKey(key);
+    recordSecurityEvent(user.id, 'gateway_key_revoked', scaCheck.method, 'success', `Revoked API key ${key.publicKey}`);
     res.json({ ok: true });
   });
 
+  app.get('/api/integrations/overview', requireAuth, (_req, res) => {
+    const user = res.locals.user as StoredUser;
+    db.expireStaleMerchantSessions(user.id);
+    res.json({
+      keys: db.getActiveKeysForUser(user.id).map(toPublicGatewayKey),
+      webhooks: db.getWebhooksForUser(user.id).map(toPublicWebhookEndpoint),
+      deliveries: db.getDeliveriesForUser(user.id, 40).map(toPublicWebhookDelivery),
+      sessions: db.listMerchantSessions(user.id, { limit: 30 }).sessions.map(toPublicSession),
+      sandboxInbox: db.getSandboxInboxForUser(user.id, 25).map((m) => ({
+        id: m.id,
+        eventId: m.eventId,
+        eventType: m.eventType,
+        signatureHeader: m.signatureHeader,
+        signatureValid: m.signatureValid,
+        payloadJson: m.payloadJson,
+        createdAt: m.createdAt,
+      })),
+    });
+  });
+
+  app.post('/api/integrations/webhooks', requireAuth, (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const mode: WebhookEndpointMode = req.body?.mode === 'sandbox_inbox' ? 'sandbox_inbox' : 'https';
+    const label = sanitizeText(req.body?.label, 60) || (mode === 'sandbox_inbox' ? 'Built-in Sandbox Inbox' : 'Platform Webhook');
+
+    let finalUrl = 'sandbox://inbox';
+    if (mode === 'https') {
+      const urlCheck = validateHttpsWebhookUrl(req.body?.url);
+      if (urlCheck.ok === false || !urlCheck.url) {
+        res.status(400).json({ error: urlCheck.ok === false ? urlCheck.error : 'Provide a valid HTTPS webhook URL.' });
+        return;
+      }
+      finalUrl = urlCheck.url;
+    }
+
+    const events = parseWebhookEvents(req.body?.events);
+    const secret = `whsec_anbarr_${crypto.randomBytes(20).toString('hex')}`;
+
+    const endpoint: StoredWebhookEndpoint = {
+      id: newId('WHK'),
+      ownerId: user.id,
+      label,
+      url: finalUrl,
+      mode,
+      secret,
+      secretPrefix: secret.slice(0, 16) + '••••',
+      events,
+      active: true,
+      createdAt: new Date().toISOString(),
+    };
+    db.insertWebhookEndpoint(endpoint);
+    recordSecurityEvent(user.id, 'webhook_created', 'gateway', 'success', `Added webhook ${endpoint.url}`);
+    res.status(201).json({
+      webhook: toPublicWebhookEndpoint(endpoint),
+      signingSecret: secret,
+    });
+  });
+
+  app.patch('/api/integrations/webhooks/:id', requireAuth, (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const endpoint = db.getWebhookById(sanitizeText(req.params.id, 48));
+    if (!endpoint || endpoint.ownerId !== user.id) {
+      res.status(404).json({ error: 'Webhook endpoint not found.' });
+      return;
+    }
+
+    if (typeof req.body?.active === 'boolean') {
+      endpoint.active = req.body.active;
+    }
+    if (typeof req.body?.label === 'string') {
+      const cleanLabel = sanitizeText(req.body.label, 60);
+      if (cleanLabel.length >= 2) endpoint.label = cleanLabel;
+    }
+    if (req.body?.mode === 'sandbox_inbox') {
+      endpoint.mode = 'sandbox_inbox';
+      endpoint.url = 'sandbox://inbox';
+    } else if (typeof req.body?.url === 'string' && req.body.url !== 'sandbox://inbox') {
+      const urlCheck = validateHttpsWebhookUrl(req.body.url);
+      if (urlCheck.ok === false || !urlCheck.url) {
+        res.status(400).json({ error: urlCheck.ok === false ? urlCheck.error : 'Invalid HTTPS webhook URL.' });
+        return;
+      }
+      endpoint.mode = 'https';
+      endpoint.url = urlCheck.url;
+    }
+    if (Array.isArray(req.body?.events)) {
+      endpoint.events = parseWebhookEvents(req.body.events);
+    }
+
+    let rotatedSecret: string | undefined;
+    if (req.body?.rotateSecret === true) {
+      rotatedSecret = `whsec_anbarr_${crypto.randomBytes(20).toString('hex')}`;
+      endpoint.secret = rotatedSecret;
+      endpoint.secretPrefix = rotatedSecret.slice(0, 16) + '••••';
+    }
+
+    db.updateWebhookEndpoint(endpoint);
+    recordSecurityEvent(user.id, 'webhook_updated', 'gateway', 'success', `Updated webhook ${endpoint.id}`);
+    res.json({ webhook: toPublicWebhookEndpoint(endpoint), signingSecret: rotatedSecret });
+  });
+
+  app.delete('/api/integrations/webhooks/:id', requireAuth, (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const removed = db.deleteWebhookEndpoint(sanitizeText(req.params.id, 48), user.id);
+    if (!removed) {
+      res.status(404).json({ error: 'Webhook endpoint not found.' });
+      return;
+    }
+    recordSecurityEvent(user.id, 'webhook_deleted', 'gateway', 'success', `Deleted webhook ${removed.url}`);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/integrations/webhooks/:id/test', requireAuth, async (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const endpoint = db.getWebhookById(sanitizeText(req.params.id, 48));
+    if (!endpoint || endpoint.ownerId !== user.id) {
+      res.status(404).json({ error: 'Webhook endpoint not found.' });
+      return;
+    }
+
+    const createdAt = new Date().toISOString();
+    const eventId = newId('EVT');
+    const payloadJson = JSON.stringify({
+      id: eventId,
+      type: 'webhook.test',
+      createdAt,
+      data: {
+        message: 'Anbarr Pay webhook connectivity test',
+        merchantHandle: '@' + user.handle,
+        endpointId: endpoint.id,
+        amount: 25,
+        currency: 'SLE',
+      },
+    });
+
+    const delivery: StoredWebhookDelivery = {
+      id: newId('DLV'),
+      ownerId: user.id,
+      endpointId: endpoint.id,
+      endpointUrl: endpoint.url,
+      eventId,
+      eventType: 'webhook.test',
+      status: 'retrying',
+      attemptCount: 0,
+      maxAttempts: 1,
+      payloadJson,
+      createdAt,
+    };
+
+    db.insertDelivery(delivery);
+    await executeWebhookDeliveryAttempt(delivery);
+    const updated = db.getDeliveryByIdForUser(delivery.id, user.id) ?? delivery;
+    res.json({ delivery: toPublicWebhookDelivery(updated) });
+  });
+
+  app.post('/api/integrations/webhooks/deliveries/:id/redeliver', requireAuth, async (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const delivery = db.getDeliveryByIdForUser(sanitizeText(req.params.id, 48), user.id);
+    if (!delivery) {
+      res.status(404).json({ error: 'Webhook delivery record not found.' });
+      return;
+    }
+    if (delivery.maxAttempts <= delivery.attemptCount) {
+      delivery.maxAttempts = delivery.attemptCount + 1;
+      db.updateDelivery(delivery);
+    }
+    await executeWebhookDeliveryAttempt(delivery);
+    const updated = db.getDeliveryByIdForUser(delivery.id, user.id) ?? delivery;
+    res.json({ delivery: toPublicWebhookDelivery(updated) });
+  });
+
+  app.post('/api/integrations/sessions/:sessionId/expire', requireAuth, (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
+    const sessionRecord = db.getCheckoutSessionById(cleanId);
+    if (!sessionRecord || sessionRecord.merchantId !== user.id) {
+      res.status(404).json({ error: 'Checkout session not found.' });
+      return;
+    }
+    if (sessionRecord.status !== 'open') {
+      res.status(400).json({ error: `Cannot expire session with status "${sessionRecord.status}".` });
+      return;
+    }
+    sessionRecord.status = 'expired';
+    db.updateCheckoutSession(sessionRecord);
+    dispatchMerchantWebhookEvent(
+      user.id,
+      'checkout.session.expired',
+      { sessionId: sessionRecord.id, reference: sessionRecord.reference || null },
+      sessionRecord.id,
+    );
+    res.json({ session: toPublicSession(sessionRecord) });
+  });
+
+  app.post('/api/integrations/sessions/:sessionId/refund', requireAuth, (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
+    const existing = db.getCheckoutSessionById(cleanId);
+    if (!existing || existing.merchantId !== user.id) {
+      res.status(404).json({ error: 'Checkout session not found.' });
+      return;
+    }
+    const parsedAmount =
+      req.body?.amount !== undefined && req.body?.amount !== null
+        ? parsePositiveAmount(req.body.amount, existing.amount)
+        : null;
+    if (req.body?.amount !== undefined && req.body?.amount !== null && parsedAmount === null) {
+      res.status(400).json({ error: 'Enter a valid positive refund amount.' });
+      return;
+    }
+    const result = executeGatewayRefund(cleanId, user.id, parsedAmount, req.body?.reason);
+    if (result.ok === false) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({
+      session: toPublicSession(result.session),
+      refundAmount: result.refundAmount,
+      snapshot: buildSnapshot(user),
+    });
+  });
+
+  // ==================== SERVER-TO-SERVER PLATFORM REST API (/api/v1/*) ====================
+  app.use('/api/v1', apiV1Limiter);
+
+  app.post('/api/v1/checkout/sessions', requireSecretApiKey, (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    const key = res.locals.merchantKey as StoredMerchantKey;
+    const rawIdem = sanitizeText(req.headers['idempotency-key'], 128);
+    const cacheKey = rawIdem ? `${merchant.id}:create_session:${rawIdem}` : '';
+    if (cacheKey) {
+      const cached = db.getIdempotency(cacheKey);
+      if (cached) {
+        res.status(cached.status).json(cached.body);
+        return;
+      }
+    }
+
+    const amount = parsePositiveAmount(req.body?.amount, 10_000_000);
+    const title = sanitizeText(req.body?.title, 100);
+    const reference = sanitizeText(req.body?.reference, 64) || undefined;
+    const customerEmail = sanitizeText(req.body?.customerEmail, 120).toLowerCase() || undefined;
+    const metadata = sanitizeMetadata(req.body?.metadata);
+    const returnUrl = sanitizeRedirectUrl(req.body?.successUrl ?? req.body?.returnUrl);
+    const cancelUrl = sanitizeRedirectUrl(req.body?.cancelUrl);
+    const expiresInMinutes =
+      typeof req.body?.expiresInMinutes === 'number' && Number.isFinite(req.body.expiresInMinutes)
+        ? Math.round(req.body.expiresInMinutes)
+        : 15;
+
+    if (amount === null) {
+      res.status(400).json({ error: 'Enter a valid positive amount (SLE).' });
+      return;
+    }
+    if (title.length < 2) {
+      res.status(400).json({ error: 'Checkout title is required (min 2 characters).' });
+      return;
+    }
+
+    const sessionRecord = createCheckoutSessionRecord({
+      merchant,
+      key,
+      amount,
+      title,
+      reference,
+      customerEmail,
+      metadata,
+      returnUrl,
+      cancelUrl,
+      expiresInMinutes,
+    });
+
+    const host = (req.get('x-forwarded-host') || req.get('host') || 'localhost:3000').split(',')[0].trim();
+    const proto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+    const checkoutUrl = `${proto}://${host}/?mode=gateway&session=${encodeURIComponent(sessionRecord.id)}`;
+
+    const responseBody = { session: toPublicSession(sessionRecord), checkoutUrl };
+    if (cacheKey) {
+      db.saveIdempotency(cacheKey, 201, responseBody);
+    }
+    res.status(201).json(responseBody);
+  });
+
+  app.get('/api/v1/checkout/sessions', requireSecretApiKey, (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    const status = sanitizeText(req.query.status, 20) || undefined;
+    const reference = sanitizeText(req.query.reference, 64) || undefined;
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
+    const offset = Math.max(0, Number(req.query.offset) || 0);
+    const result = db.listMerchantSessions(merchant.id, { status, reference, limit, offset });
+    res.json({
+      sessions: result.sessions.map(toPublicSession),
+      total: result.total,
+      hasMore: result.hasMore,
+    });
+  });
+
+  app.get('/api/v1/checkout/sessions/:sessionId', requireSecretApiKey, (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
+    const sessionRecord = db.getCheckoutSessionById(cleanId);
+    if (!sessionRecord || sessionRecord.merchantId !== merchant.id) {
+      res.status(404).json({ error: 'Checkout session not found.' });
+      return;
+    }
+    if (sessionRecord.status === 'open' && Date.now() > Date.parse(sessionRecord.expiresAt)) {
+      sessionRecord.status = 'expired';
+      db.updateCheckoutSession(sessionRecord);
+      dispatchMerchantWebhookEvent(
+        merchant.id,
+        'checkout.session.expired',
+        { sessionId: sessionRecord.id, reference: sessionRecord.reference || null },
+        sessionRecord.id,
+      );
+    }
+    res.json({ session: toPublicSession(sessionRecord) });
+  });
+
+  app.post('/api/v1/checkout/sessions/:sessionId/expire', requireSecretApiKey, (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
+    const sessionRecord = db.getCheckoutSessionById(cleanId);
+    if (!sessionRecord || sessionRecord.merchantId !== merchant.id) {
+      res.status(404).json({ error: 'Checkout session not found.' });
+      return;
+    }
+    if (sessionRecord.status !== 'open') {
+      res.status(400).json({ error: `Cannot expire session with status "${sessionRecord.status}".` });
+      return;
+    }
+    sessionRecord.status = 'expired';
+    db.updateCheckoutSession(sessionRecord);
+    dispatchMerchantWebhookEvent(
+      merchant.id,
+      'checkout.session.expired',
+      { sessionId: sessionRecord.id, reference: sessionRecord.reference || null },
+      sessionRecord.id,
+    );
+    res.json({ session: toPublicSession(sessionRecord) });
+  });
+
+  app.get('/api/v1/payments/:transactionId', requireSecretApiKey, (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    const cleanTxId = sanitizeText(req.params.transactionId, 48).toUpperCase();
+    const sessionRecord = db.findCheckoutSessionForMerchant({
+      merchantId: merchant.id,
+      transactionId: cleanTxId,
+    });
+    const tx = db.findTransactionForMerchant(
+      sessionRecord ? sessionRecord.id : cleanTxId,
+      merchant.id,
+    ) ?? db.findTransactionForMerchant(cleanTxId, merchant.id);
+
+    if (!sessionRecord && !tx) {
+      res.status(404).json({ error: 'Payment transaction not found.' });
+      return;
+    }
+    res.json({
+      payment: tx || null,
+      session: sessionRecord ? toPublicSession(sessionRecord) : null,
+    });
+  });
+
+  app.post('/api/v1/refunds', requireSecretApiKey, (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    const rawIdem = sanitizeText(req.headers['idempotency-key'], 128);
+    const cacheKey = rawIdem ? `${merchant.id}:create_refund:${rawIdem}` : '';
+    if (cacheKey) {
+      const cached = db.getIdempotency(cacheKey);
+      if (cached) {
+        res.status(cached.status).json(cached.body);
+        return;
+      }
+    }
+
+    const sessionId = sanitizeText(req.body?.sessionId, 48).toUpperCase();
+    const transactionId = sanitizeText(req.body?.transactionId, 48).toUpperCase();
+    const sessionRecord = db.findCheckoutSessionForMerchant({
+      merchantId: merchant.id,
+      sessionId: sessionId || undefined,
+      transactionId: transactionId || undefined,
+    });
+    if (!sessionRecord) {
+      res.status(404).json({ error: 'Paid checkout session not found for this merchant.' });
+      return;
+    }
+
+    const parsedAmount =
+      req.body?.amount !== undefined && req.body?.amount !== null
+        ? parsePositiveAmount(req.body.amount, sessionRecord.amount)
+        : null;
+    if (req.body?.amount !== undefined && req.body?.amount !== null && parsedAmount === null) {
+      res.status(400).json({ error: 'Enter a valid positive refund amount.' });
+      return;
+    }
+
+    const result = executeGatewayRefund(sessionRecord.id, merchant.id, parsedAmount, req.body?.reason);
+    if (result.ok === false) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    const responseBody = {
+      refund: {
+        transactionId: result.merchantTx.id,
+        sessionId: result.session.id,
+        amount: result.refundAmount,
+        currency: 'SLE',
+        status: 'refunded',
+        createdAt: result.merchantTx.createdAt,
+      },
+      session: toPublicSession(result.session),
+    };
+    if (cacheKey) {
+      db.saveIdempotency(cacheKey, 201, responseBody);
+    }
+    res.status(201).json(responseBody);
+  });
+
+  app.get('/api/v1/balance', requireSecretApiKey, (_req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    const profile = toPublicProfile(merchant);
+    res.json({
+      currency: 'SLE',
+      available: profile.balance,
+      reserved: profile.reservedBalance,
+      escrowHeld: profile.escrowHeldBalance,
+      merchantHandle: profile.handle,
+    });
+  });
+
+  app.get('/api/v1/webhooks/deliveries', requireSecretApiKey, (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
+    res.json({
+      deliveries: db.getDeliveriesForUser(merchant.id, limit).map(toPublicWebhookDelivery),
+    });
+  });
+
+  // ==================== EMBEDDED GATEWAY CHECKOUT SESSIONS ====================
   app.post('/api/gateway/sessions', (req, res) => {
     const amount = parsePositiveAmount(req.body?.amount, 10_000_000);
     const title = sanitizeText(req.body?.title, 100);
     const reference = sanitizeText(req.body?.reference, 64) || undefined;
+    const customerEmail = sanitizeText(req.body?.customerEmail, 120).toLowerCase() || undefined;
+    const metadata = sanitizeMetadata(req.body?.metadata);
     const publicKeyInput = sanitizeText(req.body?.publicKey, 80);
     const rawParentOrigin = sanitizeText(req.body?.parentOrigin, 160);
-    const returnUrlRaw = sanitizeText(req.body?.returnUrl, 240);
+    const safeReturnUrl = sanitizeRedirectUrl(req.body?.returnUrl);
+    const safeCancelUrl = sanitizeRedirectUrl(req.body?.cancelUrl);
 
     if (amount === null) {
       res.status(400).json({ error: 'Enter a valid positive checkout amount (SLE).' });
@@ -2554,17 +3529,20 @@ async function startServer() {
 
     let key: StoredMerchantKey | undefined;
     if (bearerToken.startsWith('sk_anbarr_')) {
-      key = store.merchantKeys.find((k) => k.active && verifySecretKey(bearerToken, k.secretKeyHash));
+      key = db.getAllActiveKeys().find((k) => verifySha256TimingSafe(bearerToken, k.secretKeyHash));
       if (!key) {
         res.status(401).json({ error: 'Invalid or revoked secret gateway key.' });
         return;
       }
+      key.lastUsedAt = new Date().toISOString();
+      db.updateMerchantKey(key);
     } else if (publicKeyInput) {
-      key = store.merchantKeys.find((k) => k.active && k.publicKey === publicKeyInput);
-      if (!key) {
+      const found = db.getKeyByPublicKey(publicKeyInput, true);
+      if (!found) {
         res.status(404).json({ error: 'Merchant publishable key not found or revoked.' });
         return;
       }
+      key = found;
       const sessionUser = getSessionUser(req);
       const isKeyOwner = sessionUser && sessionUser.id === key.ownerId;
       const reqOrigin = req.get('origin') || rawParentOrigin;
@@ -2577,22 +3555,10 @@ async function startServer() {
       return;
     }
 
-    const merchant = store.users.find((u) => u.id === key.ownerId);
+    const merchant = db.getUserById(key.ownerId);
     if (!merchant) {
       res.status(404).json({ error: 'Merchant account not found.' });
       return;
-    }
-
-    let safeReturnUrl: string | undefined;
-    if (returnUrlRaw) {
-      try {
-        const parsed = new URL(returnUrlRaw);
-        if (parsed.protocol === 'https:' || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
-          safeReturnUrl = parsed.toString();
-        }
-      } catch {
-        // ignore invalid returnUrl
-      }
     }
 
     const verifiedParentOrigin =
@@ -2600,47 +3566,45 @@ async function startServer() {
         ? rawParentOrigin
         : undefined;
 
-    const now = Date.now();
-    const sessionRecord: StoredCheckoutSession = {
-      id: newId('CHK'),
-      merchantId: merchant.id,
-      merchantName: merchant.name,
-      merchantHandle: '@' + merchant.handle,
-      publicKey: key.publicKey,
+    const sessionRecord = createCheckoutSessionRecord({
+      merchant,
+      key,
       amount,
       title,
       reference,
+      customerEmail,
+      metadata,
       returnUrl: safeReturnUrl,
+      cancelUrl: safeCancelUrl,
       parentOrigin: verifiedParentOrigin,
-      allowedOrigins: key.allowedOrigins,
-      status: 'open',
-      createdAt: new Date(now).toISOString(),
-      expiresAt: new Date(now + 15 * 60 * 1000).toISOString(),
-    };
-
-    store.checkoutSessions.push(sessionRecord);
-    saveStore();
-    res.status(201).json({ session: sessionRecord });
+    });
+    res.status(201).json({ session: toPublicSession(sessionRecord) });
   });
 
   app.get('/api/gateway/sessions/:sessionId', (req, res) => {
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
-    const sessionRecord = store.checkoutSessions.find((s) => s.id === cleanId);
+    const sessionRecord = db.getCheckoutSessionById(cleanId);
     if (!sessionRecord) {
       res.status(404).json({ error: 'Checkout session not found.' });
       return;
     }
     if (sessionRecord.status === 'open' && Date.now() > Date.parse(sessionRecord.expiresAt)) {
       sessionRecord.status = 'expired';
-      saveStore();
+      db.updateCheckoutSession(sessionRecord);
+      dispatchMerchantWebhookEvent(
+        sessionRecord.merchantId,
+        'checkout.session.expired',
+        { sessionId: sessionRecord.id, reference: sessionRecord.reference || null },
+        sessionRecord.id,
+      );
     }
-    res.json({ session: sessionRecord });
+    res.json({ session: toPublicGatewayCheckoutView(sessionRecord) });
   });
 
   app.post('/api/gateway/sessions/:sessionId/authorize', requireAuth, (req, res) => {
     const user = res.locals.user as StoredUser;
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
-    const sessionRecord = store.checkoutSessions.find((s) => s.id === cleanId);
+    const sessionRecord = db.getCheckoutSessionById(cleanId);
     if (!sessionRecord) {
       res.status(404).json({ error: 'Checkout session not found.' });
       return;
@@ -2651,7 +3615,7 @@ async function startServer() {
     }
     if (Date.now() > Date.parse(sessionRecord.expiresAt)) {
       sessionRecord.status = 'expired';
-      saveStore();
+      db.updateCheckoutSession(sessionRecord);
       res.status(400).json({ error: 'Checkout session expired.' });
       return;
     }
@@ -2669,7 +3633,7 @@ async function startServer() {
         return;
       }
     } else {
-      const bioCheck = verifyGatewayBiometricAssertion(user, {
+      const bioCheck = verifyBiometricAssertionForUser(user, {
         challengeId: sanitizeText(req.body?.challengeId, 64),
         credentialId: sanitizeText(req.body?.credentialId, 512),
         clientDataJSON: typeof req.body?.clientDataJSON === 'string' ? req.body.clientDataJSON : '',
@@ -2678,29 +3642,20 @@ async function startServer() {
       });
       if (bioCheck.ok === false) {
         recordSecurityEvent(user.id, 'login_failed', 'biometric', 'failure', `Gateway SCA rejected: ${bioCheck.error}`);
-        saveStore();
         res.status(401).json({ error: bioCheck.error });
         return;
       }
     }
 
-    // Prune expired SCA authorizations
-    const now = Date.now();
-    for (const [key, entry] of scaAuthorizations.entries()) {
-      if (now > entry.expiresAt) scaAuthorizations.delete(key);
-    }
-
-    // PSD2 SCA Dynamic Linking: single-use token strictly bound to (userId, sessionId, amount)
     const scaToken = `sca_${crypto.randomBytes(24).toString('hex')}`;
-    scaAuthorizations.set(scaToken, {
-      token: scaToken,
+    db.saveScaAuthorization(hashSha256(scaToken), {
       userId: user.id,
-      sessionId: sessionRecord.id,
-      amount: sessionRecord.amount,
+      action: 'gateway_pay',
+      target: sessionRecord.id,
+      amountMinor: toMinor(sessionRecord.amount),
       method,
-      expiresAt: now + 120 * 1000,
+      expiresAt: Date.now() + SCA_TTL_MS,
     });
-
     recordSecurityEvent(
       user.id,
       'sca_authorized',
@@ -2708,7 +3663,6 @@ async function startServer() {
       'success',
       `Dynamic-linked SCA issued for ${sessionRecord.id} (SLE ${sessionRecord.amount})`,
     );
-    saveStore();
     res.json({ scaToken, expiresInSeconds: 120 });
   });
 
@@ -2717,171 +3671,213 @@ async function startServer() {
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
     const scaToken = sanitizeText(req.body?.scaToken, 128);
 
-    const sessionRecord = store.checkoutSessions.find((s) => s.id === cleanId);
-    if (!sessionRecord) {
-      res.status(404).json({ error: 'Checkout session not found.' });
-      return;
-    }
-    if (sessionRecord.status !== 'open') {
-      res.status(400).json({ error: `Checkout session is already ${sessionRecord.status}.` });
-      return;
-    }
-    if (Date.now() > Date.parse(sessionRecord.expiresAt)) {
-      sessionRecord.status = 'expired';
-      saveStore();
-      res.status(400).json({ error: 'Checkout session expired.' });
-      return;
-    }
+    const scaRecord = db.consumeScaAuthorization(scaToken);
 
-    const scaRecord = scaAuthorizations.get(scaToken);
-    scaAuthorizations.delete(scaToken); // Single-use enforcement
-    if (
-      !scaRecord ||
-      Date.now() > scaRecord.expiresAt ||
-      scaRecord.userId !== payer.id ||
-      scaRecord.sessionId !== sessionRecord.id ||
-      scaRecord.amount !== sessionRecord.amount
-    ) {
-      recordSecurityEvent(
-        payer.id,
-        'login_failed',
-        'gateway',
-        'blocked',
-        `Rejected gateway settlement for ${sessionRecord.id}: invalid or mismatched SCA token`,
-      );
-      saveStore();
-      res.status(403).json({ error: 'Strong Customer Authentication (PIN or fingerprint) is required before payment.' });
-      return;
-    }
+    try {
+      const result = db.runInTransaction(() => {
+        const sessionRecord = db.getCheckoutSessionById(cleanId);
+        if (!sessionRecord) throw new Error('NOT_FOUND:Checkout session not found.');
+        if (sessionRecord.status !== 'open') {
+          throw new Error(`BAD_REQUEST:Checkout session is already ${sessionRecord.status}.`);
+        }
+        if (Date.now() > Date.parse(sessionRecord.expiresAt)) {
+          sessionRecord.status = 'expired';
+          db.updateCheckoutSession(sessionRecord);
+          throw new Error('BAD_REQUEST:Checkout session expired.');
+        }
 
-    if (sessionRecord.merchantId === payer.id) {
-      res.status(400).json({ error: 'Switch to a buyer account to pay your own merchant checkout.' });
-      return;
-    }
-    if (payer.balance < sessionRecord.amount) {
-      res.status(400).json({ error: 'Insufficient Anbarr Pay wallet balance.' });
-      return;
-    }
+        if (
+          !scaRecord ||
+          scaRecord.userId !== payer.id ||
+          scaRecord.action !== 'gateway_pay' ||
+          scaRecord.target !== sessionRecord.id ||
+          scaRecord.amountMinor !== toMinor(sessionRecord.amount)
+        ) {
+          recordSecurityEvent(
+            payer.id,
+            'login_failed',
+            'gateway',
+            'blocked',
+            `Rejected gateway settlement for ${sessionRecord.id}: invalid or mismatched SCA token`,
+          );
+          throw new Error('FORBIDDEN:Strong Customer Authentication (PIN or fingerprint) is required before payment.');
+        }
 
-    const merchant = store.users.find((u) => u.id === sessionRecord.merchantId);
-    if (!merchant) {
-      res.status(404).json({ error: 'Merchant wallet unavailable.' });
-      return;
-    }
+        if (sessionRecord.merchantId === payer.id) {
+          throw new Error('BAD_REQUEST:Switch to a buyer account to pay your own merchant checkout.');
+        }
 
-    const key = store.merchantKeys.find((k) => k.publicKey === sessionRecord.publicKey);
-    const nowIso = new Date().toISOString();
+        const freshPayer = db.getUserById(payer.id)!;
+        const limitCheck = checkOutflowLimits(freshPayer, sessionRecord.amount);
+        if (limitCheck.ok === false) throw new Error(`BAD_REQUEST:${limitCheck.error}`);
 
-    payer.balance = roundMoney(payer.balance - sessionRecord.amount);
-    merchant.balance = roundMoney(merchant.balance + sessionRecord.amount);
+        const amountMinor = toMinor(sessionRecord.amount);
+        if (toMinor(freshPayer.balance) < amountMinor) {
+          throw new Error('BAD_REQUEST:Insufficient Anbarr Pay wallet balance.');
+        }
 
-    const payerTx: StoredTransaction = {
-      id: newId('TXN'),
-      userId: payer.id,
-      type: 'gateway_checkout',
-      status: 'completed',
-      amount: sessionRecord.amount,
-      fee: 0,
-      direction: 'debit',
-      channel: 'anbarr',
-      counterpartyName: merchant.name,
-      counterpartyHandle: '@' + merchant.handle,
-      note: `${sessionRecord.title}${sessionRecord.reference ? ` (${sessionRecord.reference})` : ''}`,
-      orderId: sessionRecord.id,
-      createdAt: nowIso,
-      balanceAfter: payer.balance,
-    };
+        const merchant = db.getUserById(sessionRecord.merchantId);
+        if (!merchant) throw new Error('NOT_FOUND:Merchant wallet unavailable.');
 
-    const merchantTx: StoredTransaction = {
-      id: newId('TXN'),
-      userId: merchant.id,
-      type: 'gateway_checkout',
-      status: 'completed',
-      amount: sessionRecord.amount,
-      fee: 0,
-      direction: 'credit',
-      channel: 'anbarr',
-      counterpartyName: payer.name,
-      counterpartyHandle: '@' + payer.handle,
-      note: `Gateway checkout · ${sessionRecord.title}${sessionRecord.reference ? ` (${sessionRecord.reference})` : ''}`,
-      orderId: sessionRecord.id,
-      createdAt: nowIso,
-      balanceAfter: merchant.balance,
-    };
+        // Hold 15% in merchant refund reserve so partial/dispute refunds remain liquid
+        const reserveMinor = Math.round((amountMinor * RESERVE_BPS) / 10_000);
+        const merchantAvailableMinor = amountMinor - reserveMinor;
 
-    const signingSecret = key?.webhookSecret || sessionRecord.publicKey;
-    const proofPayload = {
-      sessionId: sessionRecord.id,
-      amount: sessionRecord.amount,
-      currency: 'SLE',
-      merchantHandle: sessionRecord.merchantHandle,
-      payerHandle: '@' + payer.handle,
-      transactionId: payerTx.id,
-      reference: sessionRecord.reference || null,
-      paidAt: nowIso,
-    };
-    const proofSignature = signGatewayPayload(proofPayload, signingSecret);
+        const nowIso = new Date().toISOString();
+        freshPayer.balance = fromMinor(toMinor(freshPayer.balance) - amountMinor);
+        merchant.balance = fromMinor(toMinor(merchant.balance) + merchantAvailableMinor);
+        merchant.reservedBalance = fromMinor(toMinor(merchant.reservedBalance) + reserveMinor);
 
-    sessionRecord.status = 'paid';
-    sessionRecord.payerId = payer.id;
-    sessionRecord.payerHandle = '@' + payer.handle;
-    sessionRecord.transactionId = payerTx.id;
-    sessionRecord.proofSignature = proofSignature;
-    sessionRecord.paidAt = nowIso;
+        const payerTx: StoredTransaction = {
+          id: newId('TXN'),
+          userId: freshPayer.id,
+          type: 'gateway_checkout',
+          status: 'completed',
+          amount: sessionRecord.amount,
+          fee: 0,
+          direction: 'debit',
+          channel: 'anbarr',
+          counterpartyName: merchant.name,
+          counterpartyHandle: '@' + merchant.handle,
+          note: `${sessionRecord.title}${sessionRecord.reference ? ` (${sessionRecord.reference})` : ''}`,
+          orderId: sessionRecord.id,
+          createdAt: nowIso,
+          balanceAfter: freshPayer.balance,
+        };
 
-    store.transactions.push(payerTx, merchantTx);
-    recordSecurityEvent(
-      payer.id,
-      'gateway_payment',
-      scaRecord.method,
-      'success',
-      `Settled ${sessionRecord.id} (SLE ${sessionRecord.amount}) to ${sessionRecord.merchantHandle}`,
-    );
-    saveStore();
+        const merchantTx: StoredTransaction = {
+          id: newId('TXN'),
+          userId: merchant.id,
+          type: 'gateway_checkout',
+          status: 'completed',
+          amount: sessionRecord.amount,
+          fee: 0,
+          direction: 'credit',
+          channel: 'anbarr',
+          counterpartyName: freshPayer.name,
+          counterpartyHandle: '@' + freshPayer.handle,
+          note: `Gateway checkout · ${sessionRecord.title} (15% reserve SLE ${fromMinor(reserveMinor).toFixed(2)})`,
+          orderId: sessionRecord.id,
+          createdAt: nowIso,
+          balanceAfter: merchant.balance,
+        };
 
-    // Non-blocking signed webhook dispatch if merchant configured HTTPS webhookUrl
-    if (key?.webhookUrl) {
-      const webhookBody = JSON.stringify({ event: 'payment.succeeded', data: proofPayload });
-      const webhookSig = signGatewayPayload({ event: 'payment.succeeded', data: proofPayload }, key.webhookSecret);
-      fetch(key.webhookUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Anbarr-Signature': `sha256=${webhookSig}`,
-        },
-        body: webhookBody,
-        signal: AbortSignal.timeout(4000),
-      }).catch(() => {
-        // Webhook failure does not reverse settled ledger transaction
+        const key = db.getKeyByPublicKey(sessionRecord.publicKey, false);
+        const signingSecret = key?.webhookSecret || crypto.randomBytes(32).toString('hex');
+        const proofPayload = {
+          sessionId: sessionRecord.id,
+          amount: sessionRecord.amount,
+          currency: 'SLE',
+          merchantHandle: sessionRecord.merchantHandle,
+          payerHandle: '@' + freshPayer.handle,
+          transactionId: payerTx.id,
+          reference: sessionRecord.reference || null,
+          customerEmail: sessionRecord.customerEmail || null,
+          metadata: sessionRecord.metadata || null,
+          paidAt: nowIso,
+        };
+        const proofSignature = signGatewayPayload(proofPayload, signingSecret);
+
+        sessionRecord.status = 'paid';
+        sessionRecord.reservedAmount = fromMinor(reserveMinor);
+        sessionRecord.payerId = freshPayer.id;
+        sessionRecord.payerHandle = '@' + freshPayer.handle;
+        sessionRecord.transactionId = payerTx.id;
+        sessionRecord.proofSignature = proofSignature;
+        sessionRecord.paidAt = nowIso;
+
+        db.updateUser(freshPayer);
+        db.updateUser(merchant);
+        db.updateCheckoutSession(sessionRecord);
+        db.insertTransaction(payerTx);
+        db.insertTransaction(merchantTx);
+        recordSecurityEvent(
+          freshPayer.id,
+          'gateway_payment',
+          scaRecord.method,
+          'success',
+          `Settled ${sessionRecord.id} (SLE ${sessionRecord.amount}) to ${sessionRecord.merchantHandle}`,
+        );
+
+        return { sessionRecord, payerTx, proofSignature, proofPayload, freshPayer, merchantId: merchant.id };
       });
-    }
 
-    res.status(201).json({
-      session: sessionRecord,
-      transaction: payerTx,
-      proofSignature,
-      snapshot: buildSnapshot(payer),
-    });
+      dispatchMerchantWebhookEvent(
+        result.merchantId,
+        'payment.succeeded',
+        result.proofPayload,
+        result.sessionRecord.id,
+      );
+
+      res.status(201).json({
+        session: toPublicSession(result.sessionRecord),
+        transaction: result.payerTx,
+        proofSignature: result.proofSignature,
+        snapshot: buildSnapshot(result.freshPayer),
+      });
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : 'BAD_REQUEST:Payment failed.';
+      const [code, ...rest] = rawMsg.split(':');
+      const msg = rest.length > 0 ? rest.join(':') : rawMsg;
+      const status = code === 'NOT_FOUND' ? 404 : code === 'FORBIDDEN' ? 403 : 400;
+      res.status(status).json({ error: msg });
+    }
   });
 
-  if (!IS_PROD) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false, ws: false },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+  // Persistent SQLite-backed webhook retry worker
+  let retryTimer: NodeJS.Timeout | null = null;
+  if (!options.disableWorker) {
+    retryTimer = setInterval(() => {
+      const due = db.claimDueWebhookDeliveries(10);
+      for (const delivery of due) {
+        void executeWebhookDeliveryAttempt(delivery);
+      }
+    }, 5000);
+    retryTimer.unref();
   }
 
-  app.listen(PORT, HOST, () => {
-    console.log(`Anbarr Pay running at http://${HOST}:${PORT}`);
-  });
+  if (options.attachVite !== false) {
+    if (!IS_PROD) {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true, hmr: false, ws: false },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.resolve(process.cwd(), 'dist');
+      if (fs.existsSync(distDir)) {
+        app.use(express.static(distDir));
+        app.get('*', (_req, res) => {
+          res.sendFile(path.join(distDir, 'index.html'));
+        });
+      }
+    }
+  }
+
+  return {
+    app,
+    db,
+    close: () => {
+      if (retryTimer) clearInterval(retryTimer);
+      try {
+        db.sqlite.close();
+      } catch {
+        // ignore double close
+      }
+    },
+  };
 }
 
-startServer();
+const isMainEntry =
+  typeof process !== 'undefined' &&
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMainEntry) {
+  createServerApp().then(({ app }) => {
+    app.listen(PORT, HOST, () => {
+      console.log(`Anbarr Pay running at http://${HOST}:${PORT}`);
+    });
+  });
+}

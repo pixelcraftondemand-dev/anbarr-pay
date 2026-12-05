@@ -3,11 +3,15 @@ import { AuthGate } from '../AuthGate';
 import type { WalletModalType } from '../modals/WalletActionModal';
 import { api, formatShortDate, formatSLE } from '../../lib/api';
 import {
+  GatewayCheckoutSession,
   LedgerTransaction,
   MerchantGatewayKey,
   PaymentRequest,
   SavedMeter,
   ScreenId,
+  WebhookDelivery,
+  WebhookEndpoint,
+  WebhookEventType,
   WorkspaceSnapshot,
 } from '../../types';
 
@@ -59,28 +63,53 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
   const [billError, setBillError] = useState<string | null>(null);
   const [payingBill, setPayingBill] = useState(false);
 
-  // Embeddable Payment Gateway Keys & Live Test
+  // Platform API Keys, Webhooks, Sessions & Delivery Logs
+  const [gatewaySubTab, setGatewaySubTab] = useState<'keys' | 'webhooks' | 'sessions' | 'deliveries'>('keys');
   const [gatewayKeys, setGatewayKeys] = useState<MerchantGatewayKey[]>([]);
+  const [webhooks, setWebhooks] = useState<WebhookEndpoint[]>([]);
+  const [deliveries, setDeliveries] = useState<WebhookDelivery[]>([]);
+  const [gatewaySessions, setGatewaySessions] = useState<GatewayCheckoutSession[]>([]);
   const [loadingKeys, setLoadingKeys] = useState(false);
+
   const [keyLabel, setKeyLabel] = useState('');
   const [keyOrigins, setKeyOrigins] = useState('*');
   const [keyWebhook, setKeyWebhook] = useState('');
   const [creatingKey, setCreatingKey] = useState(false);
+
+  const [whLabel, setWhLabel] = useState('');
+  const [whUrl, setWhUrl] = useState('');
+  const [whEvents, setWhEvents] = useState<WebhookEventType[]>([
+    'checkout.session.created',
+    'payment.succeeded',
+    'payment.refunded',
+    'checkout.session.expired',
+  ]);
+  const [creatingWebhook, setCreatingWebhook] = useState(false);
+  const [busyWebhookId, setBusyWebhookId] = useState<string | null>(null);
+  const [busyDeliveryId, setBusyDeliveryId] = useState<string | null>(null);
+  const [busySessionId, setBusySessionId] = useState<string | null>(null);
+  const [expandedDeliveryId, setExpandedDeliveryId] = useState<string | null>(null);
+  const [snippetMode, setSnippetMode] = useState<'embed' | 'rest' | 'verify'>('embed');
+
   const [gatewayError, setGatewayError] = useState<string | null>(null);
   const [freshSecrets, setFreshSecrets] = useState<{
-    publicKey: string;
-    secretKey: string;
-    webhookSecret: string;
+    title: string;
+    publicKey?: string;
+    secretKey?: string;
+    webhookSecret?: string;
   } | null>(null);
   const [embedDemoAmount, setEmbedDemoAmount] = useState('25');
   const [embedDemoTitle, setEmbedDemoTitle] = useState('Website Storefront Order');
 
-  const loadGatewayKeys = useCallback(async () => {
+  const loadGatewayOverview = useCallback(async () => {
     if (!snapshot) return;
     setLoadingKeys(true);
     try {
-      const res = await api.getGatewayKeys();
+      const res = await api.getIntegrationOverview();
       setGatewayKeys(res.keys);
+      setWebhooks(res.webhooks);
+      setDeliveries(res.deliveries);
+      setGatewaySessions(res.sessions);
     } catch {
       // keep existing state
     } finally {
@@ -90,9 +119,9 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
 
   useEffect(() => {
     if (snapshot && tab === 'gateway') {
-      void loadGatewayKeys();
+      void loadGatewayOverview();
     }
-  }, [snapshot, tab, loadGatewayKeys]);
+  }, [snapshot, tab, loadGatewayOverview]);
 
   const lookupPayCode = useCallback(async (code: string) => {
     const clean = code.trim().toUpperCase();
@@ -223,18 +252,36 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
         webhookUrl: keyWebhook.trim() || undefined,
       });
       setFreshSecrets({
+        title: `New credentials for ${res.key.label}`,
         publicKey: res.key.publicKey,
         secretKey: res.secretKey,
         webhookSecret: res.webhookSecret,
       });
-      setGatewayKeys((prev) => [res.key, ...prev]);
       setKeyLabel('');
       setKeyWebhook('');
+      await loadGatewayOverview();
       onSnapshotUpdate(snapshot, `Created gateway key ${res.key.publicKey}`);
     } catch (err) {
       setGatewayError(err instanceof Error ? err.message : 'Unable to create gateway API key.');
     } finally {
       setCreatingKey(false);
+    }
+  };
+
+  const handleRotateGatewayKey = async (id: string) => {
+    if (!snapshot) return;
+    setGatewayError(null);
+    try {
+      const res = await api.rotateGatewayKey(id);
+      setGatewayKeys((prev) => prev.map((k) => (k.id === id ? res.key : k)));
+      setFreshSecrets({
+        title: `Rotated secret key for ${res.key.label}`,
+        publicKey: res.key.publicKey,
+        secretKey: res.secretKey,
+      });
+      onSnapshotUpdate(snapshot, 'API secret key rotated');
+    } catch (err) {
+      setGatewayError(err instanceof Error ? err.message : 'Unable to rotate API key.');
     }
   };
 
@@ -247,6 +294,147 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
     } catch (err) {
       setGatewayError(err instanceof Error ? err.message : 'Unable to revoke API key.');
     }
+  };
+
+  const handleCreateWebhook = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!snapshot) return;
+    setGatewayError(null);
+    setCreatingWebhook(true);
+    try {
+      const res = await api.createWebhookEndpoint({
+        label: whLabel.trim() || 'Platform Webhook',
+        url: whUrl.trim(),
+        events: whEvents,
+      });
+      setWebhooks((prev) => [res.webhook, ...prev]);
+      setFreshSecrets({
+        title: `Signing secret for ${res.webhook.label}`,
+        webhookSecret: res.signingSecret,
+      });
+      setWhLabel('');
+      setWhUrl('');
+      onSnapshotUpdate(snapshot, 'Webhook endpoint added');
+    } catch (err) {
+      setGatewayError(err instanceof Error ? err.message : 'Unable to add webhook endpoint.');
+    } finally {
+      setCreatingWebhook(false);
+    }
+  };
+
+  const handleToggleWebhook = async (endpoint: WebhookEndpoint) => {
+    if (!snapshot) return;
+    setBusyWebhookId(endpoint.id);
+    setGatewayError(null);
+    try {
+      const res = await api.updateWebhookEndpoint(endpoint.id, { active: !endpoint.active });
+      setWebhooks((prev) => prev.map((w) => (w.id === endpoint.id ? res.webhook : w)));
+      onSnapshotUpdate(snapshot, res.webhook.active ? 'Webhook enabled' : 'Webhook paused');
+    } catch (err) {
+      setGatewayError(err instanceof Error ? err.message : 'Unable to update webhook.');
+    } finally {
+      setBusyWebhookId(null);
+    }
+  };
+
+  const handleRotateWebhookSecret = async (endpoint: WebhookEndpoint) => {
+    if (!snapshot) return;
+    setBusyWebhookId(endpoint.id);
+    setGatewayError(null);
+    try {
+      const res = await api.updateWebhookEndpoint(endpoint.id, { rotateSecret: true });
+      setWebhooks((prev) => prev.map((w) => (w.id === endpoint.id ? res.webhook : w)));
+      if (res.signingSecret) {
+        setFreshSecrets({
+          title: `Rotated webhook signing secret for ${res.webhook.label}`,
+          webhookSecret: res.signingSecret,
+        });
+      }
+      onSnapshotUpdate(snapshot, 'Webhook signing secret rotated');
+    } catch (err) {
+      setGatewayError(err instanceof Error ? err.message : 'Unable to rotate webhook secret.');
+    } finally {
+      setBusyWebhookId(null);
+    }
+  };
+
+  const handleTestWebhook = async (endpoint: WebhookEndpoint) => {
+    if (!snapshot) return;
+    setBusyWebhookId(endpoint.id);
+    setGatewayError(null);
+    try {
+      const res = await api.testWebhookEndpoint(endpoint.id);
+      await loadGatewayOverview();
+      onSnapshotUpdate(
+        snapshot,
+        res.delivery.status === 'delivered'
+          ? `Test webhook delivered (${res.delivery.httpStatus})`
+          : `Test webhook failed: ${res.delivery.errorMessage || 'Check endpoint'}`,
+      );
+    } catch (err) {
+      setGatewayError(err instanceof Error ? err.message : 'Unable to send test webhook.');
+    } finally {
+      setBusyWebhookId(null);
+    }
+  };
+
+  const handleDeleteWebhook = async (id: string) => {
+    if (!snapshot) return;
+    setBusyWebhookId(id);
+    setGatewayError(null);
+    try {
+      await api.deleteWebhookEndpoint(id);
+      setWebhooks((prev) => prev.filter((w) => w.id !== id));
+      onSnapshotUpdate(snapshot, 'Webhook endpoint deleted');
+    } catch (err) {
+      setGatewayError(err instanceof Error ? err.message : 'Unable to delete webhook.');
+    } finally {
+      setBusyWebhookId(null);
+    }
+  };
+
+  const handleRedeliverWebhook = async (deliveryId: string) => {
+    if (!snapshot) return;
+    setBusyDeliveryId(deliveryId);
+    setGatewayError(null);
+    try {
+      const res = await api.redeliverWebhook(deliveryId);
+      setDeliveries((prev) => prev.map((d) => (d.id === deliveryId ? res.delivery : d)));
+      onSnapshotUpdate(
+        snapshot,
+        res.delivery.status === 'delivered'
+          ? `Redelivered (${res.delivery.httpStatus})`
+          : `Delivery attempt recorded (${res.delivery.errorMessage || res.delivery.status})`,
+      );
+    } catch (err) {
+      setGatewayError(err instanceof Error ? err.message : 'Redelivery failed.');
+    } finally {
+      setBusyDeliveryId(null);
+    }
+  };
+
+  const handleRefundSession = async (sessionId: string) => {
+    if (!snapshot) return;
+    setBusySessionId(sessionId);
+    setGatewayError(null);
+    try {
+      const res = await api.refundGatewaySession(sessionId, { reason: 'Merchant dashboard refund' });
+      await loadGatewayOverview();
+      onSnapshotUpdate(res.snapshot, `Refunded ${formatSLE(res.refundAmount)} and dispatched webhook`);
+    } catch (err) {
+      setGatewayError(err instanceof Error ? err.message : 'Refund failed.');
+    } finally {
+      setBusySessionId(null);
+    }
+  };
+
+  const toggleWebhookEvent = (ev: WebhookEventType) => {
+    setWhEvents((prev) => {
+      if (prev.includes(ev)) {
+        return prev.length > 1 ? prev.filter((item) => item !== ev) : prev;
+      }
+      return [...prev, ev];
+    });
   };
 
   const launchEmbedDemo = (publicKey: string) => {
@@ -272,6 +460,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
         title: embedDemoTitle.trim() || 'Embedded Storefront Order',
         reference: `ORD-${Date.now().toString().slice(-6)}`,
         onSuccess: (receipt: { transactionId?: string }) => {
+          void loadGatewayOverview();
           onSnapshotUpdate(
             snapshot,
             receipt?.transactionId
@@ -388,7 +577,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
               : 'text-ink-muted hover:text-ink'
           }`}
         >
-          Gateway &amp; Embed {gatewayKeys.length > 0 ? `(${gatewayKeys.length})` : ''}
+          API &amp; Webhooks {gatewayKeys.length + webhooks.length > 0 ? `(${gatewayKeys.length + webhooks.length})` : ''}
         </button>
       </div>
 
@@ -701,16 +890,16 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
         </div>
       )}
 
-      {/* TAB 4: Embeddable Payment Gateway Workbench */}
+      {/* TAB 4: Platform API & Webhooks Integration Workbench */}
       {tab === 'gateway' && (
         <div className="space-y-5">
           {!snapshot ? (
             <div className="bg-surface-card border border-border rounded-3xl p-8 text-center space-y-3">
               <h2 className="font-display text-lg font-bold text-ink">
-                Sign in to embed Anbarr Pay on your website or app
+                Sign in to integrate Anbarr Pay with your website or app
               </h2>
               <p className="text-sm text-ink-muted max-w-md mx-auto">
-                Generate publishable and secret API keys, restrict allowed domains, and drop a 3-line checkout script into any storefront.
+                Generate publishable and secret REST API keys, subscribe HTTPS webhook endpoints, and manage checkout sessions and refunds.
               </p>
               <button
                 type="button"
@@ -722,177 +911,580 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
             </div>
           ) : (
             <>
-              <div className="bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-4">
-                <div>
-                  <h2 className="font-display text-base font-bold text-ink">
-                    Create Merchant Gateway API Key
-                  </h2>
-                  <p className="text-xs text-ink-muted mt-0.5">
-                    Accept Anbarr Pay inside external websites or apps via iframe SDK with dynamic-linked PIN &amp; fingerprint verification.
-                  </p>
+              {gatewayError && (
+                <div className="p-3.5 rounded-2xl bg-danger-soft border border-danger/25 text-danger text-xs font-medium">
+                  {gatewayError}
                 </div>
+              )}
 
-                {gatewayError && (
-                  <div className="p-3 rounded-xl bg-danger-soft text-danger text-xs font-medium">
-                    {gatewayError}
-                  </div>
-                )}
-
-                {freshSecrets && (
-                  <div className="p-4 rounded-2xl bg-warning-soft border border-warning/30 space-y-2.5 text-xs">
+              {freshSecrets && (
+                <div className="p-4 rounded-2xl bg-warning-soft border border-warning/30 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-3">
                     <div className="font-bold text-ink">
-                      Save your secret keys now — they will not be shown again
+                      {freshSecrets.title} — copy now, hidden after leaving
                     </div>
-                    <div className="space-y-1.5 font-mono break-all">
+                    <button
+                      type="button"
+                      onClick={() => setFreshSecrets(null)}
+                      className="text-xs font-semibold text-ink-muted hover:text-ink cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                  <div className="space-y-1.5 font-mono break-all">
+                    {freshSecrets.publicKey && (
                       <div>
                         <span className="text-ink-muted">Publishable: </span>
                         <span className="text-ink select-all">{freshSecrets.publicKey}</span>
                       </div>
+                    )}
+                    {freshSecrets.secretKey && (
                       <div>
                         <span className="text-ink-muted">Secret Key: </span>
                         <span className="text-ink select-all">{freshSecrets.secretKey}</span>
                       </div>
+                    )}
+                    {freshSecrets.webhookSecret && (
                       <div>
-                        <span className="text-ink-muted">Webhook HMAC: </span>
+                        <span className="text-ink-muted">Webhook Signing Secret: </span>
                         <span className="text-ink select-all">{freshSecrets.webhookSecret}</span>
                       </div>
-                    </div>
+                    )}
                   </div>
-                )}
+                </div>
+              )}
 
-                <form onSubmit={handleCreateGatewayKey} className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <input
-                    type="text"
-                    value={keyLabel}
-                    onChange={(e) => setKeyLabel(e.target.value)}
-                    placeholder="App / Storefront name"
-                    className="h-10 px-3 rounded-xl border border-border bg-surface text-xs text-ink"
-                  />
-                  <input
-                    type="text"
-                    value={keyOrigins}
-                    onChange={(e) => setKeyOrigins(e.target.value)}
-                    placeholder="Allowed origins (e.g. * or https://shop.sl)"
-                    className="h-10 px-3 rounded-xl border border-border bg-surface font-mono text-xs text-ink"
-                  />
-                  <div className="flex gap-2">
-                    <input
-                      type="url"
-                      value={keyWebhook}
-                      onChange={(e) => setKeyWebhook(e.target.value)}
-                      placeholder="https:// webhook (optional)"
-                      className="flex-1 min-w-0 h-10 px-3 rounded-xl border border-border bg-surface text-xs text-ink"
-                    />
+              {/* Sub-navigation for Integration Workbench */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="inline-flex flex-wrap gap-1 p-1 bg-surface-muted rounded-xl">
+                  {(
+                    [
+                      ['keys', `API Keys & SDK (${gatewayKeys.length})`],
+                      ['webhooks', `Webhooks (${webhooks.length})`],
+                      ['sessions', `Sessions (${gatewaySessions.length})`],
+                      ['deliveries', `Deliveries (${deliveries.length})`],
+                    ] as const
+                  ).map(([id, label]) => (
                     <button
-                      type="submit"
-                      disabled={creatingKey}
-                      className="h-10 px-4 rounded-xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-xs font-semibold cursor-pointer whitespace-nowrap"
+                      key={id}
+                      type="button"
+                      onClick={() => setGatewaySubTab(id)}
+                      className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                        gatewaySubTab === id
+                          ? 'bg-surface-card text-ink shadow-xs'
+                          : 'text-ink-muted hover:text-ink'
+                      }`}
                     >
-                      {creatingKey ? 'Generating...' : 'Generate Key'}
+                      {label}
                     </button>
-                  </div>
-                </form>
-              </div>
-
-              <div className="bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-4">
-                <div className="flex items-center justify-between gap-3">
-                  <h2 className="font-display text-base font-bold text-ink">
-                    Active Embed Keys ({gatewayKeys.length})
-                  </h2>
-                  {loadingKeys && <span className="text-xs text-ink-muted">Refreshing...</span>}
+                  ))}
                 </div>
 
-                {gatewayKeys.length === 0 ? (
-                  <p className="text-xs text-ink-muted py-4">
-                    Generate your first API key above to get the embed snippet and launch a live iframe checkout preview.
-                  </p>
-                ) : (
-                  <div className="space-y-4">
-                    {gatewayKeys.map((k) => {
-                      const snippet = `<script src="${window.location.origin}/anbarr-pay-sdk.js"></script>\n<script>\n  AnbarrPay.checkout({\n    publicKey: '${k.publicKey}',\n    amount: ${Number(embedDemoAmount) || 25},\n    title: '${embedDemoTitle.replace(/'/g, '')}',\n    onSuccess: (receipt) => console.log('Paid:', receipt)\n  });\n</script>`;
-                      return (
-                        <div
-                          key={k.id}
-                          className="p-4 rounded-2xl border border-border bg-surface space-y-3"
+                <button
+                  type="button"
+                  disabled={loadingKeys}
+                  onClick={() => void loadGatewayOverview()}
+                  className="h-9 px-3.5 rounded-xl border border-border hover:bg-surface-muted text-xs font-semibold text-ink cursor-pointer disabled:opacity-50"
+                >
+                  {loadingKeys ? 'Refreshing...' : 'Refresh'}
+                </button>
+              </div>
+
+              {/* SUB-TAB 1: API KEYS & SDK / REST EXAMPLES */}
+              {gatewaySubTab === 'keys' && (
+                <div className="space-y-5">
+                  <div className="bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-4">
+                    <div>
+                      <h2 className="font-display text-base font-bold text-ink">
+                        Create API Key Pair
+                      </h2>
+                      <p className="text-xs text-ink-muted mt-0.5">
+                        Use publishable keys for the embedded checkout modal and secret Bearer keys for server-to-server REST calls.
+                      </p>
+                    </div>
+
+                    <form onSubmit={handleCreateGatewayKey} className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <input
+                        type="text"
+                        value={keyLabel}
+                        onChange={(e) => setKeyLabel(e.target.value)}
+                        placeholder="Platform / App name"
+                        className="h-10 px-3 rounded-xl border border-border bg-surface text-xs text-ink"
+                      />
+                      <input
+                        type="text"
+                        value={keyOrigins}
+                        onChange={(e) => setKeyOrigins(e.target.value)}
+                        placeholder="Allowed origins (e.g. * or https://shop.sl)"
+                        className="h-10 px-3 rounded-xl border border-border bg-surface font-mono text-xs text-ink"
+                      />
+                      <div className="flex gap-2">
+                        <input
+                          type="url"
+                          value={keyWebhook}
+                          onChange={(e) => setKeyWebhook(e.target.value)}
+                          placeholder="https:// webhook (optional)"
+                          className="flex-1 min-w-0 h-10 px-3 rounded-xl border border-border bg-surface text-xs text-ink"
+                        />
+                        <button
+                          type="submit"
+                          disabled={creatingKey}
+                          className="h-10 px-4 rounded-xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-xs font-semibold cursor-pointer whitespace-nowrap"
                         >
-                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                            <div className="space-y-0.5 min-w-0">
-                              <div className="text-sm font-bold text-ink">{k.label}</div>
-                              <div className="text-xs font-mono text-ink-muted break-all">
-                                {k.publicKey} · {k.secretKeyPrefix}
+                          {creatingKey ? 'Generating...' : 'Generate Key'}
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+
+                  <div className="bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <h2 className="font-display text-base font-bold text-ink">
+                        Active Keys &amp; Code Snippets ({gatewayKeys.length})
+                      </h2>
+                      <div className="inline-flex gap-1 p-1 bg-surface-muted rounded-lg text-[11px] font-semibold">
+                        <button
+                          type="button"
+                          onClick={() => setSnippetMode('embed')}
+                          className={`px-2.5 py-1 rounded-md cursor-pointer ${
+                            snippetMode === 'embed' ? 'bg-surface-card text-ink' : 'text-ink-muted'
+                          }`}
+                        >
+                          Embed JS
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSnippetMode('rest')}
+                          className={`px-2.5 py-1 rounded-md cursor-pointer ${
+                            snippetMode === 'rest' ? 'bg-surface-card text-ink' : 'text-ink-muted'
+                          }`}
+                        >
+                          REST API v1
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSnippetMode('verify')}
+                          className={`px-2.5 py-1 rounded-md cursor-pointer ${
+                            snippetMode === 'verify' ? 'bg-surface-card text-ink' : 'text-ink-muted'
+                          }`}
+                        >
+                          Verify Webhook
+                        </button>
+                      </div>
+                    </div>
+
+                    {gatewayKeys.length === 0 ? (
+                      <p className="text-xs text-ink-muted py-4">
+                        Generate your first API key pair above to unlock the embed SDK, server REST API, and live modal preview.
+                      </p>
+                    ) : (
+                      <div className="space-y-4">
+                        {gatewayKeys.map((k) => {
+                          const origin = window.location.origin;
+                          const embedCode = `<script src="${origin}/anbarr-pay-sdk.js"></script>\n<script>\n  AnbarrPay.checkout({\n    publicKey: '${k.publicKey}',\n    amount: ${Number(embedDemoAmount) || 25},\n    title: '${embedDemoTitle.replace(/'/g, '')}',\n    onSuccess: (receipt) => console.log('Paid:', receipt)\n  });\n</script>`;
+                          const restCode = `curl -X POST "${origin}/api/v1/checkout/sessions" \\\n  -H "Authorization: Bearer YOUR_SECRET_KEY" \\\n  -H "Idempotency-Key: order-1042" \\\n  -H "Content-Type: application/json" \\\n  -d '{"amount":${Number(embedDemoAmount) || 25},"title":"${embedDemoTitle.replace(/"/g, '')}","reference":"ORD-1042","successUrl":"https://yourapp.com/paid"}'`;
+                          const verifyCode = `import crypto from 'node:crypto';\n// Verify header: X-Anbarr-Signature: t=...,v1=...\nfunction verifyAnbarrWebhook(rawBody, sigHeader, secret) {\n  const parts = Object.fromEntries(sigHeader.split(',').map(p => p.split('=')));\n  const expected = crypto.createHmac('sha256', secret)\n    .update(\`\${parts.t}.\${rawBody}\`).digest('hex');\n  return crypto.timingSafeEqual(Buffer.from(parts.v1), Buffer.from(expected));\n}`;
+                          const activeCode =
+                            snippetMode === 'embed' ? embedCode : snippetMode === 'rest' ? restCode : verifyCode;
+
+                          return (
+                            <div
+                              key={k.id}
+                              className="p-4 rounded-2xl border border-border bg-surface space-y-3"
+                            >
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                <div className="space-y-0.5 min-w-0">
+                                  <div className="text-sm font-bold text-ink">{k.label}</div>
+                                  <div className="text-xs font-mono text-ink-muted break-all">
+                                    {k.publicKey} · {k.secretKeyPrefix}
+                                  </div>
+                                  <div className="text-[11px] text-ink-subtle">
+                                    Origins: {k.allowedOrigins.join(', ')}
+                                    {k.lastUsedAt ? ` · Last API call ${formatShortDate(k.lastUsedAt)}` : ''}
+                                  </div>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => launchEmbedDemo(k.publicKey)}
+                                    className="h-9 px-3.5 rounded-xl bg-primary hover:bg-primary-hover text-on-primary text-xs font-semibold cursor-pointer whitespace-nowrap"
+                                  >
+                                    Test Embed Modal
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (navigator.clipboard) navigator.clipboard.writeText(activeCode);
+                                      onSnapshotUpdate(snapshot, 'Copied code snippet');
+                                    }}
+                                    className="h-9 px-3 rounded-xl border border-border hover:bg-surface-muted text-xs font-semibold text-ink cursor-pointer whitespace-nowrap"
+                                  >
+                                    Copy Code
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleRotateGatewayKey(k.id)}
+                                    className="h-9 px-3 rounded-xl border border-border hover:bg-surface-muted text-xs font-semibold text-ink cursor-pointer whitespace-nowrap"
+                                  >
+                                    Rotate Secret
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleRevokeGatewayKey(k.id)}
+                                    className="h-9 px-3 rounded-xl text-xs font-semibold text-danger hover:bg-danger-soft cursor-pointer whitespace-nowrap"
+                                  >
+                                    Revoke
+                                  </button>
+                                </div>
                               </div>
+
+                              <pre className="p-3 rounded-xl bg-surface-muted text-[11px] font-mono text-ink-muted overflow-x-auto">
+                                {activeCode}
+                              </pre>
+                            </div>
+                          );
+                        })}
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                          <div>
+                            <label htmlFor="demo-amt" className="block text-[11px] font-semibold text-ink-muted mb-1">
+                              Test Preview Amount (SLE)
+                            </label>
+                            <input
+                              id="demo-amt"
+                              type="number"
+                              min="1"
+                              step="0.01"
+                              value={embedDemoAmount}
+                              onChange={(e) => setEmbedDemoAmount(e.target.value)}
+                              className="w-full h-9 px-3 rounded-xl border border-border bg-surface font-mono text-xs text-ink"
+                            />
+                          </div>
+                          <div>
+                            <label htmlFor="demo-title" className="block text-[11px] font-semibold text-ink-muted mb-1">
+                              Test Preview Item Title
+                            </label>
+                            <input
+                              id="demo-title"
+                              type="text"
+                              value={embedDemoTitle}
+                              onChange={(e) => setEmbedDemoTitle(e.target.value)}
+                              className="w-full h-9 px-3 rounded-xl border border-border bg-surface text-xs text-ink"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* SUB-TAB 2: WEBHOOK ENDPOINTS */}
+              {gatewaySubTab === 'webhooks' && (
+                <div className="space-y-5">
+                  <div className="bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-4">
+                    <div>
+                      <h2 className="font-display text-base font-bold text-ink">
+                        Add HTTPS Webhook Endpoint
+                      </h2>
+                      <p className="text-xs text-ink-muted mt-0.5">
+                        Receive signed POST notifications (`X-Anbarr-Signature: t=...,v1=...`) with automatic exponential backoff retries.
+                      </p>
+                    </div>
+
+                    <form onSubmit={handleCreateWebhook} className="space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <input
+                          type="text"
+                          value={whLabel}
+                          onChange={(e) => setWhLabel(e.target.value)}
+                          placeholder="Endpoint label (e.g. Store Backend)"
+                          className="h-10 px-3 rounded-xl border border-border bg-surface text-xs text-ink"
+                        />
+                        <input
+                          type="url"
+                          required
+                          value={whUrl}
+                          onChange={(e) => setWhUrl(e.target.value)}
+                          placeholder="https://api.yourdomain.com/webhooks/anbarr"
+                          className="sm:col-span-2 h-10 px-3 rounded-xl border border-border bg-surface font-mono text-xs text-ink"
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                        <div className="flex flex-wrap gap-2">
+                          {(
+                            [
+                              'checkout.session.created',
+                              'payment.succeeded',
+                              'payment.refunded',
+                              'checkout.session.expired',
+                            ] as WebhookEventType[]
+                          ).map((ev) => {
+                            const selected = whEvents.includes(ev);
+                            return (
+                              <button
+                                key={ev}
+                                type="button"
+                                onClick={() => toggleWebhookEvent(ev)}
+                                className={`px-3 py-1.5 rounded-lg border text-[11px] font-mono cursor-pointer transition-colors ${
+                                  selected
+                                    ? 'border-primary bg-primary-soft text-primary font-semibold'
+                                    : 'border-border bg-surface text-ink-muted'
+                                }`}
+                              >
+                                {ev}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        <button
+                          type="submit"
+                          disabled={creatingWebhook}
+                          className="h-10 px-4 rounded-xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-xs font-semibold cursor-pointer whitespace-nowrap"
+                        >
+                          {creatingWebhook ? 'Saving...' : 'Add Endpoint'}
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+
+                  <div className="bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-4">
+                    <h2 className="font-display text-base font-bold text-ink">
+                      Configured Webhook Endpoints ({webhooks.length})
+                    </h2>
+
+                    {webhooks.length === 0 ? (
+                      <p className="text-xs text-ink-muted py-4">
+                        No webhook endpoints configured yet. Add an HTTPS URL above to start receiving signed payment events.
+                      </p>
+                    ) : (
+                      <div className="space-y-3">
+                        {webhooks.map((w) => (
+                          <div
+                            key={w.id}
+                            className="p-4 rounded-2xl border border-border bg-surface flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                          >
+                            <div className="space-y-1 min-w-0">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="text-sm font-bold text-ink">{w.label}</span>
+                                <span
+                                  className={`text-[11px] font-semibold px-2 py-0.5 rounded-md ${
+                                    w.active
+                                      ? 'bg-success-soft text-success'
+                                      : 'bg-surface-muted text-ink-muted'
+                                  }`}
+                                >
+                                  {w.active ? 'Active' : 'Paused'}
+                                </span>
+                                {w.lastStatus !== undefined && (
+                                  <span className="text-[11px] font-mono text-ink-subtle">
+                                    Last HTTP {w.lastStatus}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-xs font-mono text-ink-muted break-all">{w.url}</div>
                               <div className="text-[11px] text-ink-subtle">
-                                Origins: {k.allowedOrigins.join(', ')}
-                                {k.webhookUrl ? ` · Webhook: ${k.webhookUrl}` : ''}
+                                Secret {w.secretPrefix} · Events: {w.events.join(', ')}
                               </div>
                             </div>
 
-                            <div className="flex items-center gap-2 shrink-0">
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
                               <button
                                 type="button"
-                                onClick={() => launchEmbedDemo(k.publicKey)}
-                                className="h-9 px-3.5 rounded-xl bg-primary hover:bg-primary-hover text-on-primary text-xs font-semibold cursor-pointer whitespace-nowrap"
+                                disabled={busyWebhookId === w.id}
+                                onClick={() => void handleTestWebhook(w)}
+                                className="h-9 px-3 rounded-xl bg-primary hover:bg-primary-hover text-on-primary text-xs font-semibold cursor-pointer disabled:opacity-50"
                               >
-                                Test Embed Modal
+                                Send Test
                               </button>
                               <button
                                 type="button"
-                                onClick={() => {
-                                  if (navigator.clipboard) navigator.clipboard.writeText(snippet);
-                                  onSnapshotUpdate(snapshot, 'Copied embed snippet');
-                                }}
-                                className="h-9 px-3 rounded-xl border border-border hover:bg-surface-muted text-xs font-semibold text-ink cursor-pointer whitespace-nowrap"
+                                disabled={busyWebhookId === w.id}
+                                onClick={() => void handleToggleWebhook(w)}
+                                className="h-9 px-3 rounded-xl border border-border hover:bg-surface-muted text-xs font-semibold text-ink cursor-pointer disabled:opacity-50"
                               >
-                                Copy Snippet
+                                {w.active ? 'Pause' : 'Enable'}
                               </button>
                               <button
                                 type="button"
-                                onClick={() => handleRevokeGatewayKey(k.id)}
-                                className="h-9 px-3 rounded-xl text-xs font-semibold text-danger hover:bg-danger-soft cursor-pointer whitespace-nowrap"
+                                disabled={busyWebhookId === w.id}
+                                onClick={() => void handleRotateWebhookSecret(w)}
+                                className="h-9 px-3 rounded-xl border border-border hover:bg-surface-muted text-xs font-semibold text-ink cursor-pointer disabled:opacity-50"
                               >
-                                Revoke
+                                Rotate Secret
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyWebhookId === w.id}
+                                onClick={() => void handleDeleteWebhook(w.id)}
+                                className="h-9 px-3 rounded-xl text-xs font-semibold text-danger hover:bg-danger-soft cursor-pointer disabled:opacity-50"
+                              >
+                                Remove
                               </button>
                             </div>
                           </div>
-
-                          <pre className="p-3 rounded-xl bg-surface-muted text-[11px] font-mono text-ink-muted overflow-x-auto">
-                            {snippet}
-                          </pre>
-                        </div>
-                      );
-                    })}
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                      <div>
-                        <label htmlFor="demo-amt" className="block text-[11px] font-semibold text-ink-muted mb-1">
-                          Test Preview Amount (SLE)
-                        </label>
-                        <input
-                          id="demo-amt"
-                          type="number"
-                          min="1"
-                          step="0.01"
-                          value={embedDemoAmount}
-                          onChange={(e) => setEmbedDemoAmount(e.target.value)}
-                          className="w-full h-9 px-3 rounded-xl border border-border bg-surface font-mono text-xs text-ink"
-                        />
+                        ))}
                       </div>
-                      <div>
-                        <label htmlFor="demo-title" className="block text-[11px] font-semibold text-ink-muted mb-1">
-                          Test Preview Item Title
-                        </label>
-                        <input
-                          id="demo-title"
-                          type="text"
-                          value={embedDemoTitle}
-                          onChange={(e) => setEmbedDemoTitle(e.target.value)}
-                          className="w-full h-9 px-3 rounded-xl border border-border bg-surface text-xs text-ink"
-                        />
-                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* SUB-TAB 3: CHECKOUT SESSIONS & REFUNDS */}
+              {gatewaySubTab === 'sessions' && (
+                <div className="bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <h2 className="font-display text-base font-bold text-ink">
+                        Gateway Checkout Sessions ({gatewaySessions.length})
+                      </h2>
+                      <p className="text-xs text-ink-muted mt-0.5">
+                        Track embedded and REST-created checkouts and issue instant refunds back to buyer wallets.
+                      </p>
                     </div>
                   </div>
-                )}
-              </div>
+
+                  {gatewaySessions.length === 0 ? (
+                    <p className="text-xs text-ink-muted py-4">
+                      No gateway checkout sessions created yet. Launch a test modal or call POST /api/v1/checkout/sessions.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-border">
+                      {gatewaySessions.map((s) => (
+                        <div
+                          key={s.id}
+                          className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                        >
+                          <div className="space-y-0.5 min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-sm font-semibold text-ink">{s.title}</span>
+                              <span className="text-[11px] font-mono text-ink-subtle">{s.id}</span>
+                              <span
+                                className={`text-[11px] font-semibold px-2 py-0.5 rounded-md uppercase ${
+                                  s.status === 'paid'
+                                    ? 'bg-success-soft text-success'
+                                    : s.status === 'refunded'
+                                      ? 'bg-warning-soft text-warning'
+                                      : s.status === 'expired'
+                                        ? 'bg-surface-muted text-ink-muted'
+                                        : 'bg-primary-soft text-primary'
+                                }`}
+                              >
+                                {s.status}
+                              </span>
+                            </div>
+                            <div className="text-xs text-ink-muted">
+                              {formatSLE(s.amount)}
+                              {s.payerHandle ? ` · Paid by ${s.payerHandle}` : ''}
+                              {s.reference ? ` · Ref ${s.reference}` : ''}
+                              {` · ${formatShortDate(s.createdAt)}`}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            {s.status === 'paid' && (
+                              <button
+                                type="button"
+                                disabled={busySessionId === s.id}
+                                onClick={() => void handleRefundSession(s.id)}
+                                className="h-9 px-3.5 rounded-xl border border-border hover:bg-danger-soft hover:text-danger text-xs font-semibold text-ink cursor-pointer disabled:opacity-50"
+                              >
+                                {busySessionId === s.id ? 'Refunding...' : 'Issue Refund'}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* SUB-TAB 4: WEBHOOK DELIVERY LOGS */}
+              {gatewaySubTab === 'deliveries' && (
+                <div className="bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-4">
+                  <div>
+                    <h2 className="font-display text-base font-bold text-ink">
+                      Webhook Delivery Logs ({deliveries.length})
+                    </h2>
+                    <p className="text-xs text-ink-muted mt-0.5">
+                      Inspect HTTP response codes, signed JSON payloads, retry attempts, and redeliver on demand.
+                    </p>
+                  </div>
+
+                  {deliveries.length === 0 ? (
+                    <p className="text-xs text-ink-muted py-4">
+                      No webhook deliveries recorded yet. Send a test event from the Webhooks tab or complete a checkout session.
+                    </p>
+                  ) : (
+                    <div className="space-y-3">
+                      {deliveries.map((d) => {
+                        const isExpanded = expandedDeliveryId === d.id;
+                        return (
+                          <div key={d.id} className="p-4 rounded-2xl border border-border bg-surface space-y-2.5">
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                              <div className="space-y-0.5 min-w-0">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="font-mono text-xs font-bold text-ink">{d.eventType}</span>
+                                  <span
+                                    className={`text-[11px] font-semibold px-2 py-0.5 rounded-md uppercase ${
+                                      d.status === 'delivered'
+                                        ? 'bg-success-soft text-success'
+                                        : d.status === 'retrying'
+                                          ? 'bg-warning-soft text-warning'
+                                          : 'bg-danger-soft text-danger'
+                                    }`}
+                                  >
+                                    {d.status}
+                                    {d.httpStatus ? ` (${d.httpStatus})` : ''}
+                                  </span>
+                                  <span className="text-[11px] font-mono text-ink-subtle">
+                                    Attempt {d.attemptCount}/{d.maxAttempts}
+                                    {d.latencyMs !== undefined ? ` · ${d.latencyMs}ms` : ''}
+                                  </span>
+                                </div>
+                                <div className="text-xs font-mono text-ink-muted break-all">
+                                  {d.endpointUrl}
+                                </div>
+                                {d.errorMessage && (
+                                  <div className="text-[11px] text-danger">{d.errorMessage}</div>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => setExpandedDeliveryId(isExpanded ? null : d.id)}
+                                  className="h-8 px-3 rounded-lg border border-border hover:bg-surface-muted text-xs font-semibold text-ink cursor-pointer"
+                                >
+                                  {isExpanded ? 'Hide Payload' : 'View Payload'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busyDeliveryId === d.id}
+                                  onClick={() => void handleRedeliverWebhook(d.id)}
+                                  className="h-8 px-3 rounded-lg bg-primary hover:bg-primary-hover text-on-primary text-xs font-semibold cursor-pointer disabled:opacity-50"
+                                >
+                                  {busyDeliveryId === d.id ? 'Sending...' : 'Redeliver'}
+                                </button>
+                              </div>
+                            </div>
+
+                            {isExpanded && (
+                              <pre className="p-3 rounded-xl bg-surface-muted text-[11px] font-mono text-ink-muted overflow-x-auto">
+                                {d.payloadJson}
+                              </pre>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
             </>
           )}
         </div>

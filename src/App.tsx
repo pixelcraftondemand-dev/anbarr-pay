@@ -80,14 +80,23 @@ export default function App() {
   const hiddenAtRef = useRef<number | null>(null);
 
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
-    if (typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches) {
-      return 'dark';
+    if (typeof window === 'undefined') return 'light';
+    try {
+      const saved = localStorage.getItem('anbarr_theme_v1');
+      if (saved === 'light' || saved === 'dark') return saved;
+    } catch {
+      // ignore storage errors
     }
-    return 'light';
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   });
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
+    try {
+      localStorage.setItem('anbarr_theme_v1', theme);
+    } catch {
+      // ignore storage errors
+    }
     const metaTheme = document.querySelector('meta[name="theme-color"]');
     if (metaTheme) {
       metaTheme.setAttribute('content', theme === 'dark' ? '#0B0F14' : '#1C2A6E');
@@ -338,14 +347,10 @@ export default function App() {
           onUnlockSuccess={handleUnlockSuccess}
           onSecurityComplete={handleSecurityComplete}
           onSwitchAccount={handleLogout}
-          onStartPinUnlock={(cleanId) => {
-            const label = cleanId.replace(/^@+/, '').split(/[._\s@]/)[0] || cleanId;
-            setPendingPinUser({
-              id: `pending_${cleanId.toLowerCase()}`,
-              name: label.charAt(0).toUpperCase() + label.slice(1),
-              handle: cleanId.startsWith('@') || cleanId.includes('@') ? cleanId : `@${cleanId}`,
-              biometricsEnabled: false,
-            });
+          onStartPinUnlock={(profile) => {
+            setRememberedProfile(profile);
+            saveRememberedProfile(profile);
+            setPendingPinUser(profile);
           }}
         />
       </div>

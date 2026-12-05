@@ -18,7 +18,15 @@ export type PreviewBiometricRequester = (context: {
 
 let previewPromptHandler: PreviewBiometricRequester | null = null;
 
-/** Registers an explicit preview prompt UI when WebAuthn cannot execute inside a sandboxed iframe. */
+function isPreviewSimulationAllowed(): boolean {
+  return (
+    Boolean(import.meta.env.DEV) &&
+    typeof window !== 'undefined' &&
+    window.self !== window.top
+  );
+}
+
+/** Registers an explicit preview prompt UI when WebAuthn cannot execute inside a sandboxed dev iframe. */
 export function registerPreviewBiometricPrompt(handler: PreviewBiometricRequester | null): void {
   previewPromptHandler = handler;
 }
@@ -46,7 +54,7 @@ export async function registerBiometricCredential(): Promise<{
       msg.toLowerCase().includes('blocked in this window') ||
       (typeof window !== 'undefined' && window.self !== window.top);
 
-    if (blockedByFrame && previewPromptHandler) {
+    if (blockedByFrame && isPreviewSimulationAllowed() && previewPromptHandler) {
       const confirmed = await previewPromptHandler({
         reason: 'Preview simulator: WebAuthn credential creation is restricted inside embedded frames.',
         deviceLabel: detectDeviceLabel(),
@@ -63,7 +71,7 @@ export async function registerBiometricCredential(): Promise<{
 /**
  * Single swappable biometric authentication boundary.
  * Uses native WebAuthn (authenticatorAttachment: 'platform', userVerification: 'required')
- * and falls back to a clearly labeled confirmation modal only when iframe sandbox rules block WebAuthn.
+ * and falls back to a clearly labeled confirmation modal only inside dev preview iframes.
  */
 export async function authenticateWithBiometrics(options: {
   identifier: string;
@@ -91,7 +99,7 @@ export async function authenticateWithBiometrics(options: {
         msg.toLowerCase().includes('blocked in this window') ||
         (typeof window !== 'undefined' && window.self !== window.top);
 
-      if (!blockedByPreview) {
+      if (!blockedByPreview || !isPreviewSimulationAllowed()) {
         const lower = msg.toLowerCase();
         if (lower.includes('cancel') || lower.includes('notallowed')) {
           return { status: 'cancelled', reason: msg };
@@ -108,8 +116,7 @@ export async function authenticateWithBiometrics(options: {
     };
   }
 
-  // Clearly labeled mock confirmation in sandboxed preview environments where iframe WebAuthn is blocked.
-  if (previewPromptHandler) {
+  if (isPreviewSimulationAllowed() && previewPromptHandler) {
     const approved = await previewPromptHandler({
       reason: 'Preview biometric check (swap authenticateWithBiometrics() for production WebAuthn).',
       deviceLabel: detectDeviceLabel(),

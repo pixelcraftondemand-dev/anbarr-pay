@@ -49,7 +49,9 @@
     }
     if (opts.title) url.searchParams.set('title', String(opts.title));
     if (opts.reference) url.searchParams.set('reference', String(opts.reference));
+    if (opts.customerEmail) url.searchParams.set('customerEmail', String(opts.customerEmail));
     if (opts.returnUrl) url.searchParams.set('returnUrl', String(opts.returnUrl));
+    if (opts.cancelUrl) url.searchParams.set('cancelUrl', String(opts.cancelUrl));
 
     var overlay = document.createElement('div');
     overlay.setAttribute('role', 'dialog');

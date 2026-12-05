@@ -34,7 +34,60 @@ export interface MerchantGatewayKey {
   allowedOrigins: string[];
   webhookUrl?: string;
   active: boolean;
+  lastUsedAt?: string;
   createdAt: string;
+}
+
+export type WebhookEventType =
+  | 'checkout.session.created'
+  | 'payment.succeeded'
+  | 'payment.refunded'
+  | 'checkout.session.expired'
+  | 'webhook.test';
+
+export type WebhookEndpointMode = 'https' | 'sandbox_inbox';
+
+export interface WebhookEndpoint {
+  id: string;
+  label: string;
+  url: string;
+  mode: WebhookEndpointMode;
+  secretPrefix: string;
+  events: WebhookEventType[];
+  active: boolean;
+  lastStatus?: number;
+  lastDeliveryAt?: string;
+  createdAt: string;
+}
+
+export interface SandboxWebhookMessage {
+  id: string;
+  eventId: string;
+  eventType: WebhookEventType;
+  signatureHeader: string;
+  signatureValid: boolean;
+  payloadJson: string;
+  createdAt: string;
+}
+
+export interface WebhookDelivery {
+  id: string;
+  endpointId: string;
+  endpointUrl: string;
+  eventId: string;
+  eventType: WebhookEventType;
+  sessionId?: string;
+  status: 'delivered' | 'retrying' | 'failed';
+  httpStatus?: number;
+  responseSnippet?: string;
+  errorMessage?: string;
+  attemptCount: number;
+  maxAttempts: number;
+  latencyMs?: number;
+  payloadJson: string;
+  nextRetryAt?: string;
+  createdAt: string;
+  deliveredAt?: string;
 }
 
 export interface GatewayCheckoutSession {
@@ -44,18 +97,32 @@ export interface GatewayCheckoutSession {
   merchantHandle: string;
   publicKey: string;
   amount: number;
+  refundedAmount?: number;
+  reservedAmount?: number;
   title: string;
   reference?: string;
+  customerEmail?: string;
+  metadata?: Record<string, string>;
   returnUrl?: string;
+  cancelUrl?: string;
   parentOrigin?: string;
   allowedOrigins: string[];
-  status: 'open' | 'paid' | 'expired';
+  status: 'open' | 'paid' | 'refunded' | 'expired';
   payerHandle?: string;
   transactionId?: string;
   proofSignature?: string;
   createdAt: string;
   expiresAt: string;
   paidAt?: string;
+  refundedAt?: string;
+}
+
+export interface IntegrationOverview {
+  keys: MerchantGatewayKey[];
+  webhooks: WebhookEndpoint[];
+  deliveries: WebhookDelivery[];
+  sessions: GatewayCheckoutSession[];
+  sandboxInbox: SandboxWebhookMessage[];
 }
 
 export interface SecurityAuditEvent {
@@ -69,9 +136,18 @@ export interface SecurityAuditEvent {
     | 'biometric_removed'
     | 'biometric_verified'
     | 'sca_authorized'
+    | 'card_revealed'
+    | 'kyc_verified'
+    | 'sandbox_deposit'
     | 'gateway_key_created'
+    | 'gateway_key_updated'
+    | 'gateway_key_rotated'
     | 'gateway_key_revoked'
-    | 'gateway_payment';
+    | 'gateway_payment'
+    | 'gateway_refund'
+    | 'webhook_created'
+    | 'webhook_updated'
+    | 'webhook_deleted';
   method: 'pin' | 'biometric' | 'password' | 'gateway' | 'system';
   outcome: 'success' | 'blocked' | 'failure';
   detail: string;
@@ -82,6 +158,15 @@ export interface BiometricDeviceSummary {
   id: string;
   deviceLabel: string;
   createdAt: string;
+}
+
+export interface KycTierLimits {
+  tier: KycTier;
+  perTransactionMax: number;
+  dailyOutflowMax: number;
+  dailyOutflowUsed: number;
+  maxWalletBalance: number;
+  maxVirtualCards: number;
 }
 
 export interface UserProfile {
@@ -97,7 +182,10 @@ export interface UserProfile {
   biometricsEnabled: boolean;
   biometricDevices: BiometricDeviceSummary[];
   balance: number;
+  reservedBalance: number;
   escrowHeldBalance: number;
+  limits: KycTierLimits;
+  sandboxDepositsAllowed: boolean;
   createdAt: string;
 }
 
@@ -177,9 +265,9 @@ export interface VirtualCard {
   label: string;
   last4: string;
   maskedNumber: string;
-  fullNumber: string;
+  fullNumber?: string;
   expiry: string;
-  cvv: string;
+  cvv?: string;
   balance: number;
   monthlyLimit: number;
   frozen: boolean;

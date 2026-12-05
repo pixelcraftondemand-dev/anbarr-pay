@@ -84,7 +84,7 @@ export const Keypad: React.FC<KeypadProps> = ({
 
   return (
     <div
-      className="grid grid-cols-3 gap-4 min-[390px]:gap-[20px] justify-items-center mx-auto select-none touch-manipulation"
+      className="grid grid-cols-3 gap-[20px] justify-items-center mx-auto select-none touch-manipulation"
       role="group"
       aria-label="PIN keypad"
     >

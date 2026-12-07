@@ -1,12 +1,14 @@
 import React, { useState } from 'react';
 import { api, formatSLE } from '../../lib/api';
-import { PaymentChannel, PaymentRequest, WorkspaceSnapshot } from '../../types';
+import { SecurityChallengeContext, SecurityChallengeModal } from '../SecurityChallengeModal';
+import { PaymentChannel, PaymentRequest, UserProfile, WorkspaceSnapshot } from '../../types';
 
 export type WalletModalType = 'deposit' | 'withdraw' | 'payment-link' | null;
 
 interface WalletActionModalProps {
   type: WalletModalType;
   availableBalance: number;
+  user?: UserProfile;
   onClose: () => void;
   onUpdated: (snapshot: WorkspaceSnapshot, message: string) => void;
   onPaymentLinkCreated?: (pr: PaymentRequest) => void;
@@ -15,6 +17,7 @@ interface WalletActionModalProps {
 export const WalletActionModal: React.FC<WalletActionModalProps> = ({
   type,
   availableBalance,
+  user,
   onClose,
   onUpdated,
   onPaymentLinkCreated,
@@ -25,6 +28,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [createdLink, setCreatedLink] = useState<PaymentRequest | null>(null);
+  const [scaContext, setScaContext] = useState<SecurityChallengeContext | null>(null);
 
   if (!type) return null;
 
@@ -37,6 +41,61 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
       return;
     }
 
+    if (type === 'withdraw') {
+      if (numeric > availableBalance) {
+        setError(`Amount exceeds available balance (${formatSLE(availableBalance)}).`);
+        return;
+      }
+      const dest = noteOrDest.trim();
+      if (!dest) {
+        setError('Enter a destination phone number or bank account.');
+        return;
+      }
+
+      let activeUser = user;
+      if (!activeUser) {
+        setSubmitting(true);
+        try {
+          activeUser = (await api.me()).user;
+        } catch (err) {
+          setError(err instanceof Error ? err.message : 'Unable to load account security profile.');
+          setSubmitting(false);
+          return;
+        }
+        setSubmitting(false);
+      }
+
+      setScaContext({
+        mode: 'action-sca',
+        identifier: activeUser.handle,
+        displayName: activeUser.name,
+        biometricsEnrolled: activeUser.biometricsEnabled,
+        action: 'withdraw',
+        target: dest.toLowerCase(),
+        amount: numeric,
+        title: `Withdraw ${formatSLE(numeric)}`,
+        subtitle: `Confirm payout to ${dest}`,
+        onAuthorized: async (scaToken) => {
+          setSubmitting(true);
+          try {
+            const res = await api.withdraw({
+              amount: numeric,
+              channel,
+              destination: dest,
+              scaToken,
+            });
+            onUpdated(res.snapshot, `Withdrew ${formatSLE(numeric)}`);
+            onClose();
+          } catch (err) {
+            setError(err instanceof Error ? err.message : 'Withdrawal failed.');
+          } finally {
+            setSubmitting(false);
+          }
+        },
+      });
+      return;
+    }
+
     setSubmitting(true);
     try {
       if (type === 'deposit') {
@@ -46,24 +105,6 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
           note: noteOrDest.trim() || 'Wallet deposit',
         });
         onUpdated(res.snapshot, `Added ${formatSLE(numeric)} to your wallet`);
-        onClose();
-      } else if (type === 'withdraw') {
-        if (numeric > availableBalance) {
-          setError(`Amount exceeds available balance (${formatSLE(availableBalance)}).`);
-          setSubmitting(false);
-          return;
-        }
-        if (!noteOrDest.trim()) {
-          setError('Enter a destination phone number or bank account.');
-          setSubmitting(false);
-          return;
-        }
-        const res = await api.withdraw({
-          amount: numeric,
-          channel,
-          destination: noteOrDest.trim(),
-        });
-        onUpdated(res.snapshot, `Withdrew ${formatSLE(numeric)}`);
         onClose();
       } else if (type === 'payment-link') {
         if (noteOrDest.trim().length < 2) {
@@ -275,6 +316,11 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
           </form>
         )}
       </div>
+      <SecurityChallengeModal
+        open={Boolean(scaContext)}
+        context={scaContext}
+        onClose={() => setScaContext(null)}
+      />
     </div>
   );
 };

@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { AuthGate } from '../AuthGate';
+import { SecurityChallengeContext, SecurityChallengeModal } from '../SecurityChallengeModal';
 import { api, formatSLE } from '../../lib/api';
 import { VirtualCard, WorkspaceSnapshot } from '../../types';
 
@@ -21,7 +22,10 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
+  const [revealedDetails, setRevealedDetails] = useState<
+    Record<string, { fullNumber: string; cvv: string }>
+  >({});
+  const [scaContext, setScaContext] = useState<SecurityChallengeContext | null>(null);
   const [fundTarget, setFundTarget] = useState<{
     card: VirtualCard;
     mode: 'fund' | 'unload' | 'limit';
@@ -76,6 +80,32 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
     } finally {
       setCreating(false);
     }
+  };
+
+  const requestCardReveal = (card: VirtualCard, copyAfter = false) => {
+    setError(null);
+    setScaContext({
+      mode: 'action-sca',
+      identifier: snapshot.user.handle,
+      displayName: snapshot.user.name,
+      biometricsEnrolled: snapshot.user.biometricsEnabled,
+      action: 'card_reveal',
+      target: card.id.toLowerCase(),
+      amount: 0,
+      title: `Reveal ${card.label}`,
+      subtitle: `Verify identity to access card ending ••${card.last4}`,
+      onAuthorized: async (scaToken) => {
+        const res = await api.revealCardDetails(card.id, scaToken);
+        setRevealedDetails((prev) => ({
+          ...prev,
+          [card.id]: { fullNumber: res.fullNumber, cvv: res.cvv },
+        }));
+        if (copyAfter && navigator.clipboard) {
+          navigator.clipboard.writeText(res.fullNumber);
+          onSnapshotUpdate(snapshot, `Copied card number ending ${card.last4}`);
+        }
+      },
+    });
   };
 
   const handleToggleFreeze = async (card: VirtualCard) => {
@@ -176,7 +206,8 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           {snapshot.cards.map((card) => {
-            const revealed = Boolean(revealedIds[card.id]);
+            const secret = revealedDetails[card.id];
+            const revealed = Boolean(secret);
             return (
               <article
                 key={card.id}
@@ -207,7 +238,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
                   </div>
 
                   <div className="mt-6 font-mono text-lg tracking-wider tabular-nums">
-                    {revealed ? card.fullNumber : card.maskedNumber}
+                    {secret ? secret.fullNumber : card.maskedNumber}
                   </div>
 
                   <div className="mt-6 flex items-end justify-between text-xs">
@@ -224,7 +255,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
                       </div>
                       <div>
                         <div className="text-white/70 text-[10px]">CVV</div>
-                        <div>{revealed ? card.cvv : '•••'}</div>
+                        <div>{secret ? secret.cvv : '•••'}</div>
                       </div>
                     </div>
                   </div>
@@ -241,9 +272,17 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
                   <div className="flex items-center gap-3">
                     <button
                       type="button"
-                      onClick={() =>
-                        setRevealedIds((prev) => ({ ...prev, [card.id]: !prev[card.id] }))
-                      }
+                      onClick={() => {
+                        if (revealed) {
+                          setRevealedDetails((prev) => {
+                            const next = { ...prev };
+                            delete next[card.id];
+                            return next;
+                          });
+                        } else {
+                          requestCardReveal(card, false);
+                        }
+                      }}
                       className="font-semibold text-primary hover:underline cursor-pointer"
                     >
                       {revealed ? 'Hide details' : 'Reveal details'}
@@ -251,8 +290,12 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        if (navigator.clipboard) navigator.clipboard.writeText(card.fullNumber);
-                        onSnapshotUpdate(snapshot, `Copied card number ending ${card.last4}`);
+                        if (secret?.fullNumber) {
+                          if (navigator.clipboard) navigator.clipboard.writeText(secret.fullNumber);
+                          onSnapshotUpdate(snapshot, `Copied card number ending ${card.last4}`);
+                        } else {
+                          requestCardReveal(card, true);
+                        }
                       }}
                       className="font-semibold text-ink hover:underline cursor-pointer"
                     >
@@ -482,6 +525,11 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
           </div>
         </div>
       )}
+      <SecurityChallengeModal
+        open={Boolean(scaContext)}
+        context={scaContext}
+        onClose={() => setScaContext(null)}
+      />
     </div>
   );
 };

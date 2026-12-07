@@ -62,10 +62,79 @@ export const api = {
     });
   },
 
+  startAuthOtp(contact: string) {
+    return request<{
+      ok: boolean;
+      otpAvailable: boolean;
+      fallbackToPassword?: boolean;
+      channel: 'email' | 'phone';
+      contact: string;
+      destinationMasked: string;
+      sandboxCode?: string;
+      message?: string;
+    }>('/api/auth/otp/start', {
+      method: 'POST',
+      body: JSON.stringify({ contact }),
+    });
+  },
+
+  verifyAuthOtp(payload: { contact: string; code: string }) {
+    return request<
+      | {
+          status: 'existing_user';
+          token: string;
+          snapshot: WorkspaceSnapshot;
+        }
+      | {
+          status: 'new_user';
+          signupToken: string;
+          channel: 'email' | 'phone';
+          contact: string;
+        }
+    >('/api/auth/otp/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  checkHandleAvailable(handle: string) {
+    return request<{
+      available: boolean;
+      handle: string;
+      reason?: string;
+      suggestions: string[];
+    }>(`/api/auth/handle-available?handle=${encodeURIComponent(handle)}`);
+  },
+
+  completeOnboarding(payload: {
+    signupToken: string;
+    name: string;
+    handle: string;
+    role: AccountRole;
+    email?: string;
+    phone?: string;
+    password?: string;
+  }) {
+    return request<{ token: string; snapshot: WorkspaceSnapshot }>('/api/auth/onboarding/complete', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   login(payload: { identifier: string; password: string }) {
     return request<{ token: string; snapshot: WorkspaceSnapshot }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify(payload),
+    });
+  },
+
+  firebaseLogin(idToken: string) {
+    return request<{ token: string; snapshot: WorkspaceSnapshot }>('/api/auth/firebase', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({ idToken }),
     });
   },
 
@@ -253,10 +322,16 @@ export const api = {
     channel: PaymentChannel;
     destination: string;
     scaToken: string;
+    idempotencyKey?: string;
   }) {
+    const { idempotencyKey, ...body } = payload;
     return request<{ transaction: LedgerTransaction; snapshot: WorkspaceSnapshot }>(
       '/api/wallet/withdraw',
-      { method: 'POST', body: JSON.stringify(payload) },
+      {
+        method: 'POST',
+        headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
+        body: JSON.stringify(body),
+      },
     );
   },
 
@@ -591,7 +666,7 @@ export const api = {
     );
   },
 
-  payGatewaySession(sessionId: string, scaToken: string) {
+  payGatewaySession(sessionId: string, scaToken: string, idempotencyKey?: string) {
     return request<{
       session: GatewayCheckoutSession;
       transaction: LedgerTransaction;
@@ -599,6 +674,7 @@ export const api = {
       snapshot: WorkspaceSnapshot;
     }>(`/api/gateway/sessions/${encodeURIComponent(sessionId)}/pay`, {
       method: 'POST',
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
       body: JSON.stringify({ scaToken }),
     });
   },

@@ -1,0 +1,358 @@
+import { relations } from 'drizzle-orm';
+import {
+  bigint,
+  boolean,
+  index,
+  integer,
+  pgTable,
+  text,
+} from 'drizzle-orm/pg-core';
+
+export const users = pgTable('users', {
+  id: text('id').primaryKey(),
+  uid: text('uid').unique(),
+  name: text('name').notNull(),
+  handle: text('handle').notNull().unique(),
+  email: text('email').notNull().unique(),
+  phone: text('phone').notNull().default(''),
+  role: text('role').notNull(),
+  kycTier: text('kyc_tier').notNull().default('standard'),
+  idReference: text('id_reference'),
+  passwordHash: text('password_hash').notNull(),
+  passwordSalt: text('password_salt').notNull(),
+  pinHash: text('pin_hash'),
+  pinSalt: text('pin_salt'),
+  failedPinAttempts: integer('failed_pin_attempts').notNull().default(0),
+  totalFailedPinAttempts: integer('total_failed_pin_attempts').notNull().default(0),
+  pinLockedUntil: bigint('pin_locked_until', { mode: 'number' }),
+  pinLockoutTier: integer('pin_lockout_tier').notNull().default(0),
+  biometricPreviewEnabled: boolean('biometric_preview_enabled').notNull().default(false),
+  biometricCredentialsJson: text('biometric_credentials_json').notNull().default('[]'),
+  balanceMinor: bigint('balance_minor', { mode: 'number' }).notNull().default(0),
+  reservedBalanceMinor: bigint('reserved_balance_minor', { mode: 'number' }).notNull().default(0),
+  createdAt: text('created_at').notNull(),
+});
+
+export const transactions = pgTable(
+  'transactions',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    type: text('type').notNull(),
+    status: text('status').notNull(),
+    amountMinor: bigint('amount_minor', { mode: 'number' }).notNull(),
+    feeMinor: bigint('fee_minor', { mode: 'number' }).notNull().default(0),
+    direction: text('direction').notNull(),
+    channel: text('channel').notNull(),
+    counterpartyName: text('counterparty_name').notNull(),
+    counterpartyHandle: text('counterparty_handle'),
+    note: text('note').notNull(),
+    orderId: text('order_id'),
+    receiptToken: text('receipt_token'),
+    createdAt: text('created_at').notNull(),
+    balanceAfterMinor: bigint('balance_after_minor', { mode: 'number' }).notNull(),
+  },
+  (table) => [index('idx_tx_user_created').on(table.userId, table.createdAt)],
+);
+
+export const listings = pgTable('listings', {
+  id: text('id').primaryKey(),
+  sellerId: text('seller_id')
+    .notNull()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  sellerName: text('seller_name').notNull(),
+  sellerHandle: text('seller_handle').notNull(),
+  title: text('title').notNull(),
+  description: text('description').notNull(),
+  category: text('category').notNull(),
+  priceMinor: bigint('price_minor', { mode: 'number' }).notNull(),
+  escrowEnabled: boolean('escrow_enabled').notNull().default(true),
+  active: boolean('active').notNull().default(true),
+  createdAt: text('created_at').notNull(),
+});
+
+export const orders = pgTable('orders', {
+  id: text('id').primaryKey(),
+  listingId: text('listing_id'),
+  title: text('title').notNull(),
+  buyerId: text('buyer_id').notNull(),
+  buyerName: text('buyer_name').notNull(),
+  buyerHandle: text('buyer_handle').notNull(),
+  sellerId: text('seller_id').notNull(),
+  sellerName: text('seller_name').notNull(),
+  sellerHandle: text('seller_handle').notNull(),
+  quantity: integer('quantity').notNull(),
+  totalAmountMinor: bigint('total_amount_minor', { mode: 'number' }).notNull(),
+  note: text('note').notNull(),
+  status: text('status').notNull(),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const paymentRequests = pgTable('payment_requests', {
+  code: text('code').primaryKey(),
+  creatorId: text('creator_id').notNull(),
+  creatorName: text('creator_name').notNull(),
+  creatorHandle: text('creator_handle').notNull(),
+  title: text('title').notNull(),
+  amountMinor: bigint('amount_minor', { mode: 'number' }).notNull(),
+  status: text('status').notNull(),
+  paidByHandle: text('paid_by_handle'),
+  createdAt: text('created_at').notNull(),
+  paidAt: text('paid_at'),
+});
+
+export const cards = pgTable('cards', {
+  id: text('id').primaryKey(),
+  userId: text('user_id')
+    .notNull()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  label: text('label').notNull(),
+  last4: text('last4').notNull(),
+  maskedNumber: text('masked_number').notNull(),
+  fullNumberEnc: text('full_number_enc').notNull(),
+  expiry: text('expiry').notNull(),
+  cvvEnc: text('cvv_enc').notNull(),
+  balanceMinor: bigint('balance_minor', { mode: 'number' }).notNull().default(0),
+  monthlyLimitMinor: bigint('monthly_limit_minor', { mode: 'number' }).notNull(),
+  frozen: boolean('frozen').notNull().default(false),
+  createdAt: text('created_at').notNull(),
+});
+
+export const recipients = pgTable('recipients', {
+  id: text('id').primaryKey(),
+  ownerId: text('owner_id')
+    .notNull()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  name: text('name').notNull(),
+  handleOrAccount: text('handle_or_account').notNull(),
+  channel: text('channel').notNull(),
+  createdAt: text('created_at').notNull(),
+});
+
+export const meters = pgTable('meters', {
+  id: text('id').primaryKey(),
+  ownerId: text('owner_id')
+    .notNull()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  provider: text('provider').notNull(),
+  accountNumber: text('account_number').notNull(),
+  label: text('label').notNull(),
+  createdAt: text('created_at').notNull(),
+});
+
+export const merchantKeys = pgTable('merchant_keys', {
+  id: text('id').primaryKey(),
+  ownerId: text('owner_id')
+    .notNull()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  label: text('label').notNull(),
+  publicKey: text('public_key').notNull().unique(),
+  secretKeyHash: text('secret_key_hash').notNull(),
+  secretKeyPrefix: text('secret_key_prefix').notNull(),
+  webhookSecretEnc: text('webhook_secret_enc').notNull(),
+  allowedOriginsJson: text('allowed_origins_json').notNull(),
+  webhookUrl: text('webhook_url'),
+  active: boolean('active').notNull().default(true),
+  lastUsedAt: text('last_used_at'),
+  createdAt: text('created_at').notNull(),
+});
+
+export const checkoutSessions = pgTable(
+  'checkout_sessions',
+  {
+    id: text('id').primaryKey(),
+    merchantId: text('merchant_id').notNull(),
+    merchantName: text('merchant_name').notNull(),
+    merchantHandle: text('merchant_handle').notNull(),
+    publicKey: text('public_key').notNull(),
+    amountMinor: bigint('amount_minor', { mode: 'number' }).notNull(),
+    refundedAmountMinor: bigint('refunded_amount_minor', { mode: 'number' }).notNull().default(0),
+    reservedAmountMinor: bigint('reserved_amount_minor', { mode: 'number' }).notNull().default(0),
+    title: text('title').notNull(),
+    reference: text('reference'),
+    customerEmail: text('customer_email'),
+    metadataJson: text('metadata_json'),
+    returnUrl: text('return_url'),
+    cancelUrl: text('cancel_url'),
+    parentOrigin: text('parent_origin'),
+    allowedOriginsJson: text('allowed_origins_json').notNull(),
+    status: text('status').notNull(),
+    payerId: text('payer_id'),
+    payerHandle: text('payer_handle'),
+    transactionId: text('transaction_id'),
+    proofSignature: text('proof_signature'),
+    createdAt: text('created_at').notNull(),
+    expiresAt: text('expires_at').notNull(),
+    paidAt: text('paid_at'),
+    refundedAt: text('refunded_at'),
+  },
+  (table) => [index('idx_chk_merchant').on(table.merchantId, table.createdAt)],
+);
+
+export const webhookEndpoints = pgTable('webhook_endpoints', {
+  id: text('id').primaryKey(),
+  ownerId: text('owner_id')
+    .notNull()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  label: text('label').notNull(),
+  url: text('url').notNull(),
+  mode: text('mode').notNull().default('https'),
+  secretEnc: text('secret_enc').notNull(),
+  secretPrefix: text('secret_prefix').notNull(),
+  eventsJson: text('events_json').notNull(),
+  active: boolean('active').notNull().default(true),
+  lastStatus: integer('last_status'),
+  lastDeliveryAt: text('last_delivery_at'),
+  createdAt: text('created_at').notNull(),
+});
+
+export const webhookDeliveries = pgTable(
+  'webhook_deliveries',
+  {
+    id: text('id').primaryKey(),
+    ownerId: text('owner_id').notNull(),
+    endpointId: text('endpoint_id').notNull(),
+    endpointUrl: text('endpoint_url').notNull(),
+    eventId: text('event_id').notNull(),
+    eventType: text('event_type').notNull(),
+    sessionId: text('session_id'),
+    status: text('status').notNull(),
+    httpStatus: integer('http_status'),
+    responseSnippet: text('response_snippet'),
+    errorMessage: text('error_message'),
+    attemptCount: integer('attempt_count').notNull().default(0),
+    maxAttempts: integer('max_attempts').notNull().default(4),
+    latencyMs: integer('latency_ms'),
+    payloadJson: text('payload_json').notNull(),
+    nextRetryAt: text('next_retry_at'),
+    lockedUntil: bigint('locked_until', { mode: 'number' }),
+    createdAt: text('created_at').notNull(),
+    deliveredAt: text('delivered_at'),
+  },
+  (table) => [index('idx_wh_dlv_retry').on(table.status, table.nextRetryAt)],
+);
+
+export const sandboxWebhookInbox = pgTable('sandbox_webhook_inbox', {
+  id: text('id').primaryKey(),
+  ownerId: text('owner_id').notNull(),
+  eventId: text('event_id').notNull(),
+  eventType: text('event_type').notNull(),
+  signatureHeader: text('signature_header').notNull(),
+  signatureValid: boolean('signature_valid').notNull().default(true),
+  payloadJson: text('payload_json').notNull(),
+  createdAt: text('created_at').notNull(),
+});
+
+export const securityEvents = pgTable(
+  'security_events',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull(),
+    eventType: text('event_type').notNull(),
+    method: text('method').notNull(),
+    outcome: text('outcome').notNull(),
+    detail: text('detail').notNull(),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [index('idx_sec_user').on(table.userId, table.createdAt)],
+);
+
+export const sessions = pgTable(
+  'sessions',
+  {
+    tokenHash: text('token_hash').primaryKey(),
+    userId: text('user_id').notNull(),
+    expiresAt: bigint('expires_at', { mode: 'number' }).notNull(),
+    createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+  },
+  (table) => [index('idx_sess_user').on(table.userId)],
+);
+
+export const scaAuthorizations = pgTable('sca_authorizations', {
+  tokenHash: text('token_hash').primaryKey(),
+  userId: text('user_id').notNull(),
+  action: text('action').notNull(),
+  target: text('target').notNull(),
+  amountMinor: bigint('amount_minor', { mode: 'number' }).notNull(),
+  method: text('method').notNull(),
+  expiresAt: bigint('expires_at', { mode: 'number' }).notNull(),
+});
+
+export const webauthnChallenges = pgTable('webauthn_challenges', {
+  challengeId: text('challenge_id').primaryKey(),
+  challenge: text('challenge').notNull(),
+  userId: text('user_id'),
+  rpId: text('rp_id').notNull(),
+  type: text('type').notNull(),
+  expiresAt: bigint('expires_at', { mode: 'number' }).notNull(),
+});
+
+export const pinResetOtps = pgTable('pin_reset_otps', {
+  userId: text('user_id').primaryKey(),
+  otpHash: text('otp_hash').notNull(),
+  otpSalt: text('otp_salt').notNull(),
+  attempts: integer('attempts').notNull().default(0),
+  expiresAt: bigint('expires_at', { mode: 'number' }).notNull(),
+});
+
+export const pinResetTokens = pgTable('pin_reset_tokens', {
+  tokenHash: text('token_hash').primaryKey(),
+  userId: text('user_id').notNull(),
+  expiresAt: bigint('expires_at', { mode: 'number' }).notNull(),
+});
+
+export const idempotencyKeys = pgTable(
+  'idempotency_keys',
+  {
+    cacheKey: text('cache_key').primaryKey(),
+    requestHash: text('request_hash').notNull().default(''),
+    state: text('state').notNull().default('completed'),
+    status: integer('status').notNull().default(0),
+    bodyJson: text('body_json').notNull().default(''),
+    lockedUntil: bigint('locked_until', { mode: 'number' }).notNull().default(0),
+    createdAt: bigint('created_at', { mode: 'number' }).notNull().default(0),
+    expiresAt: bigint('expires_at', { mode: 'number' }).notNull(),
+  },
+  (table) => [index('idx_idem_expires').on(table.expiresAt)],
+);
+
+export const usersRelations = relations(users, ({ many }) => ({
+  transactions: many(transactions),
+  listings: many(listings),
+  cards: many(cards),
+  recipients: many(recipients),
+  meters: many(meters),
+  merchantKeys: many(merchantKeys),
+  webhookEndpoints: many(webhookEndpoints),
+}));
+
+export const transactionsRelations = relations(transactions, ({ one }) => ({
+  user: one(users, { fields: [transactions.userId], references: [users.id] }),
+}));
+
+export const listingsRelations = relations(listings, ({ one }) => ({
+  seller: one(users, { fields: [listings.sellerId], references: [users.id] }),
+}));
+
+export const cardsRelations = relations(cards, ({ one }) => ({
+  owner: one(users, { fields: [cards.userId], references: [users.id] }),
+}));
+
+export const recipientsRelations = relations(recipients, ({ one }) => ({
+  owner: one(users, { fields: [recipients.ownerId], references: [users.id] }),
+}));
+
+export const metersRelations = relations(meters, ({ one }) => ({
+  owner: one(users, { fields: [meters.ownerId], references: [users.id] }),
+}));
+
+export const merchantKeysRelations = relations(merchantKeys, ({ one }) => ({
+  owner: one(users, { fields: [merchantKeys.ownerId], references: [users.id] }),
+}));
+
+export const webhookEndpointsRelations = relations(webhookEndpoints, ({ one }) => ({
+  owner: one(users, { fields: [webhookEndpoints.ownerId], references: [users.id] }),
+}));

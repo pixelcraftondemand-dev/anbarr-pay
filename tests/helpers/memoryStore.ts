@@ -1,0 +1,880 @@
+import type {
+  AnbarrDatabase,
+  IdempotencyAcquireResult,
+  ScaAuthRecord,
+  StoredCard,
+  StoredCheckoutSession,
+  StoredListing,
+  StoredMerchantKey,
+  StoredMeter,
+  StoredOrder,
+  StoredPaymentRequest,
+  StoredRecipient,
+  StoredSandboxWebhookMessage,
+  StoredSecurityEvent,
+  StoredTransaction,
+  StoredUser,
+  StoredWebhookDelivery,
+  StoredWebhookEndpoint,
+  WebAuthnChallengeRecord,
+} from '../../server/db';
+import { hashSha256 } from '../../server/security';
+
+interface MemorySession {
+  tokenHash: string;
+  userId: string;
+  expiresAt: number;
+  createdAt: number;
+}
+
+interface MemoryPinResetOtp {
+  user_id: string;
+  otp_hash: string;
+  otp_salt: string;
+  attempts: number;
+  expires_at: number;
+}
+
+interface MemoryPinResetToken {
+  tokenHash: string;
+  userId: string;
+  expiresAt: number;
+}
+
+interface MemoryIdempotencyRow {
+  cacheKey: string;
+  requestHash: string;
+  state: 'processing' | 'completed';
+  status: number;
+  bodyJson: string;
+  lockedUntil: number;
+  createdAt: number;
+  expiresAt: number;
+}
+
+function clone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+export class MemoryAnbarrDatabase {
+  private users = new Map<string, StoredUser>();
+  private transactions = new Map<string, StoredTransaction>();
+  private orders = new Map<string, StoredOrder>();
+  private listings = new Map<string, StoredListing>();
+  private paymentRequests = new Map<string, StoredPaymentRequest>();
+  private cards = new Map<string, StoredCard>();
+  private recipients = new Map<string, StoredRecipient>();
+  private meters = new Map<string, StoredMeter>();
+  private merchantKeys = new Map<string, StoredMerchantKey>();
+  private checkoutSessions = new Map<string, StoredCheckoutSession>();
+  private webhookEndpoints = new Map<string, StoredWebhookEndpoint>();
+  private webhookDeliveries = new Map<string, StoredWebhookDelivery>();
+  private sandboxInbox: StoredSandboxWebhookMessage[] = [];
+  private securityEvents: StoredSecurityEvent[] = [];
+  private sessions = new Map<string, MemorySession>();
+  private scaAuths = new Map<string, ScaAuthRecord>();
+  private webauthnChallenges = new Map<string, WebAuthnChallengeRecord>();
+  private pinResetOtps = new Map<string, MemoryPinResetOtp>();
+  private pinResetTokens = new Map<string, MemoryPinResetToken>();
+  private idempotency = new Map<string, MemoryIdempotencyRow>();
+
+  private txQueue: Promise<void> = Promise.resolve();
+  private inTransaction = false;
+
+  public asAnbarrDatabase(): AnbarrDatabase {
+    return this as unknown as AnbarrDatabase;
+  }
+
+  private captureSnapshot() {
+    return {
+      users: clone(Array.from(this.users.entries())),
+      transactions: clone(Array.from(this.transactions.entries())),
+      orders: clone(Array.from(this.orders.entries())),
+      listings: clone(Array.from(this.listings.entries())),
+      paymentRequests: clone(Array.from(this.paymentRequests.entries())),
+      cards: clone(Array.from(this.cards.entries())),
+      checkoutSessions: clone(Array.from(this.checkoutSessions.entries())),
+      scaAuths: clone(Array.from(this.scaAuths.entries())),
+      pinResetOtps: clone(Array.from(this.pinResetOtps.entries())),
+      pinResetTokens: clone(Array.from(this.pinResetTokens.entries())),
+      securityEvents: clone(this.securityEvents),
+    };
+  }
+
+  private restoreSnapshot(snap: ReturnType<MemoryAnbarrDatabase['captureSnapshot']>) {
+    this.users = new Map(snap.users);
+    this.transactions = new Map(snap.transactions);
+    this.orders = new Map(snap.orders);
+    this.listings = new Map(snap.listings);
+    this.paymentRequests = new Map(snap.paymentRequests);
+    this.cards = new Map(snap.cards);
+    this.checkoutSessions = new Map(snap.checkoutSessions);
+    this.scaAuths = new Map(snap.scaAuths);
+    this.pinResetOtps = new Map(snap.pinResetOtps);
+    this.pinResetTokens = new Map(snap.pinResetTokens);
+    this.securityEvents = snap.securityEvents;
+  }
+
+  public async runInTransaction<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.inTransaction) {
+      return fn();
+    }
+
+    let releaseLock!: () => void;
+    const prev = this.txQueue;
+    this.txQueue = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    await prev;
+
+    const snapshot = this.captureSnapshot();
+    this.inTransaction = true;
+    try {
+      return await fn();
+    } catch (err) {
+      this.restoreSnapshot(snapshot);
+      throw err;
+    } finally {
+      this.inTransaction = false;
+      releaseLock();
+    }
+  }
+
+  public async getUserById(id: string): Promise<StoredUser | null> {
+    const u = this.users.get(id);
+    return u ? clone(u) : null;
+  }
+
+  public async getUsersByIdsForUpdate(ids: string[]): Promise<Map<string, StoredUser>> {
+    const uniqueSortedIds = Array.from(new Set(ids)).sort();
+    const map = new Map<string, StoredUser>();
+    for (const id of uniqueSortedIds) {
+      const u = this.users.get(id);
+      if (u) map.set(id, clone(u));
+    }
+    return map;
+  }
+
+  public async getUserByUid(uid: string): Promise<StoredUser | null> {
+    for (const u of this.users.values()) {
+      if (u.uid === uid) return clone(u);
+    }
+    return null;
+  }
+
+  public async getUserByEmailOrHandle(identifier: string): Promise<StoredUser | null> {
+    const clean = identifier.trim().toLowerCase();
+    const cleanHandle = clean.replace(/^@+/, '');
+    for (const u of this.users.values()) {
+      if (u.email === clean || u.handle === cleanHandle) return clone(u);
+    }
+    return null;
+  }
+
+  public async findUserByHandleOrEmailExact(handle: string, email: string): Promise<StoredUser | null> {
+    for (const u of this.users.values()) {
+      if (u.handle === handle || u.email === email) return clone(u);
+    }
+    return null;
+  }
+
+  public async getUserByEmailExact(email: string): Promise<StoredUser | null> {
+    const clean = email.trim().toLowerCase();
+    if (!clean) return null;
+    for (const u of this.users.values()) {
+      if (u.email === clean) return clone(u);
+    }
+    return null;
+  }
+
+  public async getUserByPhone(phone: string): Promise<StoredUser | null> {
+    const digits = phone.replace(/\D/g, '');
+    if (digits.length < 7) return null;
+    for (const u of this.users.values()) {
+      if (u.phone.replace(/\D/g, '') === digits) return clone(u);
+    }
+    return null;
+  }
+
+  public async searchDirectoryUsers(excludeId: string, q: string): Promise<StoredUser[]> {
+    const lower = q.toLowerCase();
+    return Array.from(this.users.values())
+      .filter(
+        (u) =>
+          u.id !== excludeId &&
+          (!q || u.handle.toLowerCase().includes(lower) || u.name.toLowerCase().includes(lower)),
+      )
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, 20)
+      .map(clone);
+  }
+
+  public async insertUser(user: StoredUser): Promise<void> {
+    this.users.set(user.id, clone(user));
+  }
+
+  public async updateUser(user: StoredUser): Promise<void> {
+    if (!this.inTransaction) {
+      throw new Error('Financial user balance updates must execute inside an active database transaction.');
+    }
+    if (Math.round(user.balance * 100) < 0 || Math.round(user.reservedBalance * 100) < 0) {
+      throw new Error('Wallet balance and reserve cannot be negative.');
+    }
+    this.users.set(user.id, clone(user));
+  }
+
+  public async updateUserSecurityState(user: StoredUser): Promise<void> {
+    const current = this.users.get(user.id);
+    if (!current) return;
+    const updated = clone(user);
+    updated.balance = current.balance;
+    updated.reservedBalance = current.reservedBalance;
+    this.users.set(user.id, updated);
+  }
+
+  public async getUserDailyOutflow(userId: string): Promise<number> {
+    const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    let total = 0;
+    for (const tx of this.transactions.values()) {
+      if (
+        tx.userId === userId &&
+        tx.direction === 'debit' &&
+        tx.status !== 'refunded' &&
+        tx.createdAt >= sinceIso
+      ) {
+        total += tx.amount + tx.fee;
+      }
+    }
+    return Math.round(total * 100) / 100;
+  }
+
+  public async insertTransaction(tx: StoredTransaction): Promise<void> {
+    this.transactions.set(tx.id, clone(tx));
+  }
+
+  public async getUserTransactions(
+    userId: string,
+    opts: { limit?: number; offset?: number; q?: string; filter?: string } = {},
+  ): Promise<{ transactions: StoredTransaction[]; total: number; hasMore: boolean }> {
+    const limit = Math.min(50, Math.max(1, opts.limit ?? 15));
+    const offset = Math.max(0, opts.offset ?? 0);
+    const qLower = opts.q?.toLowerCase();
+
+    const filtered = Array.from(this.transactions.values())
+      .filter((tx) => {
+        if (tx.userId !== userId) return false;
+        if (opts.filter === 'credit' && tx.direction !== 'credit') return false;
+        if (opts.filter === 'debit' && tx.direction !== 'debit') return false;
+        if (
+          opts.filter === 'escrow' &&
+          tx.type !== 'escrow_hold' &&
+          tx.type !== 'escrow_release' &&
+          tx.type !== 'escrow_refund'
+        ) {
+          return false;
+        }
+        if (qLower) {
+          const hay = [tx.counterpartyName, tx.counterpartyHandle ?? '', tx.note, tx.id]
+            .join(' ')
+            .toLowerCase();
+          if (!hay.includes(qLower)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const slice = filtered.slice(offset, offset + limit).map(clone);
+    return {
+      transactions: slice,
+      total: filtered.length,
+      hasMore: offset + slice.length < filtered.length,
+    };
+  }
+
+  public async findTransactionForMerchant(
+    txOrOrderId: string,
+    merchantId: string,
+  ): Promise<StoredTransaction | null> {
+    for (const tx of this.transactions.values()) {
+      if (tx.userId === merchantId && (tx.id === txOrOrderId || tx.orderId === txOrOrderId)) {
+        return clone(tx);
+      }
+    }
+    return null;
+  }
+
+  public async updateEscrowHoldTxStatus(
+    orderId: string,
+    buyerId: string,
+    status: StoredTransaction['status'],
+  ): Promise<void> {
+    for (const tx of this.transactions.values()) {
+      if (tx.orderId === orderId && tx.userId === buyerId && tx.type === 'escrow_hold') {
+        tx.status = status;
+      }
+    }
+  }
+
+  public async insertOrder(order: StoredOrder): Promise<void> {
+    this.orders.set(order.id, clone(order));
+  }
+
+  public async getOrderById(id: string): Promise<StoredOrder | null> {
+    const o = this.orders.get(id);
+    return o ? clone(o) : null;
+  }
+
+  public async getUserOrders(userId: string): Promise<StoredOrder[]> {
+    return Array.from(this.orders.values())
+      .filter((o) => o.buyerId === userId || o.sellerId === userId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map(clone);
+  }
+
+  public async getUserEscrowHeldBalance(buyerId: string): Promise<number> {
+    let sum = 0;
+    for (const o of this.orders.values()) {
+      if (o.buyerId === buyerId && o.status === 'in_escrow') sum += o.totalAmount;
+    }
+    return Math.round(sum * 100) / 100;
+  }
+
+  public async updateOrderStatus(
+    id: string,
+    status: StoredOrder['status'],
+    updatedAt: string,
+  ): Promise<void> {
+    const o = this.orders.get(id);
+    if (o) {
+      o.status = status;
+      o.updatedAt = updatedAt;
+    }
+  }
+
+  public async getActiveListings(opts: {
+    limit: number;
+    offset: number;
+    q?: string;
+    category?: string;
+  }): Promise<{ listings: StoredListing[]; total: number; hasMore: boolean }> {
+    const qLower = opts.q?.toLowerCase();
+    const filtered = Array.from(this.listings.values())
+      .filter((l) => {
+        if (!l.active) return false;
+        if (opts.category && opts.category !== 'All' && l.category !== opts.category) return false;
+        if (qLower) {
+          const hay = [l.title, l.description, l.sellerName, l.sellerHandle]
+            .join(' ')
+            .toLowerCase();
+          if (!hay.includes(qLower)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const slice = filtered.slice(opts.offset, opts.offset + opts.limit).map(clone);
+    return {
+      listings: slice,
+      total: filtered.length,
+      hasMore: opts.offset + slice.length < filtered.length,
+    };
+  }
+
+  public async insertListing(listing: StoredListing): Promise<void> {
+    this.listings.set(listing.id, clone(listing));
+  }
+
+  public async getListingById(id: string): Promise<StoredListing | null> {
+    const l = this.listings.get(id);
+    return l ? clone(l) : null;
+  }
+
+  public async deactivateListing(id: string): Promise<void> {
+    const l = this.listings.get(id);
+    if (l) l.active = false;
+  }
+
+  public async getUserPaymentRequests(userId: string): Promise<StoredPaymentRequest[]> {
+    return Array.from(this.paymentRequests.values())
+      .filter((pr) => pr.creatorId === userId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map(clone);
+  }
+
+  public async getPaymentRequestByCode(code: string): Promise<StoredPaymentRequest | null> {
+    const pr = this.paymentRequests.get(code);
+    return pr ? clone(pr) : null;
+  }
+
+  public async insertPaymentRequest(pr: StoredPaymentRequest): Promise<void> {
+    this.paymentRequests.set(pr.code, clone(pr));
+  }
+
+  public async markPaymentRequestPaid(
+    code: string,
+    paidByHandle: string,
+    paidAt: string,
+  ): Promise<void> {
+    const pr = this.paymentRequests.get(code);
+    if (pr) {
+      pr.status = 'paid';
+      pr.paidByHandle = paidByHandle;
+      pr.paidAt = paidAt;
+    }
+  }
+
+  public async getUserCards(userId: string): Promise<StoredCard[]> {
+    return Array.from(this.cards.values())
+      .filter((c) => c.userId === userId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map(clone);
+  }
+
+  public async getCardByIdForUser(cardId: string, userId: string): Promise<StoredCard | null> {
+    const c = this.cards.get(cardId);
+    return c && c.userId === userId ? clone(c) : null;
+  }
+
+  public async insertCard(card: StoredCard): Promise<void> {
+    this.cards.set(card.id, clone(card));
+  }
+
+  public async updateCard(card: StoredCard): Promise<void> {
+    this.cards.set(card.id, clone(card));
+  }
+
+  public async getUserRecipients(ownerId: string): Promise<StoredRecipient[]> {
+    return Array.from(this.recipients.values())
+      .filter((r) => r.ownerId === ownerId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map(clone);
+  }
+
+  public async insertRecipient(rec: StoredRecipient): Promise<void> {
+    this.recipients.set(rec.id, clone(rec));
+  }
+
+  public async deleteRecipient(id: string, ownerId: string): Promise<boolean> {
+    const r = this.recipients.get(id);
+    if (!r || r.ownerId !== ownerId) return false;
+    return this.recipients.delete(id);
+  }
+
+  public async getUserMeters(ownerId: string): Promise<StoredMeter[]> {
+    return Array.from(this.meters.values())
+      .filter((m) => m.ownerId === ownerId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map(clone);
+  }
+
+  public async getMeterByIdForUser(id: string, ownerId: string): Promise<StoredMeter | null> {
+    const m = this.meters.get(id);
+    return m && m.ownerId === ownerId ? clone(m) : null;
+  }
+
+  public async insertMeter(m: StoredMeter): Promise<void> {
+    this.meters.set(m.id, clone(m));
+  }
+
+  public async deleteMeter(id: string, ownerId: string): Promise<boolean> {
+    const m = this.meters.get(id);
+    if (!m || m.ownerId !== ownerId) return false;
+    return this.meters.delete(id);
+  }
+
+  public async getActiveKeysForUser(ownerId: string): Promise<StoredMerchantKey[]> {
+    return Array.from(this.merchantKeys.values())
+      .filter((k) => k.ownerId === ownerId && k.active)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map(clone);
+  }
+
+  public async getAllActiveKeys(): Promise<StoredMerchantKey[]> {
+    return Array.from(this.merchantKeys.values())
+      .filter((k) => k.active)
+      .map(clone);
+  }
+
+  public async getKeyByIdForUser(id: string, ownerId: string): Promise<StoredMerchantKey | null> {
+    const k = this.merchantKeys.get(id);
+    return k && k.ownerId === ownerId && k.active ? clone(k) : null;
+  }
+
+  public async getKeyByPublicKey(
+    publicKey: string,
+    requireActive = false,
+  ): Promise<StoredMerchantKey | null> {
+    for (const k of this.merchantKeys.values()) {
+      if (k.publicKey === publicKey && (!requireActive || k.active)) return clone(k);
+    }
+    return null;
+  }
+
+  public async insertMerchantKey(k: StoredMerchantKey): Promise<void> {
+    this.merchantKeys.set(k.id, clone(k));
+  }
+
+  public async updateMerchantKey(k: StoredMerchantKey): Promise<void> {
+    this.merchantKeys.set(k.id, clone(k));
+  }
+
+  public async insertCheckoutSession(s: StoredCheckoutSession): Promise<void> {
+    this.checkoutSessions.set(s.id, clone(s));
+  }
+
+  public async updateCheckoutSession(s: StoredCheckoutSession): Promise<void> {
+    this.checkoutSessions.set(s.id, clone(s));
+  }
+
+  public async getCheckoutSessionById(id: string): Promise<StoredCheckoutSession | null> {
+    const s = this.checkoutSessions.get(id);
+    return s ? clone(s) : null;
+  }
+
+  public async findCheckoutSessionForMerchant(opts: {
+    merchantId: string;
+    sessionId?: string;
+    transactionId?: string;
+  }): Promise<StoredCheckoutSession | null> {
+    for (const s of this.checkoutSessions.values()) {
+      if (s.merchantId !== opts.merchantId) continue;
+      if (opts.sessionId && s.id === opts.sessionId) return clone(s);
+      if (opts.transactionId && s.transactionId === opts.transactionId) return clone(s);
+    }
+    return null;
+  }
+
+  public async listMerchantSessions(
+    merchantId: string,
+    opts: { status?: string; reference?: string; limit?: number; offset?: number } = {},
+  ) {
+    const limit = Math.min(100, Math.max(1, opts.limit ?? 30));
+    const offset = Math.max(0, opts.offset ?? 0);
+    const filtered = Array.from(this.checkoutSessions.values())
+      .filter((s) => {
+        if (s.merchantId !== merchantId) return false;
+        if (opts.status && s.status !== opts.status) return false;
+        if (opts.reference && s.reference !== opts.reference) return false;
+        return true;
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const slice = filtered.slice(offset, offset + limit).map(clone);
+    return {
+      sessions: slice,
+      total: filtered.length,
+      hasMore: offset + slice.length < filtered.length,
+    };
+  }
+
+  public async expireStaleMerchantSessions(merchantId: string): Promise<StoredCheckoutSession[]> {
+    const nowIso = new Date().toISOString();
+    const expired: StoredCheckoutSession[] = [];
+    for (const s of this.checkoutSessions.values()) {
+      if (s.merchantId === merchantId && s.status === 'open' && s.expiresAt < nowIso) {
+        s.status = 'expired';
+        expired.push(clone(s));
+      }
+    }
+    return expired;
+  }
+
+  public async getWebhooksForUser(ownerId: string): Promise<StoredWebhookEndpoint[]> {
+    return Array.from(this.webhookEndpoints.values())
+      .filter((w) => w.ownerId === ownerId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map(clone);
+  }
+
+  public async getWebhookById(id: string): Promise<StoredWebhookEndpoint | null> {
+    const w = this.webhookEndpoints.get(id);
+    return w ? clone(w) : null;
+  }
+
+  public async insertWebhookEndpoint(ep: StoredWebhookEndpoint): Promise<void> {
+    this.webhookEndpoints.set(ep.id, clone(ep));
+  }
+
+  public async updateWebhookEndpoint(ep: StoredWebhookEndpoint): Promise<void> {
+    this.webhookEndpoints.set(ep.id, clone(ep));
+  }
+
+  public async deleteWebhookEndpoint(
+    id: string,
+    ownerId: string,
+  ): Promise<StoredWebhookEndpoint | null> {
+    const w = this.webhookEndpoints.get(id);
+    if (!w || w.ownerId !== ownerId) return null;
+    this.webhookEndpoints.delete(id);
+    return clone(w);
+  }
+
+  public async insertDelivery(d: StoredWebhookDelivery): Promise<void> {
+    this.webhookDeliveries.set(d.id, clone(d));
+  }
+
+  public async updateDelivery(d: StoredWebhookDelivery): Promise<void> {
+    this.webhookDeliveries.set(d.id, clone(d));
+  }
+
+  public async getDeliveriesForUser(ownerId: string, limit = 40): Promise<StoredWebhookDelivery[]> {
+    return Array.from(this.webhookDeliveries.values())
+      .filter((d) => d.ownerId === ownerId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, limit)
+      .map(clone);
+  }
+
+  public async getDeliveryByIdForUser(
+    id: string,
+    ownerId: string,
+  ): Promise<StoredWebhookDelivery | null> {
+    const d = this.webhookDeliveries.get(id);
+    return d && d.ownerId === ownerId ? clone(d) : null;
+  }
+
+  public async claimDueWebhookDeliveries(limit = 10): Promise<StoredWebhookDelivery[]> {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const lockUntil = nowMs + 30_000;
+    const due = Array.from(this.webhookDeliveries.values())
+      .filter(
+        (d) =>
+          d.status === 'retrying' &&
+          d.nextRetryAt &&
+          d.nextRetryAt <= nowIso &&
+          d.attemptCount < d.maxAttempts &&
+          (!d.lockedUntil || d.lockedUntil < nowMs),
+      )
+      .sort((a, b) => (a.nextRetryAt || '').localeCompare(b.nextRetryAt || ''))
+      .slice(0, limit);
+
+    return due.map((d) => {
+      d.lockedUntil = lockUntil;
+      d.nextRetryAt = undefined;
+      return clone(d);
+    });
+  }
+
+  public async insertSandboxInboxMessage(msg: StoredSandboxWebhookMessage): Promise<void> {
+    this.sandboxInbox.push(clone(msg));
+  }
+
+  public async getSandboxInboxForUser(
+    ownerId: string,
+    limit = 25,
+  ): Promise<StoredSandboxWebhookMessage[]> {
+    return this.sandboxInbox
+      .filter((m) => m.ownerId === ownerId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, limit)
+      .map(clone);
+  }
+
+  public async insertSecurityEvent(ev: StoredSecurityEvent): Promise<void> {
+    this.securityEvents.push(clone(ev));
+  }
+
+  public async getSecurityEventsForUser(
+    userId: string,
+    limit = 30,
+  ): Promise<StoredSecurityEvent[]> {
+    return this.securityEvents
+      .filter((e) => e.userId === userId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, limit)
+      .map(clone);
+  }
+
+  public async saveSession(tokenHash: string, userId: string, expiresAt: number): Promise<void> {
+    const now = Date.now();
+    for (const [k, s] of this.sessions.entries()) {
+      if (s.expiresAt <= now) this.sessions.delete(k);
+    }
+    this.sessions.set(tokenHash, { tokenHash, userId, expiresAt, createdAt: now });
+    const userSessions = Array.from(this.sessions.values())
+      .filter((s) => s.userId === userId)
+      .sort((a, b) => b.createdAt - a.createdAt);
+    for (const extra of userSessions.slice(5)) {
+      this.sessions.delete(extra.tokenHash);
+    }
+  }
+
+  public async getSessionUserId(rawToken: string): Promise<string | null> {
+    const tokenHash = hashSha256(rawToken);
+    const s = this.sessions.get(tokenHash);
+    if (!s) return null;
+    if (Date.now() > s.expiresAt) {
+      this.sessions.delete(tokenHash);
+      return null;
+    }
+    return s.userId;
+  }
+
+  public async deleteSession(rawToken: string): Promise<void> {
+    this.sessions.delete(hashSha256(rawToken));
+  }
+
+  public async revokeAllUserSessions(userId: string): Promise<void> {
+    for (const [k, s] of this.sessions.entries()) {
+      if (s.userId === userId) this.sessions.delete(k);
+    }
+  }
+
+  public async saveScaAuthorization(tokenHash: string, record: ScaAuthRecord): Promise<void> {
+    const now = Date.now();
+    for (const [k, v] of this.scaAuths.entries()) {
+      if (v.expiresAt <= now) this.scaAuths.delete(k);
+    }
+    this.scaAuths.set(tokenHash, clone(record));
+  }
+
+  public async consumeScaAuthorization(rawToken: string): Promise<ScaAuthRecord | null> {
+    const tokenHash = hashSha256(rawToken);
+    const rec = this.scaAuths.get(tokenHash);
+    this.scaAuths.delete(tokenHash);
+    if (!rec || Date.now() > rec.expiresAt) return null;
+    return clone(rec);
+  }
+
+  public async saveWebAuthnChallenge(record: WebAuthnChallengeRecord): Promise<void> {
+    const now = Date.now();
+    for (const [k, v] of this.webauthnChallenges.entries()) {
+      if (v.expiresAt <= now) this.webauthnChallenges.delete(k);
+    }
+    this.webauthnChallenges.set(record.challengeId, clone(record));
+  }
+
+  public async consumeWebAuthnChallenge(
+    challengeId: string,
+  ): Promise<WebAuthnChallengeRecord | null> {
+    const rec = this.webauthnChallenges.get(challengeId);
+    this.webauthnChallenges.delete(challengeId);
+    if (!rec || Date.now() > rec.expiresAt) return null;
+    return clone(rec);
+  }
+
+  public async savePinResetOtp(
+    userId: string,
+    otpHash: string,
+    otpSalt: string,
+    expiresAt: number,
+  ): Promise<void> {
+    this.pinResetOtps.set(userId, {
+      user_id: userId,
+      otp_hash: otpHash,
+      otp_salt: otpSalt,
+      attempts: 0,
+      expires_at: expiresAt,
+    });
+  }
+
+  public async getPinResetOtp(userId: string): Promise<MemoryPinResetOtp | undefined> {
+    const otp = this.pinResetOtps.get(userId);
+    return otp ? clone(otp) : undefined;
+  }
+
+  public async incrementPinResetOtpAttempts(userId: string): Promise<void> {
+    const otp = this.pinResetOtps.get(userId);
+    if (otp) otp.attempts += 1;
+  }
+
+  public async deletePinResetOtp(userId: string): Promise<void> {
+    this.pinResetOtps.delete(userId);
+  }
+
+  public async savePinResetToken(
+    rawToken: string,
+    userId: string,
+    expiresAt: number,
+  ): Promise<void> {
+    const tokenHash = hashSha256(rawToken);
+    this.pinResetTokens.set(tokenHash, { tokenHash, userId, expiresAt });
+  }
+
+  public async consumePinResetToken(rawToken: string): Promise<{ userId: string } | null> {
+    const tokenHash = hashSha256(rawToken);
+    const row = this.pinResetTokens.get(tokenHash);
+    this.pinResetTokens.delete(tokenHash);
+    if (!row || Date.now() > row.expiresAt) return null;
+    return { userId: row.userId };
+  }
+
+  public async acquireIdempotencyLock(params: {
+    cacheKey: string;
+    requestHash: string;
+    lockTtlMs?: number;
+    ttlMs?: number;
+  }): Promise<IdempotencyAcquireResult> {
+    const now = Date.now();
+    const lockTtlMs = params.lockTtlMs ?? 60_000;
+    const ttlMs = params.ttlMs ?? 24 * 60 * 60 * 1000;
+
+    for (const [k, row] of this.idempotency.entries()) {
+      if (row.expiresAt <= now) this.idempotency.delete(k);
+    }
+
+    const existing = this.idempotency.get(params.cacheKey);
+    if (!existing) {
+      this.idempotency.set(params.cacheKey, {
+        cacheKey: params.cacheKey,
+        requestHash: params.requestHash,
+        state: 'processing',
+        status: 0,
+        bodyJson: '',
+        lockedUntil: now + lockTtlMs,
+        createdAt: now,
+        expiresAt: now + ttlMs,
+      });
+      return { outcome: 'acquired' };
+    }
+
+    if (existing.requestHash && existing.requestHash !== params.requestHash) {
+      return { outcome: 'mismatch' };
+    }
+
+    if (existing.state === 'completed') {
+      return {
+        outcome: 'replay',
+        status: existing.status,
+        body: existing.bodyJson ? JSON.parse(existing.bodyJson) : null,
+      };
+    }
+
+    if (existing.lockedUntil > now) {
+      return {
+        outcome: 'in_progress',
+        retryAfterSec: Math.max(1, Math.ceil((existing.lockedUntil - now) / 1000)),
+      };
+    }
+
+    existing.state = 'processing';
+    existing.status = 0;
+    existing.bodyJson = '';
+    existing.lockedUntil = now + lockTtlMs;
+    existing.expiresAt = now + ttlMs;
+    return { outcome: 'acquired' };
+  }
+
+  public async completeIdempotencyLock(
+    cacheKey: string,
+    status: number,
+    body: unknown,
+    ttlMs = 24 * 60 * 60 * 1000,
+  ): Promise<void> {
+    const existing = this.idempotency.get(cacheKey);
+    if (!existing) return;
+    existing.state = 'completed';
+    existing.status = status;
+    existing.bodyJson = JSON.stringify(body ?? null);
+    existing.lockedUntil = 0;
+    existing.expiresAt = Date.now() + ttlMs;
+  }
+
+  public async releaseIdempotencyLock(cacheKey: string): Promise<void> {
+    const existing = this.idempotency.get(cacheKey);
+    if (existing && existing.state === 'processing') {
+      this.idempotency.delete(cacheKey);
+    }
+  }
+}

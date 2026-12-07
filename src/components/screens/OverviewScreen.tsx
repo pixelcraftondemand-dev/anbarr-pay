@@ -1336,6 +1336,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
           <WalletActionModal
             type={modalType}
             availableBalance={user.balance}
+            user={user}
             onClose={() => setModalType(null)}
             onUpdated={(next, msg) => onSnapshotUpdate(next, msg)}
           />

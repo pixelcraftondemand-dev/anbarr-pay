@@ -22,13 +22,20 @@ import {
   type StoredWebhookEndpoint,
   type WebhookEndpointMode,
   type WebhookEventType,
-} from './server/db';
+} from './server/db.ts';
+import { createIdempotencyMiddleware } from './server/idempotency.ts';
+import {
+  KYC_TIER_LIMITS,
+  checkWalletBalanceCap,
+  validateKycAndEnforceDailyLimit,
+  validateKycUpgradeSubmission,
+} from './server/kyc.ts';
 import {
   dispatchExternalPayoutRail,
   dispatchPinResetOtp,
   generateUtilityToken,
   generateVirtualCardPanDetails,
-} from './server/rails';
+} from './server/rails.ts';
 import {
   createRateLimiter,
   hashPassword,
@@ -44,7 +51,15 @@ import {
   verifyPassword,
   verifySha256TimingSafe,
   verifyWebhookSignatureHeader,
-} from './server/security';
+} from './server/security.ts';
+import { getOrCreateFirebaseUser } from './src/db/users.ts';
+import { adminAuth } from './src/lib/firebase-admin.ts';
+
+const asyncHandler =
+  (fn: (req: Request, res: Response, next: NextFunction) => Promise<void> | void) =>
+  (req: Request, res: Response, next: NextFunction) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
@@ -68,23 +83,8 @@ const VALID_WEBHOOK_EVENTS: Set<WebhookEventType> = new Set([
 ]);
 const WEBHOOK_RETRY_DELAYS_MS = [5_000, 30_000, 120_000] as const;
 
-const KYC_LIMITS = {
-  standard: {
-    perTransactionMax: 2_500,
-    dailyOutflowMax: 5_000,
-    maxWalletBalance: 25_000,
-    maxVirtualCards: 2,
-  },
-  verified: {
-    perTransactionMax: 250_000,
-    dailyOutflowMax: 1_000_000,
-    maxWalletBalance: 5_000_000,
-    maxVirtualCards: 10,
-  },
-} as const;
-
 export interface AppServerOptions {
-  dbPath?: string;
+  db?: AnbarrDatabase;
   isProd?: boolean;
   attachVite?: boolean;
   disableWorker?: boolean;
@@ -311,12 +311,11 @@ export async function createServerApp(options: AppServerOptions = {}) {
   const IS_PROD = options.isProd ?? process.env.NODE_ENV === 'production';
   const SANDBOX_DEPOSITS_ALLOWED = !IS_PROD || process.env.ALLOW_SANDBOX_DEPOSITS === 'true';
 
-  const db = new AnbarrDatabase(options.dbPath);
-  if (!options.dbPath) {
-    db.migrateLegacyJsonIfEmpty(path.resolve(process.cwd(), '.data', 'anbarr-store.json'));
-  }
+  const db = options.db ?? new AnbarrDatabase();
 
   const app = express();
+  // Trust loopback & private reverse-proxy hops (Cloud Run / Nginx) so req.ip uses the rightmost untrusted client IP and cannot be trivially spoofed
+  app.set('trust proxy', ['loopback', 'linklocal', 'uniquelocal']);
   app.use(express.json({ limit: '100kb' }));
 
   app.use((_req, res, next) => {
@@ -336,7 +335,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.setHeader('Access-Control-Allow-Origin', reqOrigin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Idempotency-Key');
+      res.setHeader('Access-Control-Expose-Headers', 'Idempotency-Key, Idempotency-Replayed, Retry-After');
     }
     if (req.method === 'OPTIONS') {
       res.status(204).end();
@@ -345,30 +345,176 @@ export async function createServerApp(options: AppServerOptions = {}) {
     next();
   });
 
-  const authLimiter = createRateLimiter({
+  const globalApiLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    max: 300,
+    bucket: 'api:global',
+    skip: (req) => req.path === '/health',
+    message: 'Too many API requests from this IP. Please slow down and try again shortly.',
+  });
+  app.use('/api', globalApiLimiter);
+
+  const registerLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    bucket: 'auth:register',
+    message: 'Too many account registration attempts from this IP. Please wait before trying again.',
+  });
+  const unlockProfileLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 15,
+    bucket: 'auth:unlock-profile',
+    message: 'Too many profile lookup attempts from this IP. Wait a few minutes and try again.',
+  });
+  const loginLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 20,
+    bucket: 'auth:login',
+    message: 'Too many sign-in attempts from this IP. Wait a few minutes and try again.',
+  });
+  const pinLoginLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 20,
+    bucket: 'auth:login-pin',
+    message: 'Too many PIN sign-in attempts from this IP. Wait a few minutes and try again.',
+  });
+  const pinVerifyLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 25,
+    bucket: 'auth:pin-verify',
+    message: 'Too many PIN verification attempts from this IP. Wait a few minutes and try again.',
+  });
+  const scaLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 30,
-    message: 'Too many authentication attempts from this IP. Wait a few minutes and try again.',
+    bucket: 'auth:sca',
+    message: 'Too many security verification attempts from this IP. Wait a few minutes and try again.',
   });
-  const otpLimiter = createRateLimiter({
+  const biometricAuthLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
-    max: 8,
+    max: 25,
+    bucket: 'auth:biometric-login',
+    message: 'Too many biometric sign-in attempts from this IP. Try your PIN or wait a few minutes.',
+  });
+  const biometricEnrollLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 25,
+    bucket: 'auth:biometric-enroll',
+    message: 'Too many biometric enrollment attempts from this IP. Wait a few minutes and try again.',
+  });
+  const otpRequestLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 6,
+    bucket: 'auth:otp-request',
     message: 'Too many verification code requests. Please wait before trying again.',
+  });
+  const otpVerifyLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    bucket: 'auth:otp-verify',
+    message: 'Too many verification code attempts. Please wait before trying again.',
+  });
+  const publicLookupLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 30,
+    bucket: 'public:lookup',
+    message: 'Too many lookup requests from this IP. Wait a moment and try again.',
+  });
+  const directoryLimiter = createRateLimiter({
+    windowMs: 5 * 60 * 1000,
+    max: 60,
+    bucket: 'api:directory',
+    message: 'Too many directory searches. Slow down and try again.',
+  });
+  const gatewaySessionCreateLimiter = createRateLimiter({
+    windowMs: 5 * 60 * 1000,
+    max: 60,
+    bucket: 'gateway:session-create',
+    message: 'Too many checkout session requests from this IP. Please retry shortly.',
+  });
+  const walletSensitiveLimiter = createRateLimiter({
+    windowMs: 5 * 60 * 1000,
+    max: 40,
+    bucket: 'wallet:sensitive',
+    message: 'Too many high-risk wallet requests from this IP. Please wait a moment.',
+  });
+  const inboundWebhookLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    max: 120,
+    bucket: 'webhooks:inbound',
+    message: 'Inbound webhook rate limit exceeded.',
   });
   const apiV1Limiter = createRateLimiter({
     windowMs: 60 * 1000,
     max: 120,
+    bucket: 'api:v1',
     message: 'API rate limit exceeded. Slow down requests and retry with Idempotency-Key.',
   });
 
-  function recordSecurityEvent(
+  const idemp = (scope: string, required = false) =>
+    createIdempotencyMiddleware(db, { scope, required });
+
+  function requireInboundRailSignature(req: Request, res: Response, next: NextFunction): void {
+    const secret = process.env.PAYOUT_RAIL_SECRET?.trim();
+    if (!secret) {
+      res.status(503).json({ error: 'Inbound funding verification secret is not configured.' });
+      return;
+    }
+    const sigHeader = sanitizeText(req.headers['x-anbarr-rail-signature'], 128);
+    const rawBody = JSON.stringify(req.body ?? {});
+    const expected = crypto.createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex');
+    const a = Buffer.from(sigHeader, 'hex');
+    const b = Buffer.from(expected, 'hex');
+    if (a.length === 0 || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      res.status(401).json({ error: 'Invalid funding webhook signature.' });
+      return;
+    }
+    next();
+  }
+
+  const inboundFundingIdempotency = createIdempotencyMiddleware(db, {
+    scope: 'inbound:funding',
+    required: true,
+    resolveActor: () => 'rail',
+  });
+
+  const gatewayCreateIdempotency = createIdempotencyMiddleware(db, {
+    scope: 'gateway:session:create',
+    resolveActor: async (req) => {
+      const authHeader = req.headers.authorization;
+      const bearerToken = authHeader?.startsWith('Bearer ')
+        ? authHeader.slice('Bearer '.length).trim()
+        : '';
+      if (bearerToken.startsWith('sk_anbarr_')) {
+        const allKeys = await db.getAllActiveKeys();
+        const key = allKeys.find((k) => verifySha256TimingSafe(bearerToken, k.secretKeyHash));
+        return key ? `merchant:${key.ownerId}` : null;
+      }
+      const publicKeyInput = sanitizeText(req.body?.publicKey, 80);
+      if (publicKeyInput) {
+        const found = await db.getKeyByPublicKey(publicKeyInput, true);
+        if (!found) return null;
+        const sessionUser = await getSessionUser(req);
+        const isKeyOwner = Boolean(sessionUser && sessionUser.id === found.ownerId);
+        const rawParentOrigin = sanitizeText(req.body?.parentOrigin, 160);
+        const reqOrigin = req.get('origin') || rawParentOrigin;
+        if (!isKeyOwner && !isOriginAllowed(reqOrigin, found.allowedOrigins)) {
+          return null;
+        }
+        return `pub:${found.ownerId}:${found.id}`;
+      }
+      return null;
+    },
+  });
+
+  async function recordSecurityEvent(
     userId: string,
     eventType: StoredSecurityEvent['eventType'],
     method: StoredSecurityEvent['method'],
     outcome: StoredSecurityEvent['outcome'],
     detail: string,
-  ): void {
-    db.insertSecurityEvent({
+  ): Promise<void> {
+    await db.insertSecurityEvent({
       id: newId('SEC'),
       userId,
       eventType,
@@ -379,62 +525,79 @@ export async function createServerApp(options: AppServerOptions = {}) {
     });
   }
 
-  function createSession(userId: string): string {
+  async function createSession(userId: string): Promise<string> {
     const rawToken = crypto.randomBytes(32).toString('hex');
-    db.saveSession(hashSha256(rawToken), userId, Date.now() + SESSION_TTL_MS);
+    await db.saveSession(hashSha256(rawToken), userId, Date.now() + SESSION_TTL_MS);
     return rawToken;
   }
 
-  function getSessionUser(req: Request): StoredUser | null {
+  async function getSessionUser(req: Request): Promise<StoredUser | null> {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
     const token = authHeader.slice('Bearer '.length).trim();
     if (!token || token.startsWith('sk_anbarr_')) return null;
-    const userId = db.getSessionUserId(token);
-    if (!userId) return null;
-    return db.getUserById(userId);
+
+    const userId = await db.getSessionUserId(token);
+    if (userId) {
+      return await db.getUserById(userId);
+    }
+
+    // Fallback: verify Firebase ID token JWT if provided directly
+    if (token.split('.').length === 3) {
+      try {
+        const decoded = await adminAuth.verifyIdToken(token);
+        if (decoded?.uid) {
+          return await db.getUserByUid(decoded.uid);
+        }
+      } catch {
+        return null;
+      }
+    }
+    return null;
   }
 
-  function requireAuth(req: Request, res: Response, next: NextFunction): void {
-    const user = getSessionUser(req);
+  const requireAuth = asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
+    const user = await getSessionUser(req);
     if (!user) {
       res.status(401).json({ error: 'Authentication required. Please sign in.' });
       return;
     }
     res.locals.user = user;
     next();
-  }
+  });
 
-  function requireSecretApiKey(req: Request, res: Response, next: NextFunction): void {
+  const requireSecretApiKey = asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
     const authHeader = req.headers.authorization;
     const token = authHeader?.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '';
     if (!token || !token.startsWith('sk_anbarr_')) {
       res.status(401).json({ error: 'Valid secret API key (Authorization: Bearer sk_anbarr_...) required.' });
       return;
     }
-    const activeKeys = db.getAllActiveKeys();
+    const activeKeys = await db.getAllActiveKeys();
     const key = activeKeys.find((k) => verifySha256TimingSafe(token, k.secretKeyHash));
     if (!key) {
       res.status(401).json({ error: 'Invalid or revoked secret API key.' });
       return;
     }
-    const merchant = db.getUserById(key.ownerId);
+    const merchant = await db.getUserById(key.ownerId);
     if (!merchant) {
       res.status(401).json({ error: 'Merchant account unavailable.' });
       return;
     }
     key.lastUsedAt = new Date().toISOString();
-    db.updateMerchantKey(key);
+    await db.updateMerchantKey(key);
     res.locals.merchantKey = key;
     res.locals.merchantUser = merchant;
     next();
-  }
+  });
 
-  function toPublicProfile(user: StoredUser) {
-    const escrowHeldBalance = db.getUserEscrowHeldBalance(user.id);
+  async function toPublicProfile(user: StoredUser) {
+    const [escrowHeldBalance, dailyOutflowUsed] = await Promise.all([
+      db.getUserEscrowHeldBalance(user.id),
+      db.getUserDailyOutflow(user.id),
+    ]);
     const tier = user.kycTier || 'standard';
-    const baseLimits = KYC_LIMITS[tier];
-    const dailyOutflowUsed = db.getUserDailyOutflow(user.id);
+    const baseLimits = KYC_TIER_LIMITS[tier];
     return {
       id: user.id,
       name: user.name,
@@ -468,40 +631,44 @@ export async function createServerApp(options: AppServerOptions = {}) {
     };
   }
 
-  function buildSnapshot(user: StoredUser) {
-    const freshUser = db.getUserById(user.id) ?? user;
-    const txPage = db.getUserTransactions(freshUser.id, { limit: 15, offset: 0 });
+  async function buildSnapshot(user: StoredUser) {
+    const freshUser = (await db.getUserById(user.id)) ?? user;
+    const [
+      publicUser,
+      txPage,
+      ordersList,
+      paymentRequestsList,
+      cardsList,
+      recipientsList,
+      metersList,
+    ] = await Promise.all([
+      toPublicProfile(freshUser),
+      db.getUserTransactions(freshUser.id, { limit: 15, offset: 0 }),
+      db.getUserOrders(freshUser.id),
+      db.getUserPaymentRequests(freshUser.id),
+      db.getUserCards(freshUser.id),
+      db.getUserRecipients(freshUser.id),
+      db.getUserMeters(freshUser.id),
+    ]);
     return {
-      user: toPublicProfile(freshUser),
+      user: publicUser,
       transactions: txPage.transactions,
       totalTransactions: txPage.total,
-      orders: db.getUserOrders(freshUser.id),
-      paymentRequests: db.getUserPaymentRequests(freshUser.id),
-      cards: db.getUserCards(freshUser.id).map(toPublicCard),
-      recipients: db.getUserRecipients(freshUser.id),
-      meters: db.getUserMeters(freshUser.id),
+      orders: ordersList,
+      paymentRequests: paymentRequestsList,
+      cards: cardsList.map(toPublicCard),
+      recipients: recipientsList,
+      meters: metersList,
     };
   }
 
-  function checkOutflowLimits(
+  async function checkOutflowLimits(
     user: StoredUser,
     totalOutflowAmount: number,
-  ): { ok: true } | { ok: false; error: string } {
-    const tier = user.kycTier || 'standard';
-    const limits = KYC_LIMITS[tier];
-    if (toMinor(totalOutflowAmount) > toMinor(limits.perTransactionMax)) {
-      return {
-        ok: false,
-        error: `${tier === 'standard' ? 'Standard tier' : 'Account'} limit is SLE ${limits.perTransactionMax.toLocaleString()} per transaction. Verify NIN/ID to raise limits.`,
-      };
-    }
-    const usedToday = db.getUserDailyOutflow(user.id);
-    if (toMinor(usedToday + totalOutflowAmount) > toMinor(limits.dailyOutflowMax)) {
-      const remaining = Math.max(0, fromMinor(toMinor(limits.dailyOutflowMax) - toMinor(usedToday)));
-      return {
-        ok: false,
-        error: `Daily limit of SLE ${limits.dailyOutflowMax.toLocaleString()} exceeded (SLE ${remaining.toFixed(2)} left today). Verify NIN/ID for higher limits.`,
-      };
+  ): Promise<{ ok: true } | { ok: false; error: string }> {
+    const res = await validateKycAndEnforceDailyLimit(db, user, totalOutflowAmount);
+    if (res.ok === false) {
+      return { ok: false, error: res.error };
     }
     return { ok: true };
   }
@@ -510,21 +677,17 @@ export async function createServerApp(options: AppServerOptions = {}) {
     user: StoredUser,
     incomingAmount: number,
   ): { ok: true } | { ok: false; error: string } {
-    const tier = user.kycTier || 'standard';
-    const limits = KYC_LIMITS[tier];
-    if (toMinor(user.balance + incomingAmount) > toMinor(limits.maxWalletBalance)) {
-      return {
-        ok: false,
-        error: `Wallet balance cap for ${tier} accounts is SLE ${limits.maxWalletBalance.toLocaleString()}. Verify NIN/ID to raise limits.`,
-      };
+    const res = checkWalletBalanceCap(user, incomingAmount);
+    if (res.ok === false) {
+      return { ok: false, error: res.error };
     }
     return { ok: true };
   }
 
-  function verifyUserPinWithLockout(
+  async function verifyUserPinWithLockout(
     user: StoredUser,
     pin: string,
-  ): { ok: true } | { ok: false; status: number; error: string } {
+  ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
     if (!user.pinHash || !user.pinSalt) {
       return { ok: false, status: 400, error: 'PIN is not set on this account.' };
     }
@@ -556,7 +719,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       user.totalFailedPinAttempts = 0;
       user.pinLockedUntil = undefined;
       user.pinLockoutTier = 0;
-      db.updateUser(user);
+      await db.updateUserSecurityState(user);
       return { ok: true };
     }
 
@@ -565,8 +728,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
     if (user.totalFailedPinAttempts >= MAX_TOTAL_PIN_ATTEMPTS) {
       user.pinLockedUntil = undefined;
-      recordSecurityEvent(user.id, 'pin_locked', 'pin', 'blocked', 'Account locked after 10 wrong PIN attempts');
-      db.updateUser(user);
+      await recordSecurityEvent(user.id, 'pin_locked', 'pin', 'blocked', 'Account locked after 10 wrong PIN attempts');
+      await db.updateUserSecurityState(user);
       return {
         ok: false,
         status: 423,
@@ -580,21 +743,21 @@ export async function createServerApp(options: AppServerOptions = {}) {
       user.pinLockedUntil = now + lockMs;
       user.pinLockoutTier = tier + 1;
       user.failedPinAttempts = 0;
-      recordSecurityEvent(
+      await recordSecurityEvent(
         user.id,
         'pin_locked',
         'pin',
         'blocked',
         `PIN temporarily locked for ${Math.round(lockMs / 1000)}s after repeated failures`,
       );
-      db.updateUser(user);
+      await db.updateUserSecurityState(user);
       const secs = Math.ceil(lockMs / 1000);
       return { ok: false, status: 423, error: `Too many failed attempts. Try again in ${secs}s.` };
     }
 
     const attemptsLeft = MAX_PIN_ATTEMPTS_PER_ROUND - user.failedPinAttempts;
-    recordSecurityEvent(user.id, 'login_failed', 'pin', 'failure', `Incorrect PIN entered (${attemptsLeft} attempts left)`);
-    db.updateUser(user);
+    await recordSecurityEvent(user.id, 'login_failed', 'pin', 'failure', `Incorrect PIN entered (${attemptsLeft} attempts left)`);
+    await db.updateUserSecurityState(user);
     return {
       ok: false,
       status: 401,
@@ -602,7 +765,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     };
   }
 
-  function verifyBiometricAssertionForUser(
+  async function verifyBiometricAssertionForUser(
     user: StoredUser,
     payload: {
       challengeId: string;
@@ -611,8 +774,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
       authenticatorData: string;
       signature: string;
     },
-  ): { ok: true } | { ok: false; error: string } {
-    const record = db.consumeWebAuthnChallenge(payload.challengeId);
+  ): Promise<{ ok: true } | { ok: false; error: string }> {
+    const record = await db.consumeWebAuthnChallenge(payload.challengeId);
     if (!record || record.type !== 'login' || record.userId !== user.id) {
       return { ok: false, error: 'Biometric challenge expired or mismatched. Try again.' };
     }
@@ -660,24 +823,24 @@ export async function createServerApp(options: AppServerOptions = {}) {
       }
 
       cred.counter = nextCounter;
-      db.updateUser(user);
+      await db.updateUserSecurityState(user);
       return { ok: true };
     } catch {
       return { ok: false, error: 'Unable to parse biometric assertion.' };
     }
   }
 
-  function consumeAndVerifySca(
+  async function consumeAndVerifySca(
     userId: string,
     rawToken: string,
     expectedAction: string,
     expectedTarget: string,
     expectedAmountMinor: number,
-  ): { ok: true; method: 'pin' | 'biometric' } | { ok: false; error: string } {
+  ): Promise<{ ok: true; method: 'pin' | 'biometric' } | { ok: false; error: string }> {
     if (!rawToken) {
       return { ok: false, error: 'Strong Customer Authentication (PIN or fingerprint) is required.' };
     }
-    const rec = db.consumeScaAuthorization(rawToken);
+    const rec = await db.consumeScaAuthorization(rawToken);
     if (
       !rec ||
       rec.userId !== userId ||
@@ -685,7 +848,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       rec.target !== expectedTarget ||
       rec.amountMinor !== expectedAmountMinor
     ) {
-      recordSecurityEvent(
+      await recordSecurityEvent(
         userId,
         'login_failed',
         'system',
@@ -698,19 +861,20 @@ export async function createServerApp(options: AppServerOptions = {}) {
   }
 
   async function executeWebhookDeliveryAttempt(delivery: StoredWebhookDelivery): Promise<void> {
-    const endpoint = delivery.endpointId === 'KEY-WEBHOOK' ? null : db.getWebhookById(delivery.endpointId);
+    const endpoint = delivery.endpointId === 'KEY-WEBHOOK' ? null : await db.getWebhookById(delivery.endpointId);
     if (delivery.endpointId !== 'KEY-WEBHOOK' && !endpoint) {
       delivery.status = 'failed';
       delivery.errorMessage = 'Webhook endpoint was deleted.';
       delivery.nextRetryAt = undefined;
       delivery.lockedUntil = undefined;
-      db.updateDelivery(delivery);
+      await db.updateDelivery(delivery);
       return;
     }
 
+    const activeKeys = endpoint ? [] : await db.getActiveKeysForUser(delivery.ownerId);
     const secret =
       endpoint?.secret ||
-      db.getActiveKeysForUser(delivery.ownerId).find((k) => k.webhookUrl === delivery.endpointUrl)?.webhookSecret ||
+      activeKeys.find((k) => k.webhookUrl === delivery.endpointUrl)?.webhookSecret ||
       '';
 
     if (!secret) {
@@ -718,7 +882,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       delivery.errorMessage = 'Webhook signing secret unavailable.';
       delivery.nextRetryAt = undefined;
       delivery.lockedUntil = undefined;
-      db.updateDelivery(delivery);
+      await db.updateDelivery(delivery);
       return;
     }
 
@@ -729,7 +893,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
     if (endpoint?.mode === 'sandbox_inbox' || delivery.endpointUrl === 'sandbox://inbox') {
       const sigValid = verifyWebhookSignatureHeader(delivery.payloadJson, signatureHeader, secret);
-      db.insertSandboxInboxMessage({
+      await db.insertSandboxInboxMessage({
         id: newId('INB'),
         ownerId: delivery.ownerId,
         eventId: delivery.eventId,
@@ -750,9 +914,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
       if (endpoint) {
         endpoint.lastStatus = 200;
         endpoint.lastDeliveryAt = delivery.deliveredAt;
-        db.updateWebhookEndpoint(endpoint);
+        await db.updateWebhookEndpoint(endpoint);
       }
-      db.updateDelivery(delivery);
+      await db.updateDelivery(delivery);
       return;
     }
 
@@ -778,7 +942,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       if (endpoint) {
         endpoint.lastStatus = response.status;
         endpoint.lastDeliveryAt = new Date().toISOString();
-        db.updateWebhookEndpoint(endpoint);
+        await db.updateWebhookEndpoint(endpoint);
       }
 
       if (response.status >= 200 && response.status < 300) {
@@ -786,7 +950,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         delivery.errorMessage = undefined;
         delivery.nextRetryAt = undefined;
         delivery.deliveredAt = new Date().toISOString();
-        db.updateDelivery(delivery);
+        await db.updateDelivery(delivery);
         return;
       }
 
@@ -806,16 +970,16 @@ export async function createServerApp(options: AppServerOptions = {}) {
       delivery.status = 'failed';
       delivery.nextRetryAt = undefined;
     }
-    db.updateDelivery(delivery);
+    await db.updateDelivery(delivery);
   }
 
-  function dispatchMerchantWebhookEvent(
+  async function dispatchMerchantWebhookEvent(
     ownerId: string,
     eventType: WebhookEventType,
     data: Record<string, unknown>,
     sessionId?: string,
     specificEndpointId?: string,
-  ): StoredWebhookDelivery[] {
+  ): Promise<StoredWebhookDelivery[]> {
     const createdAt = new Date().toISOString();
     const eventId = newId('EVT');
     const payloadJson = JSON.stringify({
@@ -825,13 +989,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
       data,
     });
 
-    const endpoints = db.getWebhooksForUser(ownerId).filter(
+    const allEndpoints = await db.getWebhooksForUser(ownerId);
+    const endpoints = allEndpoints.filter(
       (ep) => ep.active && (!specificEndpointId ? ep.events.includes(eventType) : ep.id === specificEndpointId),
     );
 
     const extraUrls = new Set<string>();
     if (!specificEndpointId) {
-      for (const k of db.getActiveKeysForUser(ownerId)) {
+      for (const k of await db.getActiveKeysForUser(ownerId)) {
         if (k.webhookUrl && !endpoints.some((ep) => ep.url === k.webhookUrl)) {
           extraUrls.add(k.webhookUrl);
         }
@@ -854,7 +1019,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         payloadJson,
         createdAt,
       };
-      db.insertDelivery(d);
+      await db.insertDelivery(d);
       deliveries.push(d);
     }
 
@@ -873,17 +1038,19 @@ export async function createServerApp(options: AppServerOptions = {}) {
         payloadJson,
         createdAt,
       };
-      db.insertDelivery(d);
+      await db.insertDelivery(d);
       deliveries.push(d);
     }
 
     for (const d of deliveries) {
-      void executeWebhookDeliveryAttempt(d);
+      void executeWebhookDeliveryAttempt(d).catch((e) =>
+        console.error('Webhook delivery attempt error:', e),
+      );
     }
     return deliveries;
   }
 
-  function createCheckoutSessionRecord(params: {
+  async function createCheckoutSessionRecord(params: {
     merchant: StoredUser;
     key: StoredMerchantKey;
     amount: number;
@@ -895,7 +1062,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     cancelUrl?: string;
     parentOrigin?: string;
     expiresInMinutes?: number;
-  }): StoredCheckoutSession {
+  }): Promise<StoredCheckoutSession> {
     const now = Date.now();
     const ttlMinutes = Math.min(Math.max(params.expiresInMinutes ?? 15, 5), 1440);
     const sessionRecord: StoredCheckoutSession = {
@@ -919,8 +1086,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
       createdAt: new Date(now).toISOString(),
       expiresAt: new Date(now + ttlMinutes * 60 * 1000).toISOString(),
     };
-    db.insertCheckoutSession(sessionRecord);
-    dispatchMerchantWebhookEvent(
+    await db.insertCheckoutSession(sessionRecord);
+    await dispatchMerchantWebhookEvent(
       params.merchant.id,
       'checkout.session.created',
       {
@@ -939,16 +1106,17 @@ export async function createServerApp(options: AppServerOptions = {}) {
     return sessionRecord;
   }
 
-  function executeGatewayRefund(
+  async function executeGatewayRefund(
     sessionId: string,
     merchantId: string,
     requestedAmount?: number | null,
     reason?: string,
-  ):
+  ): Promise<
     | { ok: true; refundAmount: number; merchantTx: StoredTransaction; session: StoredCheckoutSession; merchant: StoredUser }
-    | { ok: false; status: number; error: string } {
-    const res = db.runInTransaction(() => {
-      const sessionRecord = db.getCheckoutSessionById(sessionId);
+    | { ok: false; status: number; error: string }
+  > {
+    const res = await db.runInTransaction(async () => {
+      const sessionRecord = await db.getCheckoutSessionById(sessionId, { forUpdate: true });
       if (!sessionRecord || sessionRecord.merchantId !== merchantId) {
         return { ok: false as const, status: 404, error: 'Checkout session not found.' };
       }
@@ -971,8 +1139,10 @@ export async function createServerApp(options: AppServerOptions = {}) {
         };
       }
 
-      const merchant = db.getUserById(merchantId);
-      const payer = sessionRecord.payerId ? db.getUserById(sessionRecord.payerId) : null;
+      const lockIds = sessionRecord.payerId ? [merchantId, sessionRecord.payerId] : [merchantId];
+      const lockedUsers = await db.getUsersByIdsForUpdate(lockIds);
+      const merchant = lockedUsers.get(merchantId);
+      const payer = sessionRecord.payerId ? lockedUsers.get(sessionRecord.payerId) : null;
       if (!merchant || !payer) {
         return { ok: false as const, status: 404, error: 'Merchant or original payer wallet unavailable.' };
       }
@@ -1040,12 +1210,12 @@ export async function createServerApp(options: AppServerOptions = {}) {
       }
       sessionRecord.refundedAt = nowIso;
 
-      db.updateUser(merchant);
-      db.updateUser(payer);
-      db.updateCheckoutSession(sessionRecord);
-      db.insertTransaction(merchantTx);
-      db.insertTransaction(payerTx);
-      recordSecurityEvent(
+      await db.updateUser(merchant);
+      await db.updateUser(payer);
+      await db.updateCheckoutSession(sessionRecord);
+      await db.insertTransaction(merchantTx);
+      await db.insertTransaction(payerTx);
+      await recordSecurityEvent(
         merchant.id,
         'gateway_refund',
         'gateway',
@@ -1067,7 +1237,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
     if (res.ok === false) return res;
 
-    dispatchMerchantWebhookEvent(
+    await dispatchMerchantWebhookEvent(
       merchantId,
       'payment.refunded',
       {
@@ -1099,7 +1269,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     res.json({ ok: true });
   });
 
-  app.post('/api/auth/register', authLimiter, (req, res) => {
+  app.post('/api/auth/register', registerLimiter, asyncHandler(async (req, res) => {
     const name = sanitizeText(req.body?.name, 80);
     const handle = normalizeHandle(req.body?.handle);
     const email = sanitizeText(req.body?.email, 120).toLowerCase();
@@ -1124,7 +1294,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
 
-    const existing = db.findUserByHandleOrEmailExact(handle, email);
+    const existing = await db.findUserByHandleOrEmailExact(handle, email);
     if (existing) {
       res.status(409).json({
         error:
@@ -1156,13 +1326,304 @@ export async function createServerApp(options: AppServerOptions = {}) {
       createdAt: new Date().toISOString(),
     };
 
-    db.insertUser(user);
-    recordSecurityEvent(user.id, 'login_success', 'password', 'success', 'Account created and initial session issued');
-    const token = createSession(user.id);
-    res.status(201).json({ token, snapshot: buildSnapshot(user) });
-  });
+    await db.insertUser(user);
+    await recordSecurityEvent(user.id, 'login_success', 'password', 'success', 'Account created and initial session issued');
+    const token = await createSession(user.id);
+    res.status(201).json({ token, snapshot: await buildSnapshot(user) });
+  }));
 
-  app.post('/api/auth/login', authLimiter, (req, res) => {
+  function parseAuthContact(raw: unknown): {
+    channel: 'email' | 'phone';
+    normalized: string;
+    masked: string;
+  } | null {
+    const clean = sanitizeText(raw, 120);
+    if (!clean) return null;
+    if (clean.includes('@')) {
+      const email = clean.toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
+      return {
+        channel: 'email',
+        normalized: email,
+        masked: email.replace(/(^.).+(@.+)$/, '$1***$2'),
+      };
+    }
+    if (!/^[+\d\s().-]{7,24}$/.test(clean)) return null;
+    const digits = clean.replace(/\D/g, '');
+    if (digits.length < 7 || digits.length > 15) return null;
+    const normalized = `+${digits}`;
+    return {
+      channel: 'phone',
+      normalized,
+      masked: normalized.replace(/.(?=.{4})/g, '*'),
+    };
+  }
+
+  app.post('/api/auth/otp/start', otpRequestLimiter, asyncHandler(async (req, res) => {
+    const contact = parseAuthContact(req.body?.contact);
+    if (!contact) {
+      res.status(400).json({ error: 'Enter a valid mobile phone number or email address.' });
+      return;
+    }
+
+    const existingUser =
+      contact.channel === 'email'
+        ? await db.getUserByEmailExact(contact.normalized)
+        : await db.getUserByPhone(contact.normalized);
+
+    const code = String(crypto.randomInt(100_000, 999_999));
+    const otpSalt = crypto.randomBytes(16).toString('hex');
+    const otpHash = hashPassword(code, otpSalt);
+    const otpKey = `ONB:${contact.channel}:${contact.normalized}`;
+    await db.savePinResetOtp(otpKey, otpHash, otpSalt, Date.now() + 10 * 60 * 1000);
+
+    const dispatch = await dispatchPinResetOtp({
+      channel: contact.channel,
+      destination: contact.normalized,
+      code,
+      userName: existingUser?.name || 'Anbarr Pay Customer',
+      isProd: IS_PROD,
+    });
+
+    if (dispatch.ok === false) {
+      await db.deletePinResetOtp(otpKey);
+      res.json({
+        ok: false,
+        otpAvailable: false,
+        fallbackToPassword: true,
+        channel: contact.channel,
+        contact: contact.normalized,
+        destinationMasked: contact.masked,
+        message: dispatch.error,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      otpAvailable: true,
+      channel: contact.channel,
+      contact: contact.normalized,
+      destinationMasked: contact.masked,
+      ...(dispatch.sandboxCode && !IS_PROD ? { sandboxCode: dispatch.sandboxCode } : {}),
+    });
+  }));
+
+  app.post('/api/auth/otp/verify', otpVerifyLimiter, asyncHandler(async (req, res) => {
+    const contact = parseAuthContact(req.body?.contact);
+    const code = sanitizeText(req.body?.code, 12);
+    if (!contact || !/^\d{6}$/.test(code)) {
+      res.status(400).json({ error: 'Enter the 6-digit verification code.' });
+      return;
+    }
+
+    const otpKey = `ONB:${contact.channel}:${contact.normalized}`;
+    const record = await db.getPinResetOtp(otpKey);
+    if (!record || Date.now() > Number(record.expires_at)) {
+      await db.deletePinResetOtp(otpKey);
+      res.status(400).json({ error: 'Verification code expired. Request a new code.' });
+      return;
+    }
+    if (Number(record.attempts) >= 5) {
+      await db.deletePinResetOtp(otpKey);
+      res.status(429).json({ error: 'Too many invalid codes. Request a new code.' });
+      return;
+    }
+    if (!verifyPassword(code, record.otp_salt, record.otp_hash)) {
+      await db.incrementPinResetOtpAttempts(otpKey);
+      res.status(401).json({ error: 'Incorrect verification code. Try again.' });
+      return;
+    }
+
+    await db.deletePinResetOtp(otpKey);
+
+    const existingUser =
+      contact.channel === 'email'
+        ? await db.getUserByEmailExact(contact.normalized)
+        : await db.getUserByPhone(contact.normalized);
+
+    if (existingUser) {
+      existingUser.failedPinAttempts = 0;
+      existingUser.totalFailedPinAttempts = 0;
+      existingUser.pinLockedUntil = undefined;
+      existingUser.pinLockoutTier = 0;
+      await db.updateUserSecurityState(existingUser);
+      await recordSecurityEvent(
+        existingUser.id,
+        'login_success',
+        contact.channel === 'email' ? 'password' : 'system',
+        'success',
+        `Signed in via verified ${contact.channel} code`,
+      );
+      const token = await createSession(existingUser.id);
+      res.json({
+        status: 'existing_user',
+        token,
+        snapshot: await buildSnapshot(existingUser),
+      });
+      return;
+    }
+
+    const signupToken = `onb_${crypto.randomBytes(24).toString('hex')}`;
+    await db.savePinResetToken(
+      signupToken,
+      JSON.stringify({ channel: contact.channel, contact: contact.normalized }),
+      Date.now() + 15 * 60 * 1000,
+    );
+    res.json({
+      status: 'new_user',
+      signupToken,
+      channel: contact.channel,
+      contact: contact.normalized,
+    });
+  }));
+
+  app.get('/api/auth/handle-available', publicLookupLimiter, asyncHandler(async (req, res) => {
+    const rawHandle = sanitizeText(req.query.handle, 40);
+    const handle = normalizeHandle(rawHandle);
+    if (handle.length < 3 || handle.length > 24) {
+      res.json({
+        available: false,
+        handle,
+        reason: 'Use 3–24 lowercase letters, numbers, or underscores.',
+        suggestions: [],
+      });
+      return;
+    }
+
+    const existing = await db.findUserByHandleOrEmailExact(handle, '');
+    if (!existing) {
+      res.json({ available: true, handle, suggestions: [] });
+      return;
+    }
+
+    const candidates = [
+      `${handle.slice(0, 22)}2`,
+      `${handle.slice(0, 21)}_sl`,
+      `${handle.slice(0, 20)}_${crypto.randomInt(10, 99)}`,
+    ];
+    const suggestions: string[] = [];
+    for (const cand of candidates) {
+      if (cand.length >= 3 && !(await db.findUserByHandleOrEmailExact(cand, ''))) {
+        suggestions.push(cand);
+      }
+    }
+    res.json({
+      available: false,
+      handle,
+      reason: `@${handle} is already claimed.`,
+      suggestions,
+    });
+  }));
+
+  app.post('/api/auth/onboarding/complete', registerLimiter, asyncHandler(async (req, res) => {
+    const signupToken = sanitizeText(req.body?.signupToken, 128);
+    const name = sanitizeText(req.body?.name, 80);
+    const handle = normalizeHandle(req.body?.handle);
+    const role = req.body?.role === 'merchant' ? 'merchant' : 'buyer';
+    const optionalPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+    const rawEmail = sanitizeText(req.body?.email, 120).toLowerCase();
+    const rawPhone = sanitizeText(req.body?.phone, 32);
+
+    if (!signupToken) {
+      res.status(401).json({ error: 'Verify your phone or email code before creating your wallet.' });
+      return;
+    }
+    if (name.length < 2) {
+      res.status(400).json({ error: 'Full or business name must be at least 2 characters.' });
+      return;
+    }
+    if (handle.length < 3 || handle.length > 24) {
+      res.status(400).json({ error: 'Handle must be 3–24 lowercase letters, numbers, or underscores.' });
+      return;
+    }
+    if (optionalPassword && optionalPassword.length < 8) {
+      res.status(400).json({ error: 'Optional recovery password must be at least 8 characters.' });
+      return;
+    }
+
+    try {
+      const createdUser = await db.runInTransaction(async () => {
+        const consumed = await db.consumePinResetToken(signupToken);
+        if (!consumed) {
+          throw new Error('UNAUTHORIZED:Verification session expired. Request a new 6-digit code.');
+        }
+
+        let verified: { channel: 'email' | 'phone'; contact: string };
+        try {
+          verified = JSON.parse(consumed.userId) as { channel: 'email' | 'phone'; contact: string };
+        } catch {
+          throw new Error('UNAUTHORIZED:Invalid verification session. Request a new 6-digit code.');
+        }
+
+        const finalEmail = verified.channel === 'email' ? verified.contact : rawEmail;
+        const finalPhone = verified.channel === 'phone' ? verified.contact : rawPhone;
+
+        if (!finalEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(finalEmail)) {
+          throw new Error('BAD_REQUEST:Enter a valid email address for receipts and account recovery.');
+        }
+
+        const existing = await db.findUserByHandleOrEmailExact(handle, finalEmail);
+        if (existing) {
+          throw new Error(
+            existing.handle === handle
+              ? 'CONFLICT:That @handle is already taken. Choose another one.'
+              : 'CONFLICT:An account with this email already exists.',
+          );
+        }
+
+        if (verified.channel === 'phone') {
+          const existingPhone = await db.getUserByPhone(finalPhone);
+          if (existingPhone) {
+            throw new Error('CONFLICT:An account with this phone number already exists.');
+          }
+        }
+
+        const salt = crypto.randomBytes(16).toString('hex');
+        const secretSource = optionalPassword || crypto.randomBytes(32).toString('hex');
+        const user: StoredUser = {
+          id: newId('USR'),
+          name,
+          handle,
+          email: finalEmail,
+          phone: finalPhone,
+          role,
+          kycTier: 'standard',
+          passwordHash: hashPassword(secretSource, salt),
+          passwordSalt: salt,
+          failedPinAttempts: 0,
+          totalFailedPinAttempts: 0,
+          pinLockoutTier: 0,
+          biometricPreviewEnabled: false,
+          biometricCredentials: [],
+          balance: 0,
+          reservedBalance: 0,
+          createdAt: new Date().toISOString(),
+        };
+
+        await db.insertUser(user);
+        await recordSecurityEvent(
+          user.id,
+          'login_success',
+          verified.channel === 'email' ? 'password' : 'system',
+          'success',
+          `Account created via ${verified.channel} verification`,
+        );
+        return user;
+      });
+
+      const token = await createSession(createdUser.id);
+      res.status(201).json({ token, snapshot: await buildSnapshot(createdUser) });
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : 'BAD_REQUEST:Unable to create account.';
+      const [code, ...rest] = rawMsg.split(':');
+      const msg = rest.length > 0 ? rest.join(':') : rawMsg;
+      const status = code === 'UNAUTHORIZED' ? 401 : code === 'CONFLICT' ? 409 : 400;
+      res.status(status).json({ error: msg });
+    }
+  }));
+
+  app.post('/api/auth/login', loginLimiter, asyncHandler(async (req, res) => {
     const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     if (!identifier || !password) {
@@ -1170,10 +1631,10 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
 
-    const user = db.getUserByEmailOrHandle(identifier);
+    const user = await db.getUserByEmailOrHandle(identifier);
     if (!user || !verifyPassword(password, user.passwordSalt, user.passwordHash)) {
       if (user) {
-        recordSecurityEvent(user.id, 'login_failed', 'password', 'failure', 'Invalid password sign-in attempt');
+        await recordSecurityEvent(user.id, 'login_failed', 'password', 'failure', 'Invalid password sign-in attempt');
       }
       res.status(401).json({ error: 'Invalid credentials.' });
       return;
@@ -1183,19 +1644,64 @@ export async function createServerApp(options: AppServerOptions = {}) {
     user.totalFailedPinAttempts = 0;
     user.pinLockedUntil = undefined;
     user.pinLockoutTier = 0;
-    db.updateUser(user);
-    recordSecurityEvent(user.id, 'login_success', 'password', 'success', 'Signed in with password');
-    const token = createSession(user.id);
-    res.json({ token, snapshot: buildSnapshot(user) });
-  });
+    await db.updateUserSecurityState(user);
+    await recordSecurityEvent(user.id, 'login_success', 'password', 'success', 'Signed in with password');
+    const token = await createSession(user.id);
+    res.json({ token, snapshot: await buildSnapshot(user) });
+  }));
 
-  app.get('/api/auth/unlock-profile', authLimiter, (req, res) => {
+  app.post('/api/auth/firebase', loginLimiter, asyncHandler(async (req, res) => {
+    const authHeader = req.headers.authorization;
+    const bearerToken = authHeader?.startsWith('Bearer ')
+      ? authHeader.slice('Bearer '.length).trim()
+      : '';
+    const rawIdToken = bearerToken || (typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '');
+    if (!rawIdToken) {
+      res.status(401).json({ error: 'Missing Firebase ID token.' });
+      return;
+    }
+
+    let decoded;
+    try {
+      decoded = await adminAuth.verifyIdToken(rawIdToken);
+    } catch {
+      res.status(401).json({ error: 'Invalid or expired Google sign-in token. Please try again.' });
+      return;
+    }
+
+    if (!decoded.email) {
+      res.status(400).json({ error: 'Google account must include a verified email address.' });
+      return;
+    }
+
+    const syncedRow = await getOrCreateFirebaseUser({
+      uid: decoded.uid,
+      email: decoded.email,
+      name: typeof decoded.name === 'string' ? decoded.name : undefined,
+    });
+    const user = await db.getUserById(syncedRow.id);
+    if (!user) {
+      res.status(500).json({ error: 'Unable to load synchronized wallet profile.' });
+      return;
+    }
+
+    user.failedPinAttempts = 0;
+    user.totalFailedPinAttempts = 0;
+    user.pinLockedUntil = undefined;
+    user.pinLockoutTier = 0;
+    await db.updateUserSecurityState(user);
+    await recordSecurityEvent(user.id, 'login_success', 'password', 'success', 'Signed in via Google Firebase Auth');
+    const token = await createSession(user.id);
+    res.json({ token, snapshot: await buildSnapshot(user) });
+  }));
+
+  app.get('/api/auth/unlock-profile', unlockProfileLimiter, asyncHandler(async (req, res) => {
     const identifier = sanitizeText(req.query.identifier, 120).toLowerCase();
     if (!identifier) {
       res.json({ found: false });
       return;
     }
-    const user = db.getUserByEmailOrHandle(identifier);
+    const user = await db.getUserByEmailOrHandle(identifier);
     if (!user || !user.pinHash || !user.pinSalt) {
       res.json({ found: false });
       return;
@@ -1210,9 +1716,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
           (user.biometricCredentials?.length ?? 0) > 0 || Boolean(user.biometricPreviewEnabled),
       },
     });
-  });
+  }));
 
-  app.post('/api/auth/login-pin', authLimiter, (req, res) => {
+  app.post('/api/auth/login-pin', pinLoginLimiter, asyncHandler(async (req, res) => {
     const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
     const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
     if (!identifier || !isValidPin(pin)) {
@@ -1220,24 +1726,24 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
 
-    const user = db.getUserByEmailOrHandle(identifier);
+    const user = await db.getUserByEmailOrHandle(identifier);
     if (!user) {
       res.status(401).json({ error: 'Account not found.' });
       return;
     }
 
-    const check = verifyUserPinWithLockout(user, pin);
+    const check = await verifyUserPinWithLockout(user, pin);
     if (check.ok === false) {
       res.status(check.status).json({ error: check.error });
       return;
     }
 
-    recordSecurityEvent(user.id, 'login_success', 'pin', 'success', 'Signed in via PIN');
-    const token = createSession(user.id);
-    res.json({ token, snapshot: buildSnapshot(user) });
-  });
+    await recordSecurityEvent(user.id, 'login_success', 'pin', 'success', 'Signed in via PIN');
+    const token = await createSession(user.id);
+    res.json({ token, snapshot: await buildSnapshot(user) });
+  }));
 
-  app.post('/api/auth/pin', requireAuth, (req, res) => {
+  app.post('/api/auth/pin', pinVerifyLimiter, requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
     const currentPin = typeof req.body?.currentPin === 'string' ? req.body.currentPin.trim() : '';
@@ -1254,7 +1760,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     if (user.pinHash && user.pinSalt) {
       let authorized = false;
       if (resetToken) {
-        const consumed = db.consumePinResetToken(resetToken);
+        const consumed = await db.consumePinResetToken(resetToken);
         if (consumed && consumed.userId === user.id) {
           authorized = true;
           usedResetFlow = true;
@@ -1263,7 +1769,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       if (!authorized && password && verifyPassword(password, user.passwordSalt, user.passwordHash)) {
         authorized = true;
       } else if (!authorized && isValidPin(currentPin)) {
-        const check = verifyUserPinWithLockout(user, currentPin);
+        const check = await verifyUserPinWithLockout(user, currentPin);
         if (check.ok === false) {
           res.status(check.status).json({ error: check.error });
           return;
@@ -1283,38 +1789,38 @@ export async function createServerApp(options: AppServerOptions = {}) {
     user.totalFailedPinAttempts = 0;
     user.pinLockedUntil = undefined;
     user.pinLockoutTier = 0;
-    db.updateUser(user);
-    recordSecurityEvent(user.id, 'pin_changed', 'pin', 'success', `${pin.length}-digit PIN configured`);
+    await db.updateUserSecurityState(user);
+    await recordSecurityEvent(user.id, 'pin_changed', 'pin', 'success', `${pin.length}-digit PIN configured`);
 
     let refreshedToken: string | undefined;
     if (usedResetFlow) {
-      db.revokeAllUserSessions(user.id);
-      refreshedToken = createSession(user.id);
+      await db.revokeAllUserSessions(user.id);
+      refreshedToken = await createSession(user.id);
     }
 
-    res.json({ snapshot: buildSnapshot(user), ...(refreshedToken ? { token: refreshedToken } : {}) });
-  });
+    res.json({ snapshot: await buildSnapshot(user), ...(refreshedToken ? { token: refreshedToken } : {}) });
+  }));
 
-  app.post('/api/auth/verify-pin', requireAuth, (req, res) => {
+  app.post('/api/auth/verify-pin', pinVerifyLimiter, requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
     if (!isValidPin(pin)) {
       res.status(400).json({ error: 'Enter a valid numeric PIN.' });
       return;
     }
-    const check = verifyUserPinWithLockout(user, pin);
+    const check = await verifyUserPinWithLockout(user, pin);
     if (check.ok === false) {
       res.status(check.status).json({ error: check.error });
       return;
     }
-    recordSecurityEvent(user.id, 'login_success', 'pin', 'success', 'Wallet unlocked with PIN');
-    res.json({ ok: true, snapshot: buildSnapshot(user) });
-  });
+    await recordSecurityEvent(user.id, 'login_success', 'pin', 'success', 'Wallet unlocked with PIN');
+    res.json({ ok: true, snapshot: await buildSnapshot(user) });
+  }));
 
-  app.post('/api/auth/pin-reset/request-otp', otpLimiter, async (req, res) => {
-    const sessionUser = getSessionUser(req);
+  app.post('/api/auth/pin-reset/request-otp', otpRequestLimiter, asyncHandler(async (req, res) => {
+    const sessionUser = await getSessionUser(req);
     const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
-    const user = sessionUser ?? (identifier ? db.getUserByEmailOrHandle(identifier) : null);
+    const user = sessionUser ?? (identifier ? await db.getUserByEmailOrHandle(identifier) : null);
 
     if (!user) {
       res.status(401).json({ error: 'Account could not be identified. Sign in with email and password.' });
@@ -1331,7 +1837,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const code = String(crypto.randomInt(100_000, 999_999));
     const otpSalt = crypto.randomBytes(16).toString('hex');
     const otpHash = hashPassword(code, otpSalt);
-    db.savePinResetOtp(user.id, otpHash, otpSalt, Date.now() + 10 * 60 * 1000);
+    await db.savePinResetOtp(user.id, otpHash, otpSalt, Date.now() + 10 * 60 * 1000);
 
     const dispatch = await dispatchPinResetOtp({
       channel,
@@ -1350,18 +1856,18 @@ export async function createServerApp(options: AppServerOptions = {}) {
         ? rawTarget.replace(/(^.).+(@.+)$/, '$1***$2')
         : rawTarget.replace(/.(?=.{4})/g, '*');
 
-    recordSecurityEvent(user.id, 'pin_changed', 'system', 'success', `PIN reset OTP dispatched via ${channel}`);
+    await recordSecurityEvent(user.id, 'pin_changed', 'system', 'success', `PIN reset OTP dispatched via ${channel}`);
     res.json({
       ok: true,
       destinationMasked,
       ...(dispatch.sandboxCode && !IS_PROD ? { sandboxCode: dispatch.sandboxCode } : {}),
     });
-  });
+  }));
 
-  app.post('/api/auth/pin-reset/verify', otpLimiter, (req, res) => {
-    const sessionUser = getSessionUser(req);
+  app.post('/api/auth/pin-reset/verify', otpVerifyLimiter, asyncHandler(async (req, res) => {
+    const sessionUser = await getSessionUser(req);
     const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
-    const user = sessionUser ?? (identifier ? db.getUserByEmailOrHandle(identifier) : null);
+    const user = sessionUser ?? (identifier ? await db.getUserByEmailOrHandle(identifier) : null);
 
     if (!user) {
       res.status(401).json({ error: 'Account could not be identified. Sign in with email and password.' });
@@ -1370,19 +1876,19 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
     const otp = sanitizeText(req.body?.otp, 12);
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const record = db.getPinResetOtp(user.id);
+    const record = await db.getPinResetOtp(user.id);
     if (!record || Date.now() > Number(record.expires_at)) {
-      db.deletePinResetOtp(user.id);
+      await db.deletePinResetOtp(user.id);
       res.status(400).json({ error: 'Verification code expired. Request a new code.' });
       return;
     }
     if (Number(record.attempts) >= 5) {
-      db.deletePinResetOtp(user.id);
+      await db.deletePinResetOtp(user.id);
       res.status(429).json({ error: 'Too many invalid codes. Request a new code.' });
       return;
     }
     if (!otp || !verifyPassword(otp, record.otp_salt, record.otp_hash)) {
-      db.incrementPinResetOtpAttempts(user.id);
+      await db.incrementPinResetOtpAttempts(user.id);
       res.status(401).json({ error: 'Invalid verification code.' });
       return;
     }
@@ -1391,18 +1897,18 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
 
-    db.deletePinResetOtp(user.id);
+    await db.deletePinResetOtp(user.id);
     const resetToken = crypto.randomBytes(24).toString('hex');
-    db.savePinResetToken(resetToken, user.id, Date.now() + 5 * 60 * 1000);
+    await db.savePinResetToken(resetToken, user.id, Date.now() + 5 * 60 * 1000);
 
     // Revoke stale sessions on password+OTP reset
-    db.revokeAllUserSessions(user.id);
-    const token = createSession(user.id);
+    await db.revokeAllUserSessions(user.id);
+    const token = await createSession(user.id);
     res.json({ ok: true, resetToken, token });
-  });
+  }));
 
   // Dynamic-linked SCA challenge endpoint for high-risk in-app actions (transfers, withdrawals, PAN reveal, API keys)
-  app.post('/api/auth/sca-authorize', requireAuth, (req, res) => {
+  app.post('/api/auth/sca-authorize', scaLimiter, requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const action = sanitizeText(req.body?.action, 32);
     if (!['transfer', 'withdraw', 'card_reveal', 'key_manage'].includes(action)) {
@@ -1423,13 +1929,13 @@ export async function createServerApp(options: AppServerOptions = {}) {
         res.status(400).json({ error: 'Enter a valid numeric PIN.' });
         return;
       }
-      const check = verifyUserPinWithLockout(user, pin);
+      const check = await verifyUserPinWithLockout(user, pin);
       if (check.ok === false) {
         res.status(check.status).json({ error: check.error });
         return;
       }
     } else {
-      const bioCheck = verifyBiometricAssertionForUser(user, {
+      const bioCheck = await verifyBiometricAssertionForUser(user, {
         challengeId: sanitizeText(req.body?.challengeId, 64),
         credentialId: sanitizeText(req.body?.credentialId, 512),
         clientDataJSON: typeof req.body?.clientDataJSON === 'string' ? req.body.clientDataJSON : '',
@@ -1437,14 +1943,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
         signature: typeof req.body?.signature === 'string' ? req.body.signature : '',
       });
       if (bioCheck.ok === false) {
-        recordSecurityEvent(user.id, 'login_failed', 'biometric', 'failure', `Action SCA rejected: ${bioCheck.error}`);
+        await recordSecurityEvent(user.id, 'login_failed', 'biometric', 'failure', `Action SCA rejected: ${bioCheck.error}`);
         res.status(401).json({ error: bioCheck.error });
         return;
       }
     }
 
     const scaToken = `sca_${crypto.randomBytes(24).toString('hex')}`;
-    db.saveScaAuthorization(hashSha256(scaToken), {
+    await db.saveScaAuthorization(hashSha256(scaToken), {
       userId: user.id,
       action,
       target,
@@ -1452,11 +1958,11 @@ export async function createServerApp(options: AppServerOptions = {}) {
       method,
       expiresAt: Date.now() + SCA_TTL_MS,
     });
-    recordSecurityEvent(user.id, 'sca_authorized', method, 'success', `Dynamic SCA approved for ${action}`);
+    await recordSecurityEvent(user.id, 'sca_authorized', method, 'success', `Dynamic SCA approved for ${action}`);
     res.json({ scaToken, expiresInSeconds: 120 });
-  });
+  }));
 
-  app.post('/api/auth/biometric/preview', requireAuth, (req, res) => {
+  app.post('/api/auth/biometric/preview', biometricEnrollLimiter, requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const enabled = Boolean(req.body?.enabled);
 
@@ -1473,29 +1979,29 @@ export async function createServerApp(options: AppServerOptions = {}) {
         res.status(400).json({ error: 'Enter your current PIN before enabling fingerprint unlock.' });
         return;
       }
-      const check = verifyUserPinWithLockout(user, pin);
+      const check = await verifyUserPinWithLockout(user, pin);
       if (check.ok === false) {
         res.status(check.status).json({ error: check.error });
         return;
       }
       user.biometricPreviewEnabled = true;
-      recordSecurityEvent(user.id, 'biometric_enrolled', 'biometric', 'success', 'Enabled preview biometric unlock after PIN verification');
+      await recordSecurityEvent(user.id, 'biometric_enrolled', 'biometric', 'success', 'Enabled preview biometric unlock after PIN verification');
     } else {
       user.biometricPreviewEnabled = false;
       user.biometricCredentials = [];
-      recordSecurityEvent(user.id, 'biometric_removed', 'biometric', 'success', 'Disabled fingerprint unlock');
+      await recordSecurityEvent(user.id, 'biometric_removed', 'biometric', 'success', 'Disabled fingerprint unlock');
     }
-    db.updateUser(user);
-    res.json({ snapshot: buildSnapshot(user) });
-  });
+    await db.updateUserSecurityState(user);
+    res.json({ snapshot: await buildSnapshot(user) });
+  }));
 
-  app.post('/api/auth/biometric/register/options', requireAuth, (req, res) => {
+  app.post('/api/auth/biometric/register/options', biometricEnrollLimiter, requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const { rpId } = resolveRpContext(req);
     const challenge = crypto.randomBytes(32).toString('base64url');
     const challengeId = newId('CHL');
 
-    db.saveWebAuthnChallenge({
+    await db.saveWebAuthnChallenge({
       challengeId,
       challenge,
       userId: user.id,
@@ -1527,9 +2033,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
         excludeCredentials: user.biometricCredentials.map((c) => ({ id: c.id, type: 'public-key' })),
       },
     });
-  });
+  }));
 
-  app.post('/api/auth/biometric/register/verify', requireAuth, (req, res) => {
+  app.post('/api/auth/biometric/register/verify', biometricEnrollLimiter, requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const challengeId = sanitizeText(req.body?.challengeId, 64);
     const credentialId = sanitizeText(req.body?.credentialId, 512);
@@ -1539,7 +2045,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const algorithm = typeof req.body?.algorithm === 'number' ? req.body.algorithm : -7;
     const deviceLabel = sanitizeText(req.body?.deviceLabel, 60) || 'Device Biometrics';
 
-    const record = db.consumeWebAuthnChallenge(challengeId);
+    const record = await db.consumeWebAuthnChallenge(challengeId);
     if (!record || record.type !== 'register' || record.userId !== user.id) {
       res.status(400).json({ error: 'Biometric enrollment challenge expired. Try again.' });
       return;
@@ -1593,17 +2099,17 @@ export async function createServerApp(options: AppServerOptions = {}) {
         });
       }
       user.biometricPreviewEnabled = true;
-      db.updateUser(user);
-      recordSecurityEvent(user.id, 'biometric_enrolled', 'biometric', 'success', `Enrolled ${deviceLabel} passkey`);
-      res.json({ snapshot: buildSnapshot(user) });
+      await db.updateUserSecurityState(user);
+      await recordSecurityEvent(user.id, 'biometric_enrolled', 'biometric', 'success', `Enrolled ${deviceLabel} passkey`);
+      res.json({ snapshot: await buildSnapshot(user) });
     } catch {
       res.status(400).json({ error: 'Failed to verify device biometric credential.' });
     }
-  });
+  }));
 
-  app.post('/api/auth/biometric/login/options', authLimiter, (req, res) => {
+  app.post('/api/auth/biometric/login/options', biometricAuthLimiter, asyncHandler(async (req, res) => {
     const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
-    const user = identifier ? db.getUserByEmailOrHandle(identifier) : null;
+    const user = identifier ? await db.getUserByEmailOrHandle(identifier) : null;
 
     if (!user || user.biometricCredentials.length === 0) {
       res.status(404).json({ error: 'No biometric passkey enrolled for this account on this device.' });
@@ -1614,7 +2120,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const challenge = crypto.randomBytes(32).toString('base64url');
     const challengeId = newId('CHL');
 
-    db.saveWebAuthnChallenge({
+    await db.saveWebAuthnChallenge({
       challengeId,
       challenge,
       userId: user.id,
@@ -1633,22 +2139,22 @@ export async function createServerApp(options: AppServerOptions = {}) {
         allowCredentials: user.biometricCredentials.map((c) => ({ id: c.id, type: 'public-key' })),
       },
     });
-  });
+  }));
 
-  app.post('/api/auth/biometric/login/verify', authLimiter, (req, res) => {
+  app.post('/api/auth/biometric/login/verify', biometricAuthLimiter, asyncHandler(async (req, res) => {
     const challengeId = sanitizeText(req.body?.challengeId, 64);
     const credentialId = sanitizeText(req.body?.credentialId, 512);
     const clientDataJSON = typeof req.body?.clientDataJSON === 'string' ? req.body.clientDataJSON : '';
     const authenticatorData = typeof req.body?.authenticatorData === 'string' ? req.body.authenticatorData : '';
     const signature = typeof req.body?.signature === 'string' ? req.body.signature : '';
 
-    const record = db.consumeWebAuthnChallenge(challengeId);
+    const record = await db.consumeWebAuthnChallenge(challengeId);
     if (!record || record.type !== 'login' || !record.userId) {
       res.status(400).json({ error: 'Biometric sign-in challenge expired. Try again.' });
       return;
     }
 
-    const user = db.getUserById(record.userId);
+    const user = await db.getUserById(record.userId);
     const cred = user?.biometricCredentials.find((c) => c.id === credentialId);
     if (!user || !cred) {
       res.status(401).json({ error: 'Biometric credential not recognized.' });
@@ -1688,7 +2194,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
       const nextCounter = authData.readUInt32BE(33);
       if (cred.counter > 0 && nextCounter > 0 && nextCounter <= cred.counter) {
-        recordSecurityEvent(user.id, 'login_failed', 'biometric', 'blocked', 'Biometric assertion replay counter rejected');
+        await recordSecurityEvent(user.id, 'login_failed', 'biometric', 'blocked', 'Biometric assertion replay counter rejected');
         res.status(401).json({ error: 'Biometric replay attempt detected.' });
         return;
       }
@@ -1700,7 +2206,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         signature,
       );
       if (!validSig) {
-        recordSecurityEvent(user.id, 'login_failed', 'biometric', 'failure', 'Biometric signature verification failed');
+        await recordSecurityEvent(user.id, 'login_failed', 'biometric', 'failure', 'Biometric signature verification failed');
         res.status(401).json({ error: 'Biometric signature verification failed.' });
         return;
       }
@@ -1710,17 +2216,17 @@ export async function createServerApp(options: AppServerOptions = {}) {
       user.totalFailedPinAttempts = 0;
       user.pinLockedUntil = undefined;
       user.pinLockoutTier = 0;
-      db.updateUser(user);
-      recordSecurityEvent(user.id, 'biometric_verified', 'biometric', 'success', `Signed in via ${cred.deviceLabel}`);
+      await db.updateUserSecurityState(user);
+      await recordSecurityEvent(user.id, 'biometric_verified', 'biometric', 'success', `Signed in via ${cred.deviceLabel}`);
 
-      const token = createSession(user.id);
-      res.json({ token, snapshot: buildSnapshot(user) });
+      const token = await createSession(user.id);
+      res.json({ token, snapshot: await buildSnapshot(user) });
     } catch {
       res.status(401).json({ error: 'Biometric authentication failed.' });
     }
-  });
+  }));
 
-  app.delete('/api/auth/biometric/:credId', requireAuth, (req, res) => {
+  app.delete('/api/auth/biometric/:credId', requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const credId = sanitizeText(req.params.credId, 512);
     const before = user.biometricCredentials.length;
@@ -1732,74 +2238,78 @@ export async function createServerApp(options: AppServerOptions = {}) {
     if (user.biometricCredentials.length === 0) {
       user.biometricPreviewEnabled = false;
     }
-    db.updateUser(user);
-    recordSecurityEvent(user.id, 'biometric_removed', 'biometric', 'success', 'Removed enrolled passkey');
-    res.json({ snapshot: buildSnapshot(user) });
-  });
+    await db.updateUserSecurityState(user);
+    await recordSecurityEvent(user.id, 'biometric_removed', 'biometric', 'success', 'Removed enrolled passkey');
+    res.json({ snapshot: await buildSnapshot(user) });
+  }));
 
-  app.post('/api/auth/logout', (req, res) => {
+  app.post('/api/auth/logout', asyncHandler(async (req, res) => {
     const authHeader = req.headers.authorization;
     if (authHeader?.startsWith('Bearer ')) {
-      db.deleteSession(authHeader.slice('Bearer '.length).trim());
+      await db.deleteSession(authHeader.slice('Bearer '.length).trim());
     }
     res.json({ ok: true });
-  });
+  }));
 
   // ==================== PROFILE, KYC & TRANSACTIONS ====================
-  app.get('/api/me', requireAuth, (_req, res) => {
+  app.get('/api/me', requireAuth, asyncHandler(async (_req, res) => {
     const user = res.locals.user as StoredUser;
-    res.json(buildSnapshot(user));
-  });
+    res.json(await buildSnapshot(user));
+  }));
 
-  app.get('/api/me/security-events', requireAuth, (_req, res) => {
+  app.get('/api/me/security-events', requireAuth, asyncHandler(async (_req, res) => {
     const user = res.locals.user as StoredUser;
-    res.json({ events: db.getSecurityEventsForUser(user.id, 30) });
-  });
+    res.json({ events: await db.getSecurityEventsForUser(user.id, 30) });
+  }));
 
-  app.patch('/api/me/kyc', requireAuth, (req, res) => {
+  app.patch('/api/me/kyc', requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
-    const phone = sanitizeText(req.body?.phone, 32);
-    const idReference = sanitizeText(req.body?.idReference, 48).toUpperCase();
-    const digitsOnly = phone.replace(/[^\d]/g, '');
-    if (digitsOnly.length < 8 || digitsOnly.length > 15) {
-      res.status(400).json({ error: 'Enter a valid active phone number (8–15 digits).' });
+    const validation = validateKycUpgradeSubmission({
+      phone: sanitizeText(req.body?.phone, 32),
+      idReference: sanitizeText(req.body?.idReference, 48),
+    });
+    if (validation.ok === false) {
+      res.status(400).json({ error: validation.error });
       return;
     }
-    if (!/^[A-Z0-9-]{6,32}$/.test(idReference)) {
-      res.status(400).json({ error: 'Enter a valid NIN or Business Registration reference (6–32 alphanumeric characters).' });
-      return;
-    }
-    user.phone = phone;
-    user.idReference = idReference;
+    user.phone = validation.phone;
+    user.idReference = validation.idReference;
     user.kycTier = 'verified';
-    db.updateUser(user);
-    recordSecurityEvent(user.id, 'kyc_verified', 'system', 'success', `Verified KYC ID (${idReference.slice(0, 4)}••••)`);
-    res.json({ snapshot: buildSnapshot(user) });
-  });
+    await db.updateUserSecurityState(user);
+    await recordSecurityEvent(
+      user.id,
+      'kyc_verified',
+      'system',
+      'success',
+      `Verified KYC ID (${validation.idReference.slice(0, 4)}••••)`,
+    );
+    res.json({ snapshot: await buildSnapshot(user) });
+  }));
 
-  app.get('/api/transactions', requireAuth, (req, res) => {
+  app.get('/api/transactions', requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 15));
     const offset = Math.max(0, Number(req.query.offset) || 0);
     const q = sanitizeText(req.query.q, 80);
     const filter = sanitizeText(req.query.filter, 20);
-    res.json(db.getUserTransactions(user.id, { limit, offset, q, filter }));
-  });
+    res.json(await db.getUserTransactions(user.id, { limit, offset, q, filter }));
+  }));
 
-  app.get('/api/directory', requireAuth, (req, res) => {
+  app.get('/api/directory', directoryLimiter, requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const q = sanitizeText(req.query.q, 60).toLowerCase();
-    const matches = db.searchDirectoryUsers(user.id, q).map((u) => ({
+    const usersList = await db.searchDirectoryUsers(user.id, q);
+    const matches = usersList.map((u) => ({
       id: u.id,
       name: u.name,
       handle: '@' + u.handle,
       role: u.role,
     }));
     res.json({ users: matches });
-  });
+  }));
 
   // ==================== WALLET DEPOSIT (SANDBOX + VERIFIED INBOUND WEBHOOK) ====================
-  app.post('/api/wallet/deposit', requireAuth, (req, res) => {
+  app.post('/api/wallet/deposit', walletSensitiveLimiter, requireAuth, idemp('wallet:deposit'), asyncHandler(async (req, res) => {
     if (!SANDBOX_DEPOSITS_ALLOWED) {
       res.status(403).json({
         error: 'Self-service deposits are disabled in production. Fund via verified bank/mobile-money settlement.',
@@ -1820,8 +2330,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
 
-    const tx = db.runInTransaction(() => {
-      const freshUser = db.getUserById(user.id)!;
+    const tx = await db.runInTransaction(async () => {
+      const freshUser = (await db.getUserById(user.id, { forUpdate: true }))!;
       const capCheck = checkBalanceCap(freshUser, amount);
       if (capCheck.ok === false) {
         throw new Error(capCheck.error);
@@ -1848,94 +2358,72 @@ export async function createServerApp(options: AppServerOptions = {}) {
         createdAt: new Date().toISOString(),
         balanceAfter: freshUser.balance,
       };
-      db.updateUser(freshUser);
-      db.insertTransaction(newTx);
-      recordSecurityEvent(freshUser.id, 'sandbox_deposit', 'system', 'success', `Sandbox funding SLE ${amount.toFixed(2)}`);
+      await db.updateUser(freshUser);
+      await db.insertTransaction(newTx);
+      await recordSecurityEvent(freshUser.id, 'sandbox_deposit', 'system', 'success', `Sandbox funding SLE ${amount.toFixed(2)}`);
       return newTx;
     });
 
-    res.status(201).json({ transaction: tx, snapshot: buildSnapshot(user) });
-  });
+    res.status(201).json({ transaction: tx, snapshot: await buildSnapshot(user) });
+  }));
 
   // Verified external funding webhook for bank/mobile-money aggregators
-  app.post('/api/webhooks/inbound/funding', (req, res) => {
-    const secret = process.env.PAYOUT_RAIL_SECRET?.trim();
-    if (!secret) {
-      res.status(503).json({ error: 'Inbound funding verification secret is not configured.' });
-      return;
-    }
-    const sigHeader = sanitizeText(req.headers['x-anbarr-rail-signature'], 128);
-    const rawBody = JSON.stringify(req.body ?? {});
-    const expected = crypto.createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex');
-    const a = Buffer.from(sigHeader, 'hex');
-    const b = Buffer.from(expected, 'hex');
-    if (a.length === 0 || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-      res.status(401).json({ error: 'Invalid funding webhook signature.' });
-      return;
-    }
+  app.post(
+    '/api/webhooks/inbound/funding',
+    inboundWebhookLimiter,
+    requireInboundRailSignature,
+    inboundFundingIdempotency,
+    asyncHandler(async (req, res) => {
+      const idemKey = sanitizeText(req.headers['idempotency-key'], 128);
+      const identifier = sanitizeText(req.body?.handle || req.body?.email, 120).toLowerCase();
+      const amount = parsePositiveAmount(req.body?.amount, 5_000_000);
+      const channel = typeof req.body?.channel === 'string' ? req.body.channel : 'orange';
+      const providerRef = sanitizeText(req.body?.providerRef, 80) || idemKey;
 
-    const idemKey = sanitizeText(req.headers['idempotency-key'], 128);
-    if (!idemKey) {
-      res.status(400).json({ error: 'Idempotency-Key header is required.' });
-      return;
-    }
-    const cacheKey = `inbound:funding:${idemKey}`;
-    const cached = db.getIdempotency(cacheKey);
-    if (cached) {
-      res.status(cached.status).json(cached.body);
-      return;
-    }
+      if (!identifier || amount === null || !VALID_CHANNELS.has(channel) || channel === 'anbarr') {
+        res.status(400).json({ error: 'Invalid inbound funding payload.' });
+        return;
+      }
 
-    const identifier = sanitizeText(req.body?.handle || req.body?.email, 120).toLowerCase();
-    const amount = parsePositiveAmount(req.body?.amount, 5_000_000);
-    const channel = typeof req.body?.channel === 'string' ? req.body.channel : 'orange';
-    const providerRef = sanitizeText(req.body?.providerRef, 80) || idemKey;
+      const target = await db.getUserByEmailOrHandle(identifier);
+      if (!target) {
+        res.status(404).json({ error: 'Recipient wallet not found.' });
+        return;
+      }
 
-    if (!identifier || amount === null || !VALID_CHANNELS.has(channel) || channel === 'anbarr') {
-      res.status(400).json({ error: 'Invalid inbound funding payload.' });
-      return;
-    }
-
-    const target = db.getUserByEmailOrHandle(identifier);
-    if (!target) {
-      res.status(404).json({ error: 'Recipient wallet not found.' });
-      return;
-    }
-
-    try {
-      const tx = db.runInTransaction(() => {
-        const fresh = db.getUserById(target.id)!;
-        const capCheck = checkBalanceCap(fresh, amount);
-        if (capCheck.ok === false) throw new Error(capCheck.error);
-        fresh.balance = fromMinor(toMinor(fresh.balance) + toMinor(amount));
-        const newTx: StoredTransaction = {
-          id: newId('TXN'),
-          userId: fresh.id,
-          type: 'deposit',
-          status: 'completed',
-          amount,
-          fee: 0,
-          direction: 'credit',
-          channel: channel as StoredTransaction['channel'],
-          counterpartyName: `${channel.toUpperCase()} Settlement`,
-          note: `Verified funding (${providerRef})`,
-          createdAt: new Date().toISOString(),
-          balanceAfter: fresh.balance,
-        };
-        db.updateUser(fresh);
-        db.insertTransaction(newTx);
-        return newTx;
-      });
-      const body = { ok: true, transactionId: tx.id };
-      db.saveIdempotency(cacheKey, 201, body);
-      res.status(201).json(body);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Funding rejected.' });
-    }
-  });
+      try {
+        const tx = await db.runInTransaction(async () => {
+          const fresh = (await db.getUserById(target.id, { forUpdate: true }))!;
+          const capCheck = checkBalanceCap(fresh, amount);
+          if (capCheck.ok === false) throw new Error(capCheck.error);
+          fresh.balance = fromMinor(toMinor(fresh.balance) + toMinor(amount));
+          const newTx: StoredTransaction = {
+            id: newId('TXN'),
+            userId: fresh.id,
+            type: 'deposit',
+            status: 'completed',
+            amount,
+            fee: 0,
+            direction: 'credit',
+            channel: channel as StoredTransaction['channel'],
+            counterpartyName: `${channel.toUpperCase()} Settlement`,
+            note: `Verified funding (${providerRef})`,
+            createdAt: new Date().toISOString(),
+            balanceAfter: fresh.balance,
+          };
+          await db.updateUser(fresh);
+          await db.insertTransaction(newTx);
+          return newTx;
+        });
+        res.status(201).json({ ok: true, transactionId: tx.id });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Funding rejected.' });
+      }
+    }),
+  );
 
   // ==================== WITHDRAWALS & TRANSFERS (ATOMIC + SCA + KYC LIMITS) ====================
-  app.post('/api/wallet/withdraw', requireAuth, async (req, res) => {
+  app.post('/api/wallet/withdraw', walletSensitiveLimiter, requireAuth, idemp('wallet:withdraw'), asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const amount = parsePositiveAmount(req.body?.amount);
     const channel = typeof req.body?.channel === 'string' ? req.body.channel : 'orange';
@@ -1955,7 +2443,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
 
-    const scaCheck = consumeAndVerifySca(user.id, scaToken, 'withdraw', destination.toLowerCase(), toMinor(amount));
+    const scaCheck = await consumeAndVerifySca(user.id, scaToken, 'withdraw', destination.toLowerCase(), toMinor(amount));
     if (scaCheck.ok === false) {
       res.status(403).json({ error: scaCheck.error });
       return;
@@ -1974,9 +2462,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
         reference: txId,
       });
 
-      const tx = db.runInTransaction(() => {
-        const freshUser = db.getUserById(user.id)!;
-        const limitCheck = checkOutflowLimits(freshUser, totalDebit);
+      const tx = await db.runInTransaction(async () => {
+        const freshUser = (await db.getUserById(user.id, { forUpdate: true }))!;
+        const limitCheck = await checkOutflowLimits(freshUser, totalDebit);
         if (limitCheck.ok === false) throw new Error(limitCheck.error);
         if (toMinor(freshUser.balance) < toMinor(totalDebit)) {
           throw new Error(`Insufficient balance. Need SLE ${totalDebit.toFixed(2)} including SLE ${fee.toFixed(2)} fee.`);
@@ -1996,28 +2484,19 @@ export async function createServerApp(options: AppServerOptions = {}) {
           createdAt: new Date().toISOString(),
           balanceAfter: freshUser.balance,
         };
-        db.updateUser(freshUser);
-        db.insertTransaction(record);
+        await db.updateUser(freshUser);
+        await db.insertTransaction(record);
         return record;
       });
 
-      res.status(201).json({ transaction: tx, snapshot: buildSnapshot(user) });
+      res.status(201).json({ transaction: tx, snapshot: await buildSnapshot(user) });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Withdrawal failed.' });
     }
-  });
+  }));
 
-  app.post('/api/transfers', requireAuth, async (req, res) => {
+  app.post('/api/transfers', walletSensitiveLimiter, requireAuth, idemp('wallet:transfer'), asyncHandler(async (req, res) => {
     const sender = res.locals.user as StoredUser;
-    const rawIdem = sanitizeText(req.headers['idempotency-key'], 128);
-    const idemKey = rawIdem ? `transfer:${sender.id}:${rawIdem}` : '';
-    if (idemKey) {
-      const cached = db.getIdempotency(idemKey);
-      if (cached) {
-        res.status(cached.status).json(cached.body);
-        return;
-      }
-    }
 
     const amount = parsePositiveAmount(req.body?.amount);
     const channel = typeof req.body?.channel === 'string' ? req.body.channel : 'anbarr';
@@ -2040,7 +2519,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
 
-    const scaCheck = consumeAndVerifySca(
+    const scaCheck = await consumeAndVerifySca(
       sender.id,
       scaToken,
       'transfer',
@@ -2072,22 +2551,24 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
 
     try {
-      const result = db.runInTransaction(() => {
-        const freshSender = db.getUserById(sender.id)!;
-        const limitCheck = checkOutflowLimits(freshSender, totalDebit);
-        if (limitCheck.ok === false) throw new Error(limitCheck.error);
-        if (toMinor(freshSender.balance) < toMinor(totalDebit)) {
-          throw new Error(`Insufficient balance. Need SLE ${totalDebit.toFixed(2)} including SLE ${fee.toFixed(2)} fee.`);
-        }
-
+      const result = await db.runInTransaction(async () => {
         const nowIso = new Date().toISOString();
         if (channel === 'anbarr') {
-          const receiver = db.getUserByEmailOrHandle(recipientInput);
-          if (!receiver) {
+          const receiverFound = await db.getUserByEmailOrHandle(recipientInput);
+          if (!receiverFound) {
             throw new Error(`No Anbarr Pay account found matching "${recipientInput}".`);
           }
-          if (receiver.id === freshSender.id) {
+          if (receiverFound.id === sender.id) {
             throw new Error('You cannot transfer funds to your own wallet.');
+          }
+          const lockedUsers = await db.getUsersByIdsForUpdate([sender.id, receiverFound.id]);
+          const freshSender = lockedUsers.get(sender.id)!;
+          const receiver = lockedUsers.get(receiverFound.id)!;
+
+          const limitCheck = await checkOutflowLimits(freshSender, totalDebit);
+          if (limitCheck.ok === false) throw new Error(limitCheck.error);
+          if (toMinor(freshSender.balance) < toMinor(totalDebit)) {
+            throw new Error(`Insufficient balance. Need SLE ${totalDebit.toFixed(2)} including SLE ${fee.toFixed(2)} fee.`);
           }
 
           freshSender.balance = fromMinor(toMinor(freshSender.balance) - toMinor(amount));
@@ -2126,9 +2607,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
               createdAt: nowIso,
               balanceAfter: freshSender.balance,
             };
-            db.updateUser(freshSender);
-            db.insertOrder(order);
-            db.insertTransaction(senderTx);
+            await db.updateUser(freshSender);
+            await db.insertOrder(order);
+            await db.insertTransaction(senderTx);
             return { transaction: senderTx, order, snapshotUser: freshSender };
           }
 
@@ -2163,14 +2644,20 @@ export async function createServerApp(options: AppServerOptions = {}) {
             createdAt: nowIso,
             balanceAfter: receiver.balance,
           };
-          db.updateUser(freshSender);
-          db.updateUser(receiver);
-          db.insertTransaction(senderTx);
-          db.insertTransaction(receiverTx);
+          await db.updateUser(freshSender);
+          await db.updateUser(receiver);
+          await db.insertTransaction(senderTx);
+          await db.insertTransaction(receiverTx);
           return { transaction: senderTx, snapshotUser: freshSender };
         }
 
         // Mobile money or Bank transfer
+        const freshSender = (await db.getUserById(sender.id, { forUpdate: true }))!;
+        const limitCheck = await checkOutflowLimits(freshSender, totalDebit);
+        if (limitCheck.ok === false) throw new Error(limitCheck.error);
+        if (toMinor(freshSender.balance) < toMinor(totalDebit)) {
+          throw new Error(`Insufficient balance. Need SLE ${totalDebit.toFixed(2)} including SLE ${fee.toFixed(2)} fee.`);
+        }
         freshSender.balance = fromMinor(toMinor(freshSender.balance) - toMinor(totalDebit));
         const senderTx: StoredTransaction = {
           id: txId,
@@ -2187,36 +2674,33 @@ export async function createServerApp(options: AppServerOptions = {}) {
           createdAt: nowIso,
           balanceAfter: freshSender.balance,
         };
-        db.updateUser(freshSender);
-        db.insertTransaction(senderTx);
+        await db.updateUser(freshSender);
+        await db.insertTransaction(senderTx);
         return { transaction: senderTx, snapshotUser: freshSender };
       });
 
       const body = {
         transaction: result.transaction,
         ...(result.order ? { order: result.order } : {}),
-        snapshot: buildSnapshot(result.snapshotUser),
+        snapshot: await buildSnapshot(result.snapshotUser),
       };
-      if (idemKey) {
-        db.saveIdempotency(idemKey, 201, body);
-      }
       res.status(201).json(body);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Transfer failed.';
       res.status(msg.includes('No Anbarr Pay account') ? 404 : 400).json({ error: msg });
     }
-  });
+  }));
 
   // ==================== MARKETPLACE & ESCROW ====================
-  app.get('/api/marketplace/listings', (req, res) => {
+  app.get('/api/marketplace/listings', asyncHandler(async (req, res) => {
     const q = sanitizeText(req.query.q, 80);
     const category = sanitizeText(req.query.category, 30);
     const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 12));
     const offset = Math.max(0, Number(req.query.offset) || 0);
-    res.json(db.getActiveListings({ limit, offset, q, category }));
-  });
+    res.json(await db.getActiveListings({ limit, offset, q, category }));
+  }));
 
-  app.post('/api/marketplace/listings', requireAuth, (req, res) => {
+  app.post('/api/marketplace/listings', requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const title = sanitizeText(req.body?.title, 80);
     const description = sanitizeText(req.body?.description, 280);
@@ -2246,13 +2730,13 @@ export async function createServerApp(options: AppServerOptions = {}) {
       active: true,
       createdAt: new Date().toISOString(),
     };
-    db.insertListing(listing);
+    await db.insertListing(listing);
     res.status(201).json({ listing });
-  });
+  }));
 
-  app.delete('/api/marketplace/listings/:id', requireAuth, (req, res) => {
+  app.delete('/api/marketplace/listings/:id', requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
-    const listing = db.getListingById(sanitizeText(req.params.id, 48));
+    const listing = await db.getListingById(sanitizeText(req.params.id, 48));
     if (!listing || !listing.active) {
       res.status(404).json({ error: 'Listing not found.' });
       return;
@@ -2261,27 +2745,28 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.status(403).json({ error: 'Only the listing owner can remove it.' });
       return;
     }
-    db.deactivateListing(listing.id);
+    await db.deactivateListing(listing.id);
     res.json({ ok: true });
-  });
+  }));
 
-  app.post('/api/marketplace/checkout', requireAuth, (req, res) => {
+  app.post('/api/marketplace/checkout', walletSensitiveLimiter, requireAuth, idemp('marketplace:checkout'), asyncHandler(async (req, res) => {
     const buyer = res.locals.user as StoredUser;
     const listingId = sanitizeText(req.body?.listingId, 48);
     const quantity = Math.min(100, Math.max(1, Math.floor(Number(req.body?.quantity) || 1)));
     const note = sanitizeText(req.body?.note, 120);
 
     try {
-      const result = db.runInTransaction(() => {
-        const listing = db.getListingById(listingId);
+      const result = await db.runInTransaction(async () => {
+        const listing = await db.getListingById(listingId);
         if (!listing || !listing.active) throw new Error('Listing is no longer available.');
         if (listing.sellerId === buyer.id) throw new Error('You cannot buy your own listing.');
-        const seller = db.getUserById(listing.sellerId);
-        const freshBuyer = db.getUserById(buyer.id)!;
+        const lockedUsers = await db.getUsersByIdsForUpdate([buyer.id, listing.sellerId]);
+        const seller = lockedUsers.get(listing.sellerId);
+        const freshBuyer = lockedUsers.get(buyer.id)!;
         if (!seller) throw new Error('Seller wallet not found.');
 
         const totalAmount = fromMinor(toMinor(listing.price) * quantity);
-        const limitCheck = checkOutflowLimits(freshBuyer, totalAmount);
+        const limitCheck = await checkOutflowLimits(freshBuyer, totalAmount);
         if (limitCheck.ok === false) throw new Error(limitCheck.error);
         if (toMinor(freshBuyer.balance) < toMinor(totalAmount)) {
           throw new Error(`Insufficient balance. Need SLE ${totalAmount.toFixed(2)}.`);
@@ -2326,14 +2811,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
           balanceAfter: freshBuyer.balance,
         };
 
-        db.updateUser(freshBuyer);
-        db.insertOrder(order);
-        db.insertTransaction(buyerTx);
+        await db.updateUser(freshBuyer);
+        await db.insertOrder(order);
+        await db.insertTransaction(buyerTx);
 
         if (!listing.escrowEnabled) {
           seller.balance = fromMinor(toMinor(seller.balance) + toMinor(totalAmount));
-          db.updateUser(seller);
-          db.insertTransaction({
+          await db.updateUser(seller);
+          await db.insertTransaction({
             id: newId('TXN'),
             userId: seller.id,
             type: 'transfer_in',
@@ -2357,32 +2842,32 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.status(201).json({
         order: result.order,
         transaction: result.buyerTx,
-        snapshot: buildSnapshot(result.freshBuyer),
+        snapshot: await buildSnapshot(result.freshBuyer),
       });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Checkout failed.' });
     }
-  });
+  }));
 
-  app.post('/api/orders/:id/release', requireAuth, (req, res) => {
+  app.post('/api/orders/:id/release', walletSensitiveLimiter, requireAuth, idemp('order:release'), asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const orderId = sanitizeText(req.params.id, 48);
 
     try {
-      const order = db.runInTransaction(() => {
-        const existing = db.getOrderById(orderId);
+      const order = await db.runInTransaction(async () => {
+        const existing = await db.getOrderById(orderId, { forUpdate: true });
         if (!existing) throw new Error('Order not found.');
         if (existing.buyerId !== user.id) throw new Error('Only the buyer can confirm delivery and release escrow.');
         if (existing.status !== 'in_escrow') throw new Error('This order is no longer held in escrow.');
-        const seller = db.getUserById(existing.sellerId);
+        const seller = await db.getUserById(existing.sellerId, { forUpdate: true });
         if (!seller) throw new Error('Seller account unavailable.');
 
         const nowIso = new Date().toISOString();
         seller.balance = fromMinor(toMinor(seller.balance) + toMinor(existing.totalAmount));
-        db.updateUser(seller);
-        db.updateOrderStatus(existing.id, 'completed', nowIso);
-        db.updateEscrowHoldTxStatus(existing.id, existing.buyerId, 'completed');
-        db.insertTransaction({
+        await db.updateUser(seller);
+        await db.updateOrderStatus(existing.id, 'completed', nowIso);
+        await db.updateEscrowHoldTxStatus(existing.id, existing.buyerId, 'completed');
+        await db.insertTransaction({
           id: newId('TXN'),
           userId: seller.id,
           type: 'escrow_release',
@@ -2400,32 +2885,32 @@ export async function createServerApp(options: AppServerOptions = {}) {
         });
         return { ...existing, status: 'completed' as const, updatedAt: nowIso };
       });
-      res.json({ order, snapshot: buildSnapshot(user) });
+      res.json({ order, snapshot: await buildSnapshot(user) });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Release failed.';
       res.status(msg.includes('Only the buyer') ? 403 : msg.includes('not found') ? 404 : 400).json({ error: msg });
     }
-  });
+  }));
 
-  app.post('/api/orders/:id/refund', requireAuth, (req, res) => {
+  app.post('/api/orders/:id/refund', walletSensitiveLimiter, requireAuth, idemp('order:refund'), asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const orderId = sanitizeText(req.params.id, 48);
 
     try {
-      const order = db.runInTransaction(() => {
-        const existing = db.getOrderById(orderId);
+      const order = await db.runInTransaction(async () => {
+        const existing = await db.getOrderById(orderId, { forUpdate: true });
         if (!existing) throw new Error('Order not found.');
         if (existing.sellerId !== user.id) throw new Error('Only the seller can issue an escrow refund.');
         if (existing.status !== 'in_escrow') throw new Error('Only in-escrow orders can be refunded.');
-        const buyer = db.getUserById(existing.buyerId);
+        const buyer = await db.getUserById(existing.buyerId, { forUpdate: true });
         if (!buyer) throw new Error('Buyer wallet not found.');
 
         const nowIso = new Date().toISOString();
         buyer.balance = fromMinor(toMinor(buyer.balance) + toMinor(existing.totalAmount));
-        db.updateUser(buyer);
-        db.updateOrderStatus(existing.id, 'refunded', nowIso);
-        db.updateEscrowHoldTxStatus(existing.id, existing.buyerId, 'refunded');
-        db.insertTransaction({
+        await db.updateUser(buyer);
+        await db.updateOrderStatus(existing.id, 'refunded', nowIso);
+        await db.updateEscrowHoldTxStatus(existing.id, existing.buyerId, 'refunded');
+        await db.insertTransaction({
           id: newId('TXN'),
           userId: buyer.id,
           type: 'escrow_refund',
@@ -2443,25 +2928,25 @@ export async function createServerApp(options: AppServerOptions = {}) {
         });
         return { ...existing, status: 'refunded' as const, updatedAt: nowIso };
       });
-      res.json({ order, snapshot: buildSnapshot(user) });
+      res.json({ order, snapshot: await buildSnapshot(user) });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Refund failed.';
       res.status(msg.includes('Only the seller') ? 403 : msg.includes('not found') ? 404 : 400).json({ error: msg });
     }
-  });
+  }));
 
   // ==================== PAYMENT REQUESTS & UTILITIES ====================
-  app.get('/api/payment-requests/:code', (req, res) => {
+  app.get('/api/payment-requests/:code', publicLookupLimiter, asyncHandler(async (req, res) => {
     const code = sanitizeText(req.params.code, 32).toUpperCase();
-    const pr = db.getPaymentRequestByCode(code);
+    const pr = await db.getPaymentRequestByCode(code);
     if (!pr) {
       res.status(404).json({ error: 'Payment request code not found.' });
       return;
     }
     res.json({ paymentRequest: pr });
-  });
+  }));
 
-  app.post('/api/payment-requests', requireAuth, (req, res) => {
+  app.post('/api/payment-requests', requireAuth, idemp('payment_request:create'), asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const title = sanitizeText(req.body?.title, 90);
     const amount = parsePositiveAmount(req.body?.amount, 5_000_000);
@@ -2480,26 +2965,27 @@ export async function createServerApp(options: AppServerOptions = {}) {
       status: 'open',
       createdAt: new Date().toISOString(),
     };
-    db.insertPaymentRequest(pr);
-    res.status(201).json({ paymentRequest: pr, snapshot: buildSnapshot(user) });
-  });
+    await db.insertPaymentRequest(pr);
+    res.status(201).json({ paymentRequest: pr, snapshot: await buildSnapshot(user) });
+  }));
 
-  app.post('/api/payment-requests/:code/pay', requireAuth, (req, res) => {
+  app.post('/api/payment-requests/:code/pay', walletSensitiveLimiter, requireAuth, idemp('payment_request:pay'), asyncHandler(async (req, res) => {
     const payer = res.locals.user as StoredUser;
     const code = sanitizeText(req.params.code, 32).toUpperCase();
 
     try {
-      const result = db.runInTransaction(() => {
-        const pr = db.getPaymentRequestByCode(code);
+      const result = await db.runInTransaction(async () => {
+        const pr = await db.getPaymentRequestByCode(code, { forUpdate: true });
         if (!pr) throw new Error('Payment link not found.');
         if (pr.status !== 'open') throw new Error('This payment request has already been paid.');
         if (pr.creatorId === payer.id) throw new Error('You cannot pay your own payment link.');
 
-        const creator = db.getUserById(pr.creatorId);
-        const freshPayer = db.getUserById(payer.id)!;
+        const lockedUsers = await db.getUsersByIdsForUpdate([payer.id, pr.creatorId]);
+        const creator = lockedUsers.get(pr.creatorId);
+        const freshPayer = lockedUsers.get(payer.id)!;
         if (!creator) throw new Error('Recipient wallet unavailable.');
 
-        const limitCheck = checkOutflowLimits(freshPayer, pr.amount);
+        const limitCheck = await checkOutflowLimits(freshPayer, pr.amount);
         if (limitCheck.ok === false) throw new Error(limitCheck.error);
         if (toMinor(freshPayer.balance) < toMinor(pr.amount)) {
           throw new Error(`Insufficient balance. Need SLE ${pr.amount.toFixed(2)}.`);
@@ -2540,11 +3026,11 @@ export async function createServerApp(options: AppServerOptions = {}) {
           balanceAfter: creator.balance,
         };
 
-        db.updateUser(freshPayer);
-        db.updateUser(creator);
-        db.markPaymentRequestPaid(pr.code, '@' + freshPayer.handle, nowIso);
-        db.insertTransaction(payerTx);
-        db.insertTransaction(creatorTx);
+        await db.updateUser(freshPayer);
+        await db.updateUser(creator);
+        await db.markPaymentRequestPaid(pr.code, '@' + freshPayer.handle, nowIso);
+        await db.insertTransaction(payerTx);
+        await db.insertTransaction(creatorTx);
 
         return {
           payerTx,
@@ -2556,15 +3042,15 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.status(201).json({
         transaction: result.payerTx,
         paymentRequest: result.pr,
-        snapshot: buildSnapshot(result.freshPayer),
+        snapshot: await buildSnapshot(result.freshPayer),
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Payment failed.';
       res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
     }
-  });
+  }));
 
-  app.post('/api/meters', requireAuth, (req, res) => {
+  app.post('/api/meters', requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const provider = typeof req.body?.provider === 'string' ? req.body.provider : 'EDSA';
     const accountNumber = sanitizeText(req.body?.accountNumber, 40);
@@ -2581,21 +3067,21 @@ export async function createServerApp(options: AppServerOptions = {}) {
       label,
       createdAt: new Date().toISOString(),
     };
-    db.insertMeter(meter);
-    res.status(201).json({ meter, snapshot: buildSnapshot(user) });
-  });
+    await db.insertMeter(meter);
+    res.status(201).json({ meter, snapshot: await buildSnapshot(user) });
+  }));
 
-  app.delete('/api/meters/:id', requireAuth, (req, res) => {
+  app.delete('/api/meters/:id', requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
-    const deleted = db.deleteMeter(sanitizeText(req.params.id, 48), user.id);
+    const deleted = await db.deleteMeter(sanitizeText(req.params.id, 48), user.id);
     if (!deleted) {
       res.status(404).json({ error: 'Saved biller not found.' });
       return;
     }
-    res.json({ snapshot: buildSnapshot(user) });
-  });
+    res.json({ snapshot: await buildSnapshot(user) });
+  }));
 
-  app.post('/api/meters/:id/pay', requireAuth, (req, res) => {
+  app.post('/api/meters/:id/pay', walletSensitiveLimiter, requireAuth, idemp('meter:pay'), asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const meterId = sanitizeText(req.params.id, 48);
     const amount = parsePositiveAmount(req.body?.amount, 1_000_000);
@@ -2605,11 +3091,11 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
 
     try {
-      const result = db.runInTransaction(() => {
-        const meter = db.getMeterByIdForUser(meterId, user.id);
+      const result = await db.runInTransaction(async () => {
+        const meter = await db.getMeterByIdForUser(meterId, user.id);
         if (!meter) throw new Error('Saved biller not found.');
-        const freshUser = db.getUserById(user.id)!;
-        const limitCheck = checkOutflowLimits(freshUser, amount);
+        const freshUser = (await db.getUserById(user.id, { forUpdate: true }))!;
+        const limitCheck = await checkOutflowLimits(freshUser, amount);
         if (limitCheck.ok === false) throw new Error(limitCheck.error);
         if (toMinor(freshUser.balance) < toMinor(amount)) {
           throw new Error('Insufficient wallet balance.');
@@ -2635,19 +3121,19 @@ export async function createServerApp(options: AppServerOptions = {}) {
           createdAt: new Date().toISOString(),
           balanceAfter: freshUser.balance,
         };
-        db.updateUser(freshUser);
-        db.insertTransaction(tx);
+        await db.updateUser(freshUser);
+        await db.insertTransaction(tx);
         return { tx, freshUser };
       });
-      res.status(201).json({ transaction: result.tx, snapshot: buildSnapshot(result.freshUser) });
+      res.status(201).json({ transaction: result.tx, snapshot: await buildSnapshot(result.freshUser) });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Bill payment failed.';
       res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
     }
-  });
+  }));
 
   // ==================== VIRTUAL CARDS (ENCRYPTED AT REST, REDACTED BY DEFAULT, SCA REVEAL) ====================
-  app.post('/api/cards', requireAuth, (req, res) => {
+  app.post('/api/cards', walletSensitiveLimiter, requireAuth, idemp('card:create'), asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const label = sanitizeText(req.body?.label, 48);
     const monthlyLimit = parsePositiveAmount(req.body?.monthlyLimit, 1_000_000);
@@ -2662,11 +3148,11 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
 
     try {
-      const card = db.runInTransaction(() => {
-        const freshUser = db.getUserById(user.id)!;
-        const existingCards = db.getUserCards(freshUser.id);
+      const card = await db.runInTransaction(async () => {
+        const freshUser = (await db.getUserById(user.id, { forUpdate: true }))!;
+        const existingCards = await db.getUserCards(freshUser.id);
         const tier = freshUser.kycTier || 'standard';
-        const maxCards = KYC_LIMITS[tier].maxVirtualCards;
+        const maxCards = KYC_TIER_LIMITS[tier].maxVirtualCards;
         if (existingCards.length >= maxCards) {
           throw new Error(`Maximum ${maxCards} virtual cards allowed on ${tier} tier.`);
         }
@@ -2693,8 +3179,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
         if (initialLoad > 0) {
           freshUser.balance = fromMinor(toMinor(freshUser.balance) - toMinor(initialLoad));
-          db.updateUser(freshUser);
-          db.insertTransaction({
+          await db.updateUser(freshUser);
+          await db.insertTransaction({
             id: newId('TXN'),
             userId: freshUser.id,
             type: 'card_load',
@@ -2709,32 +3195,32 @@ export async function createServerApp(options: AppServerOptions = {}) {
             balanceAfter: freshUser.balance,
           });
         }
-        db.insertCard(newCard);
+        await db.insertCard(newCard);
         return newCard;
       });
-      res.status(201).json({ card: toPublicCard(card), snapshot: buildSnapshot(user) });
+      res.status(201).json({ card: toPublicCard(card), snapshot: await buildSnapshot(user) });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to issue virtual card.' });
     }
-  });
+  }));
 
-  app.post('/api/cards/:id/reveal', requireAuth, (req, res) => {
+  app.post('/api/cards/:id/reveal', walletSensitiveLimiter, requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const cardId = sanitizeText(req.params.id, 48);
     const scaToken = sanitizeText(req.body?.scaToken, 128);
-    const card = db.getCardByIdForUser(cardId, user.id);
+    const card = await db.getCardByIdForUser(cardId, user.id);
     if (!card) {
       res.status(404).json({ error: 'Card not found.' });
       return;
     }
 
-    const scaCheck = consumeAndVerifySca(user.id, scaToken, 'card_reveal', card.id.toLowerCase(), 0);
+    const scaCheck = await consumeAndVerifySca(user.id, scaToken, 'card_reveal', card.id.toLowerCase(), 0);
     if (scaCheck.ok === false) {
       res.status(403).json({ error: scaCheck.error });
       return;
     }
 
-    recordSecurityEvent(
+    await recordSecurityEvent(
       user.id,
       'card_revealed',
       scaCheck.method,
@@ -2747,9 +3233,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
       cvv: card.cvv,
       expiry: card.expiry,
     });
-  });
+  }));
 
-  app.post('/api/cards/:id/fund', requireAuth, (req, res) => {
+  app.post('/api/cards/:id/fund', walletSensitiveLimiter, requireAuth, idemp('card:fund'), asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const cardId = sanitizeText(req.params.id, 48);
     const amount = parsePositiveAmount(req.body?.amount, 1_000_000);
@@ -2759,19 +3245,19 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
 
     try {
-      const card = db.runInTransaction(() => {
-        const existingCard = db.getCardByIdForUser(cardId, user.id);
+      const card = await db.runInTransaction(async () => {
+        const existingCard = await db.getCardByIdForUser(cardId, user.id, { forUpdate: true });
         if (!existingCard) throw new Error('Card not found.');
-        const freshUser = db.getUserById(user.id)!;
+        const freshUser = (await db.getUserById(user.id, { forUpdate: true }))!;
         if (toMinor(freshUser.balance) < toMinor(amount)) {
           throw new Error('Insufficient wallet balance.');
         }
 
         freshUser.balance = fromMinor(toMinor(freshUser.balance) - toMinor(amount));
         existingCard.balance = fromMinor(toMinor(existingCard.balance) + toMinor(amount));
-        db.updateUser(freshUser);
-        db.updateCard(existingCard);
-        db.insertTransaction({
+        await db.updateUser(freshUser);
+        await db.updateCard(existingCard);
+        await db.insertTransaction({
           id: newId('TXN'),
           userId: freshUser.id,
           type: 'card_load',
@@ -2787,14 +3273,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
         });
         return existingCard;
       });
-      res.json({ card: toPublicCard(card), snapshot: buildSnapshot(user) });
+      res.json({ card: toPublicCard(card), snapshot: await buildSnapshot(user) });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to load card.';
       res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
     }
-  });
+  }));
 
-  app.post('/api/cards/:id/unload', requireAuth, (req, res) => {
+  app.post('/api/cards/:id/unload', walletSensitiveLimiter, requireAuth, idemp('card:unload'), asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const cardId = sanitizeText(req.params.id, 48);
     const amount = parsePositiveAmount(req.body?.amount, 1_000_000);
@@ -2804,19 +3290,19 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
 
     try {
-      const card = db.runInTransaction(() => {
-        const existingCard = db.getCardByIdForUser(cardId, user.id);
+      const card = await db.runInTransaction(async () => {
+        const existingCard = await db.getCardByIdForUser(cardId, user.id, { forUpdate: true });
         if (!existingCard) throw new Error('Card not found.');
         if (toMinor(existingCard.balance) < toMinor(amount)) {
           throw new Error('Amount exceeds card balance.');
         }
 
-        const freshUser = db.getUserById(user.id)!;
+        const freshUser = (await db.getUserById(user.id, { forUpdate: true }))!;
         existingCard.balance = fromMinor(toMinor(existingCard.balance) - toMinor(amount));
         freshUser.balance = fromMinor(toMinor(freshUser.balance) + toMinor(amount));
-        db.updateCard(existingCard);
-        db.updateUser(freshUser);
-        db.insertTransaction({
+        await db.updateCard(existingCard);
+        await db.updateUser(freshUser);
+        await db.insertTransaction({
           id: newId('TXN'),
           userId: freshUser.id,
           type: 'card_unload',
@@ -2832,16 +3318,16 @@ export async function createServerApp(options: AppServerOptions = {}) {
         });
         return existingCard;
       });
-      res.json({ card: toPublicCard(card), snapshot: buildSnapshot(user) });
+      res.json({ card: toPublicCard(card), snapshot: await buildSnapshot(user) });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to unload card.';
       res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
     }
-  });
+  }));
 
-  app.patch('/api/cards/:id', requireAuth, (req, res) => {
+  app.patch('/api/cards/:id', requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
-    const card = db.getCardByIdForUser(sanitizeText(req.params.id, 48), user.id);
+    const card = await db.getCardByIdForUser(sanitizeText(req.params.id, 48), user.id);
     if (!card) {
       res.status(404).json({ error: 'Card not found.' });
       return;
@@ -2857,11 +3343,11 @@ export async function createServerApp(options: AppServerOptions = {}) {
       }
       card.monthlyLimit = nextLimit;
     }
-    db.updateCard(card);
-    res.json({ card: toPublicCard(card), snapshot: buildSnapshot(user) });
-  });
+    await db.updateCard(card);
+    res.json({ card: toPublicCard(card), snapshot: await buildSnapshot(user) });
+  }));
 
-  app.post('/api/recipients', requireAuth, (req, res) => {
+  app.post('/api/recipients', requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const name = sanitizeText(req.body?.name, 60);
     const handleOrAccount = sanitizeText(req.body?.handleOrAccount, 80);
@@ -2878,19 +3364,19 @@ export async function createServerApp(options: AppServerOptions = {}) {
       channel: channel as StoredRecipient['channel'],
       createdAt: new Date().toISOString(),
     };
-    db.insertRecipient(recipient);
-    res.status(201).json({ recipient, snapshot: buildSnapshot(user) });
-  });
+    await db.insertRecipient(recipient);
+    res.status(201).json({ recipient, snapshot: await buildSnapshot(user) });
+  }));
 
-  app.delete('/api/recipients/:id', requireAuth, (req, res) => {
+  app.delete('/api/recipients/:id', requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
-    const deleted = db.deleteRecipient(sanitizeText(req.params.id, 48), user.id);
+    const deleted = await db.deleteRecipient(sanitizeText(req.params.id, 48), user.id);
     if (!deleted) {
       res.status(404).json({ error: 'Recipient not found.' });
       return;
     }
-    res.json({ snapshot: buildSnapshot(user) });
-  });
+    res.json({ snapshot: await buildSnapshot(user) });
+  }));
 
   // ==================== MERCHANT GATEWAY KEYS, WEBHOOKS & WORKBENCH ====================
   function parseAllowedOriginsInput(raw: unknown): string[] {
@@ -2917,15 +3403,16 @@ export async function createServerApp(options: AppServerOptions = {}) {
       .slice(0, 10);
   }
 
-  app.get('/api/gateway/keys', requireAuth, (_req, res) => {
+  app.get('/api/gateway/keys', requireAuth, asyncHandler(async (_req, res) => {
     const user = res.locals.user as StoredUser;
-    res.json({ keys: db.getActiveKeysForUser(user.id).map(toPublicGatewayKey) });
-  });
+    const keys = await db.getActiveKeysForUser(user.id);
+    res.json({ keys: keys.map(toPublicGatewayKey) });
+  }));
 
-  app.post('/api/gateway/keys', requireAuth, (req, res) => {
+  app.post('/api/gateway/keys', walletSensitiveLimiter, requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const scaToken = sanitizeText(req.body?.scaToken, 128);
-    const scaCheck = consumeAndVerifySca(user.id, scaToken, 'key_manage', 'create', 0);
+    const scaCheck = await consumeAndVerifySca(user.id, scaToken, 'key_manage', 'create', 0);
     if (scaCheck.ok === false) {
       res.status(403).json({ error: scaCheck.error });
       return;
@@ -2963,43 +3450,43 @@ export async function createServerApp(options: AppServerOptions = {}) {
       createdAt,
     };
 
-    db.insertMerchantKey(record);
+    await db.insertMerchantKey(record);
 
-    if (
-      webhookValidation.url &&
-      !db.getWebhooksForUser(user.id).some((w) => w.url === webhookValidation.url)
-    ) {
-      db.insertWebhookEndpoint({
-        id: newId('WHK'),
-        ownerId: user.id,
-        label: `${label} Webhook`,
-        url: webhookValidation.url,
-        mode: 'https',
-        secret: webhookSecret,
-        secretPrefix: webhookSecret.slice(0, 16) + '••••',
-        events: ['checkout.session.created', 'payment.succeeded', 'payment.refunded', 'checkout.session.expired'],
-        active: true,
-        createdAt,
-      });
+    if (webhookValidation.url) {
+      const existingWebhooks = await db.getWebhooksForUser(user.id);
+      if (!existingWebhooks.some((w) => w.url === webhookValidation.url)) {
+        await db.insertWebhookEndpoint({
+          id: newId('WHK'),
+          ownerId: user.id,
+          label: `${label} Webhook`,
+          url: webhookValidation.url,
+          mode: 'https',
+          secret: webhookSecret,
+          secretPrefix: webhookSecret.slice(0, 16) + '••••',
+          events: ['checkout.session.created', 'payment.succeeded', 'payment.refunded', 'checkout.session.expired'],
+          active: true,
+          createdAt,
+        });
+      }
     }
 
-    recordSecurityEvent(user.id, 'gateway_key_created', scaCheck.method, 'success', `Created API key ${publicKey}`);
+    await recordSecurityEvent(user.id, 'gateway_key_created', scaCheck.method, 'success', `Created API key ${publicKey}`);
     res.status(201).json({
       key: toPublicGatewayKey(record),
       secretKey,
       webhookSecret,
     });
-  });
+  }));
 
-  app.patch('/api/integrations/keys/:id', requireAuth, (req, res) => {
+  app.patch('/api/integrations/keys/:id', walletSensitiveLimiter, requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
-    const key = db.getKeyByIdForUser(sanitizeText(req.params.id, 48), user.id);
+    const key = await db.getKeyByIdForUser(sanitizeText(req.params.id, 48), user.id);
     if (!key) {
       res.status(404).json({ error: 'API key not found.' });
       return;
     }
     const scaToken = sanitizeText(req.body?.scaToken, 128);
-    const scaCheck = consumeAndVerifySca(user.id, scaToken, 'key_manage', key.id.toLowerCase(), 0);
+    const scaCheck = await consumeAndVerifySca(user.id, scaToken, 'key_manage', key.id.toLowerCase(), 0);
     if (scaCheck.ok === false) {
       res.status(403).json({ error: scaCheck.error });
       return;
@@ -3017,20 +3504,20 @@ export async function createServerApp(options: AppServerOptions = {}) {
       }
       key.allowedOrigins = parsed;
     }
-    db.updateMerchantKey(key);
-    recordSecurityEvent(user.id, 'gateway_key_updated', scaCheck.method, 'success', `Updated origins/label on ${key.publicKey}`);
+    await db.updateMerchantKey(key);
+    await recordSecurityEvent(user.id, 'gateway_key_updated', scaCheck.method, 'success', `Updated origins/label on ${key.publicKey}`);
     res.json({ key: toPublicGatewayKey(key) });
-  });
+  }));
 
-  app.post('/api/integrations/keys/:id/rotate', requireAuth, (req, res) => {
+  app.post('/api/integrations/keys/:id/rotate', walletSensitiveLimiter, requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
-    const key = db.getKeyByIdForUser(sanitizeText(req.params.id, 48), user.id);
+    const key = await db.getKeyByIdForUser(sanitizeText(req.params.id, 48), user.id);
     if (!key) {
       res.status(404).json({ error: 'API key not found.' });
       return;
     }
     const scaToken = sanitizeText(req.body?.scaToken, 128);
-    const scaCheck = consumeAndVerifySca(user.id, scaToken, 'key_manage', key.id.toLowerCase(), 0);
+    const scaCheck = await consumeAndVerifySca(user.id, scaToken, 'key_manage', key.id.toLowerCase(), 0);
     if (scaCheck.ok === false) {
       res.status(403).json({ error: scaCheck.error });
       return;
@@ -3039,40 +3526,47 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const nextSecretKey = `sk_anbarr_${crypto.randomBytes(24).toString('hex')}`;
     key.secretKeyHash = hashSha256(nextSecretKey);
     key.secretKeyPrefix = nextSecretKey.slice(0, 16) + '••••';
-    db.updateMerchantKey(key);
-    recordSecurityEvent(user.id, 'gateway_key_rotated', scaCheck.method, 'success', `Rotated secret for ${key.publicKey}`);
+    await db.updateMerchantKey(key);
+    await recordSecurityEvent(user.id, 'gateway_key_rotated', scaCheck.method, 'success', `Rotated secret for ${key.publicKey}`);
     res.json({ key: toPublicGatewayKey(key), secretKey: nextSecretKey });
-  });
+  }));
 
-  app.delete('/api/gateway/keys/:id', requireAuth, (req, res) => {
+  app.delete('/api/gateway/keys/:id', walletSensitiveLimiter, requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
-    const key = db.getKeyByIdForUser(sanitizeText(req.params.id, 48), user.id);
+    const key = await db.getKeyByIdForUser(sanitizeText(req.params.id, 48), user.id);
     if (!key) {
       res.status(404).json({ error: 'API key not found.' });
       return;
     }
     const scaToken = sanitizeText(req.body?.scaToken, 128);
-    const scaCheck = consumeAndVerifySca(user.id, scaToken, 'key_manage', key.id.toLowerCase(), 0);
+    const scaCheck = await consumeAndVerifySca(user.id, scaToken, 'key_manage', key.id.toLowerCase(), 0);
     if (scaCheck.ok === false) {
       res.status(403).json({ error: scaCheck.error });
       return;
     }
 
     key.active = false;
-    db.updateMerchantKey(key);
-    recordSecurityEvent(user.id, 'gateway_key_revoked', scaCheck.method, 'success', `Revoked API key ${key.publicKey}`);
+    await db.updateMerchantKey(key);
+    await recordSecurityEvent(user.id, 'gateway_key_revoked', scaCheck.method, 'success', `Revoked API key ${key.publicKey}`);
     res.json({ ok: true });
-  });
+  }));
 
-  app.get('/api/integrations/overview', requireAuth, (_req, res) => {
+  app.get('/api/integrations/overview', requireAuth, asyncHandler(async (_req, res) => {
     const user = res.locals.user as StoredUser;
-    db.expireStaleMerchantSessions(user.id);
+    await db.expireStaleMerchantSessions(user.id);
+    const [keys, webhooks, deliveries, sessionsRes, sandboxInbox] = await Promise.all([
+      db.getActiveKeysForUser(user.id),
+      db.getWebhooksForUser(user.id),
+      db.getDeliveriesForUser(user.id, 40),
+      db.listMerchantSessions(user.id, { limit: 30 }),
+      db.getSandboxInboxForUser(user.id, 25),
+    ]);
     res.json({
-      keys: db.getActiveKeysForUser(user.id).map(toPublicGatewayKey),
-      webhooks: db.getWebhooksForUser(user.id).map(toPublicWebhookEndpoint),
-      deliveries: db.getDeliveriesForUser(user.id, 40).map(toPublicWebhookDelivery),
-      sessions: db.listMerchantSessions(user.id, { limit: 30 }).sessions.map(toPublicSession),
-      sandboxInbox: db.getSandboxInboxForUser(user.id, 25).map((m) => ({
+      keys: keys.map(toPublicGatewayKey),
+      webhooks: webhooks.map(toPublicWebhookEndpoint),
+      deliveries: deliveries.map(toPublicWebhookDelivery),
+      sessions: sessionsRes.sessions.map(toPublicSession),
+      sandboxInbox: sandboxInbox.map((m) => ({
         id: m.id,
         eventId: m.eventId,
         eventType: m.eventType,
@@ -3082,9 +3576,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
         createdAt: m.createdAt,
       })),
     });
-  });
+  }));
 
-  app.post('/api/integrations/webhooks', requireAuth, (req, res) => {
+  app.post('/api/integrations/webhooks', walletSensitiveLimiter, requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const mode: WebhookEndpointMode = req.body?.mode === 'sandbox_inbox' ? 'sandbox_inbox' : 'https';
     const label = sanitizeText(req.body?.label, 60) || (mode === 'sandbox_inbox' ? 'Built-in Sandbox Inbox' : 'Platform Webhook');
@@ -3114,17 +3608,17 @@ export async function createServerApp(options: AppServerOptions = {}) {
       active: true,
       createdAt: new Date().toISOString(),
     };
-    db.insertWebhookEndpoint(endpoint);
-    recordSecurityEvent(user.id, 'webhook_created', 'gateway', 'success', `Added webhook ${endpoint.url}`);
+    await db.insertWebhookEndpoint(endpoint);
+    await recordSecurityEvent(user.id, 'webhook_created', 'gateway', 'success', `Added webhook ${endpoint.url}`);
     res.status(201).json({
       webhook: toPublicWebhookEndpoint(endpoint),
       signingSecret: secret,
     });
-  });
+  }));
 
-  app.patch('/api/integrations/webhooks/:id', requireAuth, (req, res) => {
+  app.patch('/api/integrations/webhooks/:id', requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
-    const endpoint = db.getWebhookById(sanitizeText(req.params.id, 48));
+    const endpoint = await db.getWebhookById(sanitizeText(req.params.id, 48));
     if (!endpoint || endpoint.ownerId !== user.id) {
       res.status(404).json({ error: 'Webhook endpoint not found.' });
       return;
@@ -3160,25 +3654,25 @@ export async function createServerApp(options: AppServerOptions = {}) {
       endpoint.secretPrefix = rotatedSecret.slice(0, 16) + '••••';
     }
 
-    db.updateWebhookEndpoint(endpoint);
-    recordSecurityEvent(user.id, 'webhook_updated', 'gateway', 'success', `Updated webhook ${endpoint.id}`);
+    await db.updateWebhookEndpoint(endpoint);
+    await recordSecurityEvent(user.id, 'webhook_updated', 'gateway', 'success', `Updated webhook ${endpoint.id}`);
     res.json({ webhook: toPublicWebhookEndpoint(endpoint), signingSecret: rotatedSecret });
-  });
+  }));
 
-  app.delete('/api/integrations/webhooks/:id', requireAuth, (req, res) => {
+  app.delete('/api/integrations/webhooks/:id', requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
-    const removed = db.deleteWebhookEndpoint(sanitizeText(req.params.id, 48), user.id);
+    const removed = await db.deleteWebhookEndpoint(sanitizeText(req.params.id, 48), user.id);
     if (!removed) {
       res.status(404).json({ error: 'Webhook endpoint not found.' });
       return;
     }
-    recordSecurityEvent(user.id, 'webhook_deleted', 'gateway', 'success', `Deleted webhook ${removed.url}`);
+    await recordSecurityEvent(user.id, 'webhook_deleted', 'gateway', 'success', `Deleted webhook ${removed.url}`);
     res.json({ ok: true });
-  });
+  }));
 
-  app.post('/api/integrations/webhooks/:id/test', requireAuth, async (req, res) => {
+  app.post('/api/integrations/webhooks/:id/test', walletSensitiveLimiter, requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
-    const endpoint = db.getWebhookById(sanitizeText(req.params.id, 48));
+    const endpoint = await db.getWebhookById(sanitizeText(req.params.id, 48));
     if (!endpoint || endpoint.ownerId !== user.id) {
       res.status(404).json({ error: 'Webhook endpoint not found.' });
       return;
@@ -3213,32 +3707,32 @@ export async function createServerApp(options: AppServerOptions = {}) {
       createdAt,
     };
 
-    db.insertDelivery(delivery);
+    await db.insertDelivery(delivery);
     await executeWebhookDeliveryAttempt(delivery);
-    const updated = db.getDeliveryByIdForUser(delivery.id, user.id) ?? delivery;
+    const updated = (await db.getDeliveryByIdForUser(delivery.id, user.id)) ?? delivery;
     res.json({ delivery: toPublicWebhookDelivery(updated) });
-  });
+  }));
 
-  app.post('/api/integrations/webhooks/deliveries/:id/redeliver', requireAuth, async (req, res) => {
+  app.post('/api/integrations/webhooks/deliveries/:id/redeliver', walletSensitiveLimiter, requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
-    const delivery = db.getDeliveryByIdForUser(sanitizeText(req.params.id, 48), user.id);
+    const delivery = await db.getDeliveryByIdForUser(sanitizeText(req.params.id, 48), user.id);
     if (!delivery) {
       res.status(404).json({ error: 'Webhook delivery record not found.' });
       return;
     }
     if (delivery.maxAttempts <= delivery.attemptCount) {
       delivery.maxAttempts = delivery.attemptCount + 1;
-      db.updateDelivery(delivery);
+      await db.updateDelivery(delivery);
     }
     await executeWebhookDeliveryAttempt(delivery);
-    const updated = db.getDeliveryByIdForUser(delivery.id, user.id) ?? delivery;
+    const updated = (await db.getDeliveryByIdForUser(delivery.id, user.id)) ?? delivery;
     res.json({ delivery: toPublicWebhookDelivery(updated) });
-  });
+  }));
 
-  app.post('/api/integrations/sessions/:sessionId/expire', requireAuth, (req, res) => {
+  app.post('/api/integrations/sessions/:sessionId/expire', requireAuth, idemp('integrations:session:expire'), asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
-    const sessionRecord = db.getCheckoutSessionById(cleanId);
+    const sessionRecord = await db.getCheckoutSessionById(cleanId);
     if (!sessionRecord || sessionRecord.merchantId !== user.id) {
       res.status(404).json({ error: 'Checkout session not found.' });
       return;
@@ -3248,20 +3742,20 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
     sessionRecord.status = 'expired';
-    db.updateCheckoutSession(sessionRecord);
-    dispatchMerchantWebhookEvent(
+    await db.updateCheckoutSession(sessionRecord);
+    await dispatchMerchantWebhookEvent(
       user.id,
       'checkout.session.expired',
       { sessionId: sessionRecord.id, reference: sessionRecord.reference || null },
       sessionRecord.id,
     );
     res.json({ session: toPublicSession(sessionRecord) });
-  });
+  }));
 
-  app.post('/api/integrations/sessions/:sessionId/refund', requireAuth, (req, res) => {
+  app.post('/api/integrations/sessions/:sessionId/refund', walletSensitiveLimiter, requireAuth, idemp('integrations:session:refund'), asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
-    const existing = db.getCheckoutSessionById(cleanId);
+    const existing = await db.getCheckoutSessionById(cleanId);
     if (!existing || existing.merchantId !== user.id) {
       res.status(404).json({ error: 'Checkout session not found.' });
       return;
@@ -3274,7 +3768,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.status(400).json({ error: 'Enter a valid positive refund amount.' });
       return;
     }
-    const result = executeGatewayRefund(cleanId, user.id, parsedAmount, req.body?.reason);
+    const result = await executeGatewayRefund(cleanId, user.id, parsedAmount, req.body?.reason);
     if (result.ok === false) {
       res.status(result.status).json({ error: result.error });
       return;
@@ -3282,25 +3776,16 @@ export async function createServerApp(options: AppServerOptions = {}) {
     res.json({
       session: toPublicSession(result.session),
       refundAmount: result.refundAmount,
-      snapshot: buildSnapshot(user),
+      snapshot: await buildSnapshot(user),
     });
-  });
+  }));
 
   // ==================== SERVER-TO-SERVER PLATFORM REST API (/api/v1/*) ====================
   app.use('/api/v1', apiV1Limiter);
 
-  app.post('/api/v1/checkout/sessions', requireSecretApiKey, (req, res) => {
+  app.post('/api/v1/checkout/sessions', requireSecretApiKey, idemp('v1:checkout:create'), asyncHandler(async (req, res) => {
     const merchant = res.locals.merchantUser as StoredUser;
     const key = res.locals.merchantKey as StoredMerchantKey;
-    const rawIdem = sanitizeText(req.headers['idempotency-key'], 128);
-    const cacheKey = rawIdem ? `${merchant.id}:create_session:${rawIdem}` : '';
-    if (cacheKey) {
-      const cached = db.getIdempotency(cacheKey);
-      if (cached) {
-        res.status(cached.status).json(cached.body);
-        return;
-      }
-    }
 
     const amount = parsePositiveAmount(req.body?.amount, 10_000_000);
     const title = sanitizeText(req.body?.title, 100);
@@ -3323,7 +3808,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
 
-    const sessionRecord = createCheckoutSessionRecord({
+    const sessionRecord = await createCheckoutSessionRecord({
       merchant,
       key,
       amount,
@@ -3341,38 +3826,35 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const checkoutUrl = `${proto}://${host}/?mode=gateway&session=${encodeURIComponent(sessionRecord.id)}`;
 
     const responseBody = { session: toPublicSession(sessionRecord), checkoutUrl };
-    if (cacheKey) {
-      db.saveIdempotency(cacheKey, 201, responseBody);
-    }
     res.status(201).json(responseBody);
-  });
+  }));
 
-  app.get('/api/v1/checkout/sessions', requireSecretApiKey, (req, res) => {
+  app.get('/api/v1/checkout/sessions', requireSecretApiKey, asyncHandler(async (req, res) => {
     const merchant = res.locals.merchantUser as StoredUser;
     const status = sanitizeText(req.query.status, 20) || undefined;
     const reference = sanitizeText(req.query.reference, 64) || undefined;
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
     const offset = Math.max(0, Number(req.query.offset) || 0);
-    const result = db.listMerchantSessions(merchant.id, { status, reference, limit, offset });
+    const result = await db.listMerchantSessions(merchant.id, { status, reference, limit, offset });
     res.json({
       sessions: result.sessions.map(toPublicSession),
       total: result.total,
       hasMore: result.hasMore,
     });
-  });
+  }));
 
-  app.get('/api/v1/checkout/sessions/:sessionId', requireSecretApiKey, (req, res) => {
+  app.get('/api/v1/checkout/sessions/:sessionId', requireSecretApiKey, asyncHandler(async (req, res) => {
     const merchant = res.locals.merchantUser as StoredUser;
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
-    const sessionRecord = db.getCheckoutSessionById(cleanId);
+    const sessionRecord = await db.getCheckoutSessionById(cleanId);
     if (!sessionRecord || sessionRecord.merchantId !== merchant.id) {
       res.status(404).json({ error: 'Checkout session not found.' });
       return;
     }
     if (sessionRecord.status === 'open' && Date.now() > Date.parse(sessionRecord.expiresAt)) {
       sessionRecord.status = 'expired';
-      db.updateCheckoutSession(sessionRecord);
-      dispatchMerchantWebhookEvent(
+      await db.updateCheckoutSession(sessionRecord);
+      await dispatchMerchantWebhookEvent(
         merchant.id,
         'checkout.session.expired',
         { sessionId: sessionRecord.id, reference: sessionRecord.reference || null },
@@ -3380,12 +3862,12 @@ export async function createServerApp(options: AppServerOptions = {}) {
       );
     }
     res.json({ session: toPublicSession(sessionRecord) });
-  });
+  }));
 
-  app.post('/api/v1/checkout/sessions/:sessionId/expire', requireSecretApiKey, (req, res) => {
+  app.post('/api/v1/checkout/sessions/:sessionId/expire', requireSecretApiKey, idemp('v1:checkout:expire'), asyncHandler(async (req, res) => {
     const merchant = res.locals.merchantUser as StoredUser;
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
-    const sessionRecord = db.getCheckoutSessionById(cleanId);
+    const sessionRecord = await db.getCheckoutSessionById(cleanId);
     if (!sessionRecord || sessionRecord.merchantId !== merchant.id) {
       res.status(404).json({ error: 'Checkout session not found.' });
       return;
@@ -3395,27 +3877,28 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
     sessionRecord.status = 'expired';
-    db.updateCheckoutSession(sessionRecord);
-    dispatchMerchantWebhookEvent(
+    await db.updateCheckoutSession(sessionRecord);
+    await dispatchMerchantWebhookEvent(
       merchant.id,
       'checkout.session.expired',
       { sessionId: sessionRecord.id, reference: sessionRecord.reference || null },
       sessionRecord.id,
     );
     res.json({ session: toPublicSession(sessionRecord) });
-  });
+  }));
 
-  app.get('/api/v1/payments/:transactionId', requireSecretApiKey, (req, res) => {
+  app.get('/api/v1/payments/:transactionId', requireSecretApiKey, asyncHandler(async (req, res) => {
     const merchant = res.locals.merchantUser as StoredUser;
     const cleanTxId = sanitizeText(req.params.transactionId, 48).toUpperCase();
-    const sessionRecord = db.findCheckoutSessionForMerchant({
+    const sessionRecord = await db.findCheckoutSessionForMerchant({
       merchantId: merchant.id,
       transactionId: cleanTxId,
     });
-    const tx = db.findTransactionForMerchant(
-      sessionRecord ? sessionRecord.id : cleanTxId,
-      merchant.id,
-    ) ?? db.findTransactionForMerchant(cleanTxId, merchant.id);
+    const tx =
+      (await db.findTransactionForMerchant(
+        sessionRecord ? sessionRecord.id : cleanTxId,
+        merchant.id,
+      )) ?? (await db.findTransactionForMerchant(cleanTxId, merchant.id));
 
     if (!sessionRecord && !tx) {
       res.status(404).json({ error: 'Payment transaction not found.' });
@@ -3425,23 +3908,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
       payment: tx || null,
       session: sessionRecord ? toPublicSession(sessionRecord) : null,
     });
-  });
+  }));
 
-  app.post('/api/v1/refunds', requireSecretApiKey, (req, res) => {
+  app.post('/api/v1/refunds', requireSecretApiKey, idemp('v1:refund:create'), asyncHandler(async (req, res) => {
     const merchant = res.locals.merchantUser as StoredUser;
-    const rawIdem = sanitizeText(req.headers['idempotency-key'], 128);
-    const cacheKey = rawIdem ? `${merchant.id}:create_refund:${rawIdem}` : '';
-    if (cacheKey) {
-      const cached = db.getIdempotency(cacheKey);
-      if (cached) {
-        res.status(cached.status).json(cached.body);
-        return;
-      }
-    }
 
     const sessionId = sanitizeText(req.body?.sessionId, 48).toUpperCase();
     const transactionId = sanitizeText(req.body?.transactionId, 48).toUpperCase();
-    const sessionRecord = db.findCheckoutSessionForMerchant({
+    const sessionRecord = await db.findCheckoutSessionForMerchant({
       merchantId: merchant.id,
       sessionId: sessionId || undefined,
       transactionId: transactionId || undefined,
@@ -3460,7 +3934,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
 
-    const result = executeGatewayRefund(sessionRecord.id, merchant.id, parsedAmount, req.body?.reason);
+    const result = await executeGatewayRefund(sessionRecord.id, merchant.id, parsedAmount, req.body?.reason);
     if (result.ok === false) {
       res.status(result.status).json({ error: result.error });
       return;
@@ -3477,15 +3951,12 @@ export async function createServerApp(options: AppServerOptions = {}) {
       },
       session: toPublicSession(result.session),
     };
-    if (cacheKey) {
-      db.saveIdempotency(cacheKey, 201, responseBody);
-    }
     res.status(201).json(responseBody);
-  });
+  }));
 
-  app.get('/api/v1/balance', requireSecretApiKey, (_req, res) => {
+  app.get('/api/v1/balance', requireSecretApiKey, asyncHandler(async (_req, res) => {
     const merchant = res.locals.merchantUser as StoredUser;
-    const profile = toPublicProfile(merchant);
+    const profile = await toPublicProfile(merchant);
     res.json({
       currency: 'SLE',
       available: profile.balance,
@@ -3493,18 +3964,19 @@ export async function createServerApp(options: AppServerOptions = {}) {
       escrowHeld: profile.escrowHeldBalance,
       merchantHandle: profile.handle,
     });
-  });
+  }));
 
-  app.get('/api/v1/webhooks/deliveries', requireSecretApiKey, (req, res) => {
+  app.get('/api/v1/webhooks/deliveries', requireSecretApiKey, asyncHandler(async (req, res) => {
     const merchant = res.locals.merchantUser as StoredUser;
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
+    const deliveries = await db.getDeliveriesForUser(merchant.id, limit);
     res.json({
-      deliveries: db.getDeliveriesForUser(merchant.id, limit).map(toPublicWebhookDelivery),
+      deliveries: deliveries.map(toPublicWebhookDelivery),
     });
-  });
+  }));
 
   // ==================== EMBEDDED GATEWAY CHECKOUT SESSIONS ====================
-  app.post('/api/gateway/sessions', (req, res) => {
+  app.post('/api/gateway/sessions', gatewaySessionCreateLimiter, gatewayCreateIdempotency, asyncHandler(async (req, res) => {
     const amount = parsePositiveAmount(req.body?.amount, 10_000_000);
     const title = sanitizeText(req.body?.title, 100);
     const reference = sanitizeText(req.body?.reference, 64) || undefined;
@@ -3529,21 +4001,22 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
     let key: StoredMerchantKey | undefined;
     if (bearerToken.startsWith('sk_anbarr_')) {
-      key = db.getAllActiveKeys().find((k) => verifySha256TimingSafe(bearerToken, k.secretKeyHash));
+      const allKeys = await db.getAllActiveKeys();
+      key = allKeys.find((k) => verifySha256TimingSafe(bearerToken, k.secretKeyHash));
       if (!key) {
         res.status(401).json({ error: 'Invalid or revoked secret gateway key.' });
         return;
       }
       key.lastUsedAt = new Date().toISOString();
-      db.updateMerchantKey(key);
+      await db.updateMerchantKey(key);
     } else if (publicKeyInput) {
-      const found = db.getKeyByPublicKey(publicKeyInput, true);
+      const found = await db.getKeyByPublicKey(publicKeyInput, true);
       if (!found) {
         res.status(404).json({ error: 'Merchant publishable key not found or revoked.' });
         return;
       }
       key = found;
-      const sessionUser = getSessionUser(req);
+      const sessionUser = await getSessionUser(req);
       const isKeyOwner = sessionUser && sessionUser.id === key.ownerId;
       const reqOrigin = req.get('origin') || rawParentOrigin;
       if (!isKeyOwner && !isOriginAllowed(reqOrigin, key.allowedOrigins)) {
@@ -3555,7 +4028,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
 
-    const merchant = db.getUserById(key.ownerId);
+    const merchant = await db.getUserById(key.ownerId);
     if (!merchant) {
       res.status(404).json({ error: 'Merchant account not found.' });
       return;
@@ -3566,7 +4039,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         ? rawParentOrigin
         : undefined;
 
-    const sessionRecord = createCheckoutSessionRecord({
+    const sessionRecord = await createCheckoutSessionRecord({
       merchant,
       key,
       amount,
@@ -3579,19 +4052,19 @@ export async function createServerApp(options: AppServerOptions = {}) {
       parentOrigin: verifiedParentOrigin,
     });
     res.status(201).json({ session: toPublicSession(sessionRecord) });
-  });
+  }));
 
-  app.get('/api/gateway/sessions/:sessionId', (req, res) => {
+  app.get('/api/gateway/sessions/:sessionId', publicLookupLimiter, asyncHandler(async (req, res) => {
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
-    const sessionRecord = db.getCheckoutSessionById(cleanId);
+    const sessionRecord = await db.getCheckoutSessionById(cleanId);
     if (!sessionRecord) {
       res.status(404).json({ error: 'Checkout session not found.' });
       return;
     }
     if (sessionRecord.status === 'open' && Date.now() > Date.parse(sessionRecord.expiresAt)) {
       sessionRecord.status = 'expired';
-      db.updateCheckoutSession(sessionRecord);
-      dispatchMerchantWebhookEvent(
+      await db.updateCheckoutSession(sessionRecord);
+      await dispatchMerchantWebhookEvent(
         sessionRecord.merchantId,
         'checkout.session.expired',
         { sessionId: sessionRecord.id, reference: sessionRecord.reference || null },
@@ -3599,12 +4072,12 @@ export async function createServerApp(options: AppServerOptions = {}) {
       );
     }
     res.json({ session: toPublicGatewayCheckoutView(sessionRecord) });
-  });
+  }));
 
-  app.post('/api/gateway/sessions/:sessionId/authorize', requireAuth, (req, res) => {
+  app.post('/api/gateway/sessions/:sessionId/authorize', scaLimiter, requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
-    const sessionRecord = db.getCheckoutSessionById(cleanId);
+    const sessionRecord = await db.getCheckoutSessionById(cleanId);
     if (!sessionRecord) {
       res.status(404).json({ error: 'Checkout session not found.' });
       return;
@@ -3615,7 +4088,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
     if (Date.now() > Date.parse(sessionRecord.expiresAt)) {
       sessionRecord.status = 'expired';
-      db.updateCheckoutSession(sessionRecord);
+      await db.updateCheckoutSession(sessionRecord);
       res.status(400).json({ error: 'Checkout session expired.' });
       return;
     }
@@ -3627,13 +4100,13 @@ export async function createServerApp(options: AppServerOptions = {}) {
         res.status(400).json({ error: 'Enter a valid numeric PIN.' });
         return;
       }
-      const pinCheck = verifyUserPinWithLockout(user, pin);
+      const pinCheck = await verifyUserPinWithLockout(user, pin);
       if (pinCheck.ok === false) {
         res.status(pinCheck.status).json({ error: pinCheck.error });
         return;
       }
     } else {
-      const bioCheck = verifyBiometricAssertionForUser(user, {
+      const bioCheck = await verifyBiometricAssertionForUser(user, {
         challengeId: sanitizeText(req.body?.challengeId, 64),
         credentialId: sanitizeText(req.body?.credentialId, 512),
         clientDataJSON: typeof req.body?.clientDataJSON === 'string' ? req.body.clientDataJSON : '',
@@ -3641,14 +4114,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
         signature: typeof req.body?.signature === 'string' ? req.body.signature : '',
       });
       if (bioCheck.ok === false) {
-        recordSecurityEvent(user.id, 'login_failed', 'biometric', 'failure', `Gateway SCA rejected: ${bioCheck.error}`);
+        await recordSecurityEvent(user.id, 'login_failed', 'biometric', 'failure', `Gateway SCA rejected: ${bioCheck.error}`);
         res.status(401).json({ error: bioCheck.error });
         return;
       }
     }
 
     const scaToken = `sca_${crypto.randomBytes(24).toString('hex')}`;
-    db.saveScaAuthorization(hashSha256(scaToken), {
+    await db.saveScaAuthorization(hashSha256(scaToken), {
       userId: user.id,
       action: 'gateway_pay',
       target: sessionRecord.id,
@@ -3656,7 +4129,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       method,
       expiresAt: Date.now() + SCA_TTL_MS,
     });
-    recordSecurityEvent(
+    await recordSecurityEvent(
       user.id,
       'sca_authorized',
       method,
@@ -3664,28 +4137,29 @@ export async function createServerApp(options: AppServerOptions = {}) {
       `Dynamic-linked SCA issued for ${sessionRecord.id} (SLE ${sessionRecord.amount})`,
     );
     res.json({ scaToken, expiresInSeconds: 120 });
-  });
+  }));
 
-  app.post('/api/gateway/sessions/:sessionId/pay', requireAuth, (req, res) => {
+  app.post('/api/gateway/sessions/:sessionId/pay', walletSensitiveLimiter, requireAuth, idemp('gateway:session:pay'), asyncHandler(async (req, res) => {
     const payer = res.locals.user as StoredUser;
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
     const scaToken = sanitizeText(req.body?.scaToken, 128);
 
-    const scaRecord = db.consumeScaAuthorization(scaToken);
+    let auditFailureMessage: string | null = null;
 
     try {
-      const result = db.runInTransaction(() => {
-        const sessionRecord = db.getCheckoutSessionById(cleanId);
+      const result = await db.runInTransaction(async () => {
+        const sessionRecord = await db.getCheckoutSessionById(cleanId, { forUpdate: true });
         if (!sessionRecord) throw new Error('NOT_FOUND:Checkout session not found.');
         if (sessionRecord.status !== 'open') {
           throw new Error(`BAD_REQUEST:Checkout session is already ${sessionRecord.status}.`);
         }
         if (Date.now() > Date.parse(sessionRecord.expiresAt)) {
           sessionRecord.status = 'expired';
-          db.updateCheckoutSession(sessionRecord);
-          throw new Error('BAD_REQUEST:Checkout session expired.');
+          await db.updateCheckoutSession(sessionRecord);
+          return { ok: false as const, status: 400, error: 'Checkout session expired.' };
         }
 
+        const scaRecord = await db.consumeScaAuthorization(scaToken);
         if (
           !scaRecord ||
           scaRecord.userId !== payer.id ||
@@ -3693,13 +4167,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
           scaRecord.target !== sessionRecord.id ||
           scaRecord.amountMinor !== toMinor(sessionRecord.amount)
         ) {
-          recordSecurityEvent(
-            payer.id,
-            'login_failed',
-            'gateway',
-            'blocked',
-            `Rejected gateway settlement for ${sessionRecord.id}: invalid or mismatched SCA token`,
-          );
+          auditFailureMessage = `Rejected gateway settlement for ${sessionRecord.id}: invalid or mismatched SCA token`;
           throw new Error('FORBIDDEN:Strong Customer Authentication (PIN or fingerprint) is required before payment.');
         }
 
@@ -3707,8 +4175,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
           throw new Error('BAD_REQUEST:Switch to a buyer account to pay your own merchant checkout.');
         }
 
-        const freshPayer = db.getUserById(payer.id)!;
-        const limitCheck = checkOutflowLimits(freshPayer, sessionRecord.amount);
+        const lockedUsers = await db.getUsersByIdsForUpdate([payer.id, sessionRecord.merchantId]);
+        const freshPayer = lockedUsers.get(payer.id)!;
+        const limitCheck = await checkOutflowLimits(freshPayer, sessionRecord.amount);
         if (limitCheck.ok === false) throw new Error(`BAD_REQUEST:${limitCheck.error}`);
 
         const amountMinor = toMinor(sessionRecord.amount);
@@ -3716,7 +4185,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
           throw new Error('BAD_REQUEST:Insufficient Anbarr Pay wallet balance.');
         }
 
-        const merchant = db.getUserById(sessionRecord.merchantId);
+        const merchant = lockedUsers.get(sessionRecord.merchantId);
         if (!merchant) throw new Error('NOT_FOUND:Merchant wallet unavailable.');
 
         // Hold 15% in merchant refund reserve so partial/dispute refunds remain liquid
@@ -3762,7 +4231,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
           balanceAfter: merchant.balance,
         };
 
-        const key = db.getKeyByPublicKey(sessionRecord.publicKey, false);
+        const key = await db.getKeyByPublicKey(sessionRecord.publicKey, false);
         const signingSecret = key?.webhookSecret || crypto.randomBytes(32).toString('hex');
         const proofPayload = {
           sessionId: sessionRecord.id,
@@ -3786,12 +4255,12 @@ export async function createServerApp(options: AppServerOptions = {}) {
         sessionRecord.proofSignature = proofSignature;
         sessionRecord.paidAt = nowIso;
 
-        db.updateUser(freshPayer);
-        db.updateUser(merchant);
-        db.updateCheckoutSession(sessionRecord);
-        db.insertTransaction(payerTx);
-        db.insertTransaction(merchantTx);
-        recordSecurityEvent(
+        await db.updateUser(freshPayer);
+        await db.updateUser(merchant);
+        await db.updateCheckoutSession(sessionRecord);
+        await db.insertTransaction(payerTx);
+        await db.insertTransaction(merchantTx);
+        await recordSecurityEvent(
           freshPayer.id,
           'gateway_payment',
           scaRecord.method,
@@ -3799,10 +4268,15 @@ export async function createServerApp(options: AppServerOptions = {}) {
           `Settled ${sessionRecord.id} (SLE ${sessionRecord.amount}) to ${sessionRecord.merchantHandle}`,
         );
 
-        return { sessionRecord, payerTx, proofSignature, proofPayload, freshPayer, merchantId: merchant.id };
+        return { ok: true as const, sessionRecord, payerTx, proofSignature, proofPayload, freshPayer, merchantId: merchant.id };
       });
 
-      dispatchMerchantWebhookEvent(
+      if (result.ok === false) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+
+      await dispatchMerchantWebhookEvent(
         result.merchantId,
         'payment.succeeded',
         result.proofPayload,
@@ -3813,28 +4287,54 @@ export async function createServerApp(options: AppServerOptions = {}) {
         session: toPublicSession(result.sessionRecord),
         transaction: result.payerTx,
         proofSignature: result.proofSignature,
-        snapshot: buildSnapshot(result.freshPayer),
+        snapshot: await buildSnapshot(result.freshPayer),
       });
     } catch (err) {
+      if (auditFailureMessage) {
+        await recordSecurityEvent(payer.id, 'login_failed', 'gateway', 'blocked', auditFailureMessage).catch(() => {});
+      }
       const rawMsg = err instanceof Error ? err.message : 'BAD_REQUEST:Payment failed.';
       const [code, ...rest] = rawMsg.split(':');
       const msg = rest.length > 0 ? rest.join(':') : rawMsg;
       const status = code === 'NOT_FOUND' ? 404 : code === 'FORBIDDEN' ? 403 : 400;
       res.status(status).json({ error: msg });
     }
+  }));
+
+  app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('Unhandled API error:', err);
+    if (res.headersSent) return;
+    const message =
+      err instanceof Error && err.message
+        ? err.message
+        : 'Service temporarily unavailable. Please try again shortly.';
+    const status = message.includes('temporarily unavailable') ? 503 : 500;
+    res.status(status).json({ error: message });
   });
 
-  // Persistent SQLite-backed webhook retry worker
+  // Persistent PostgreSQL-backed webhook retry worker
   let retryTimer: NodeJS.Timeout | null = null;
   if (!options.disableWorker) {
     retryTimer = setInterval(() => {
-      const due = db.claimDueWebhookDeliveries(10);
-      for (const delivery of due) {
-        void executeWebhookDeliveryAttempt(delivery);
-      }
+      void db
+        .claimDueWebhookDeliveries(10)
+        .then((due) => {
+          for (const delivery of due) {
+            void executeWebhookDeliveryAttempt(delivery).catch((err) =>
+              console.error('Webhook retry delivery error:', err),
+            );
+          }
+        })
+        .catch((err) => {
+          console.error('Webhook retry polling error:', err);
+        });
     }, 5000);
     retryTimer.unref();
   }
+
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
 
   if (options.attachVite !== false) {
     if (!IS_PROD) {
@@ -3860,11 +4360,6 @@ export async function createServerApp(options: AppServerOptions = {}) {
     db,
     close: () => {
       if (retryTimer) clearInterval(retryTimer);
-      try {
-        db.sqlite.close();
-      } catch {
-        // ignore double close
-      }
     },
   };
 }

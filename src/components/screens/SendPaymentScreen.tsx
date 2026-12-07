@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { AuthGate } from '../AuthGate';
+import { SecurityChallengeContext, SecurityChallengeModal } from '../SecurityChallengeModal';
 import { api, channelLabel, computeTransferFee, formatSLE } from '../../lib/api';
 import {
   DirectoryUser,
@@ -34,6 +35,7 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
   const [reviewing, setReviewing] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [scaContext, setScaContext] = useState<SecurityChallengeContext | null>(null);
 
   const [directoryMatches, setDirectoryMatches] = useState<DirectoryUser[]>([]);
 
@@ -95,33 +97,48 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
     setReviewing(true);
   };
 
-  const handleConfirmSend = async () => {
+  const handleConfirmSend = () => {
     setError(null);
-    setSending(true);
-    try {
-      const res = await api.sendTransfer({
-        amount: parsedAmount,
-        channel,
-        recipient: recipientInput.trim(),
-        recipientName: recipientName.trim() || undefined,
-        note: note.trim() || 'Payment',
-        useEscrow: channel === 'anbarr' && useEscrow,
-      });
-      setReviewing(false);
-      onSnapshotUpdate(
-        res.snapshot,
-        res.order
-          ? `Held ${formatSLE(parsedAmount)} in buyer escrow`
-          : `Sent ${formatSLE(parsedAmount)}`,
-      );
-      onSelectTransaction(res.transaction);
-      onNavigate('receipt');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Transfer failed.');
-      setReviewing(false);
-    } finally {
-      setSending(false);
-    }
+    const cleanRecipient = recipientInput.trim();
+    setScaContext({
+      mode: 'action-sca',
+      identifier: snapshot.user.handle,
+      displayName: snapshot.user.name,
+      biometricsEnrolled: snapshot.user.biometricsEnabled,
+      action: 'transfer',
+      target: cleanRecipient.toLowerCase(),
+      amount: parsedAmount,
+      title: `Send ${formatSLE(parsedAmount)}`,
+      subtitle: `To ${recipientName ? `${recipientName} (${cleanRecipient})` : cleanRecipient}`,
+      onAuthorized: async (scaToken) => {
+        setSending(true);
+        try {
+          const res = await api.sendTransfer({
+            amount: parsedAmount,
+            channel,
+            recipient: cleanRecipient,
+            recipientName: recipientName.trim() || undefined,
+            note: note.trim() || 'Payment',
+            useEscrow: channel === 'anbarr' && useEscrow,
+            scaToken,
+          });
+          setReviewing(false);
+          onSnapshotUpdate(
+            res.snapshot,
+            res.order
+              ? `Held ${formatSLE(parsedAmount)} in buyer escrow`
+              : `Sent ${formatSLE(parsedAmount)}`,
+          );
+          onSelectTransaction(res.transaction);
+          onNavigate('receipt');
+        } catch (err) {
+          setError(err instanceof Error ? err.message : 'Transfer failed.');
+          setReviewing(false);
+        } finally {
+          setSending(false);
+        }
+      },
+    });
   };
 
   const handleSaveRecipient = async (e: React.FormEvent) => {
@@ -548,6 +565,12 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
           </aside>
         </div>
       )}
+
+      <SecurityChallengeModal
+        open={Boolean(scaContext)}
+        context={scaContext}
+        onClose={() => setScaContext(null)}
+      />
     </div>
   );
 };

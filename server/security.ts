@@ -324,20 +324,103 @@ export function verifyWebhookSignatureHeader(
   return crypto.timingSafeEqual(a, b);
 }
 
-export function createRateLimiter(options: {
+function expandIpv6ToHextets(ip: string): string[] | null {
+  const [head, tail] = ip.split('::');
+  if (ip.includes('::') && ip.indexOf('::') !== ip.lastIndexOf('::')) {
+    return null;
+  }
+  const headParts = head ? head.split(':').filter(Boolean) : [];
+  const tailParts = tail ? tail.split(':').filter(Boolean) : [];
+  const missing = 8 - (headParts.length + tailParts.length);
+  if (!ip.includes('::') && headParts.length !== 8) return null;
+  if (ip.includes('::') && missing < 0) return null;
+
+  const full = ip.includes('::')
+    ? [...headParts, ...Array<string>(missing).fill('0'), ...tailParts]
+    : headParts;
+  if (full.length !== 8) return null;
+  return full.map((part) => part.padStart(4, '0').toLowerCase());
+}
+
+export function normalizeClientIp(rawIp: string | undefined): string {
+  if (!rawIp) return 'unknown';
+  let cleaned = rawIp.trim().replace(/^\[|\]$/g, '');
+  const zoneIndex = cleaned.indexOf('%');
+  if (zoneIndex !== -1) {
+    cleaned = cleaned.slice(0, zoneIndex);
+  }
+  if (!cleaned) return 'unknown';
+
+  const lower = cleaned.toLowerCase();
+  if (lower.startsWith('::ffff:')) {
+    const mappedV4 = lower.slice(7);
+    if (net.isIPv4(mappedV4)) return mappedV4;
+  }
+  if (net.isIPv4(lower)) {
+    return lower;
+  }
+  if (net.isIPv6(lower)) {
+    if (lower === '::1') return '::1';
+    if (lower === '::') return '::';
+    const hextets = expandIpv6ToHextets(lower);
+    if (hextets) {
+      // Group global IPv6 clients by /64 prefix to prevent trivial SLAAC host-bit rotation bypasses
+      return `${hextets.slice(0, 4).join(':')}::/64`;
+    }
+    return lower;
+  }
+  return lower;
+}
+
+export function extractClientIp(req: Request): string {
+  const candidate = req.ip || req.socket?.remoteAddress || 'unknown';
+  return normalizeClientIp(candidate);
+}
+
+export interface RateLimiterOptions {
   windowMs: number;
   max: number;
+  bucket?: string;
   message?: string;
-}) {
+  maxTrackedKeys?: number;
+  skip?: (req: Request) => boolean;
+  keySuffix?: (req: Request) => string | undefined;
+  onLimitReached?: (req: Request, clientIp: string, bucket: string) => void;
+}
+
+export function createRateLimiter(options: RateLimiterOptions) {
   const hits = new Map<string, number[]>();
+  const maxTrackedKeys = Math.max(100, options.maxTrackedKeys ?? 10_000);
+
+  const sweepIntervalMs = Math.min(Math.max(options.windowMs, 30_000), 5 * 60_000);
+  const sweepTimer = setInterval(() => {
+    const cutoff = Date.now() - options.windowMs;
+    for (const [key, stamps] of hits.entries()) {
+      const fresh = stamps.filter((ts) => ts > cutoff);
+      if (fresh.length === 0) {
+        hits.delete(key);
+      } else if (fresh.length !== stamps.length) {
+        hits.set(key, fresh);
+      }
+    }
+  }, sweepIntervalMs);
+  sweepTimer.unref();
 
   return (req: Request, res: Response, next: NextFunction): void => {
-    const rawIp =
-      (req.headers['x-forwarded-for'] as string | undefined)?.split(',')[0]?.trim() ||
-      req.ip ||
-      req.socket.remoteAddress ||
-      'unknown';
-    const key = `${rawIp}:${req.baseUrl}${req.path}`;
+    if (options.skip?.(req)) {
+      next();
+      return;
+    }
+
+    const clientIp = extractClientIp(req);
+    const routePattern =
+      typeof req.route?.path === 'string'
+        ? `${req.baseUrl}${req.route.path}`
+        : `${req.baseUrl}${req.path}`.replace(/\/+$/, '') || '/';
+    const bucket = options.bucket || routePattern;
+    const suffix = options.keySuffix?.(req);
+    const key = suffix ? `${bucket}:${clientIp}:${suffix}` : `${bucket}:${clientIp}`;
+
     const now = Date.now();
     const cutoff = now - options.windowMs;
     const prev = (hits.get(key) ?? []).filter((ts) => ts > cutoff);
@@ -345,23 +428,43 @@ export function createRateLimiter(options: {
     if (prev.length >= options.max) {
       const oldest = prev[0] ?? now;
       const retryAfterSec = Math.max(1, Math.ceil((oldest + options.windowMs - now) / 1000));
+      hits.delete(key);
+      hits.set(key, prev);
+
+      res.setHeader('RateLimit-Limit', String(options.max));
+      res.setHeader('RateLimit-Remaining', '0');
+      res.setHeader('RateLimit-Reset', String(retryAfterSec));
       res.setHeader('Retry-After', String(retryAfterSec));
+      options.onLimitReached?.(req, clientIp, bucket);
       res.status(429).json({
         error: options.message || `Too many requests. Try again in ${retryAfterSec}s.`,
+        retryAfterSeconds: retryAfterSec,
       });
       return;
     }
 
     prev.push(now);
+    hits.delete(key);
     hits.set(key, prev);
 
-    if (hits.size > 5000) {
+    if (hits.size > maxTrackedKeys) {
       for (const [k, stamps] of hits.entries()) {
         if (stamps.every((t) => t <= cutoff)) {
           hits.delete(k);
         }
       }
+      while (hits.size > maxTrackedKeys) {
+        const oldestKey = hits.keys().next().value;
+        if (!oldestKey) break;
+        hits.delete(oldestKey);
+      }
     }
+
+    const remaining = Math.max(0, options.max - prev.length);
+    const resetSec = Math.max(1, Math.ceil(((prev[0] ?? now) + options.windowMs - now) / 1000));
+    res.setHeader('RateLimit-Limit', String(options.max));
+    res.setHeader('RateLimit-Remaining', String(remaining));
+    res.setHeader('RateLimit-Reset', String(resetSec));
 
     next();
   };

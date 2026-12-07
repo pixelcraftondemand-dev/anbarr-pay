@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { sendPinnedHttpsWebhook, validateHttpsWebhookUrl } from './security';
+import { sendPinnedHttpsWebhook, validateHttpsWebhookUrl } from './security.ts';
 
 export interface OtpDispatchResult {
   ok: true;

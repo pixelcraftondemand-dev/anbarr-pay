@@ -1,12 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { api, setAuthToken } from '../../lib/api';
+import { api } from '../../lib/api';
 import {
   detectDeviceLabel,
   enrollDeviceBiometric,
   isPlatformBiometricsSupported,
-  signInWithDeviceBiometric,
 } from '../../lib/webauthn';
-import { AccountRole, UserProfile, WorkspaceSnapshot } from '../../types';
+import { UserProfile, WorkspaceSnapshot } from '../../types';
+import { FintechAuthFlow } from '../FintechAuthFlow';
 import { PinPad } from '../PinPad';
 import { PWAInstallButton } from '../PWAInstallButton';
 import {
@@ -68,20 +68,8 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
       return '';
     }
   });
-  const [authTab, setAuthTab] = useState<'login' | 'register'>(() =>
-    savedHandle ? 'login' : 'register',
-  );
-  const [usePasswordLogin, setUsePasswordLogin] = useState(false);
-  const [identifier, setIdentifier] = useState(savedHandle);
-  const [password, setPassword] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
-
-  // Registration fields
-  const [name, setName] = useState('');
-  const [handle, setHandle] = useState('');
-  const [email, setEmail] = useState('');
-  const [phone, setPhone] = useState('');
-  const [role, setRole] = useState<AccountRole>('merchant');
+  const [preferredFlowStep, setPreferredFlowStep] = useState<'contact' | 'password'>('contact');
+  const [flowHint, setFlowHint] = useState(savedHandle);
 
   // Onboarding PIN setup states
   const [setupStage, setSetupStage] = useState<'choose' | 'confirm' | 'biometric'>('choose');
@@ -108,12 +96,23 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
     return () => window.clearInterval(interval);
   }, []);
 
+  useEffect(() => {
+    if (onboardingUser?.id) {
+      setSetupStage('choose');
+      setFirstPin('');
+      setConfirmPin('');
+      setSetupSnapshot(null);
+      setError(null);
+      setInfoMsg(null);
+    }
+  }, [onboardingUser?.id]);
+
   const dailyWisdom = getDailyWisdom(new Date(`${dateKey}T12:00:00`));
-  const isRecognizedDevice = Boolean(savedHandle && identifier.trim() === savedHandle);
 
   const rememberIdentifier = (val: string) => {
     const clean = val.trim();
     setSavedHandle(clean);
+    setFlowHint(clean);
     try {
       if (clean) {
         localStorage.setItem(LAST_HANDLE_STORAGE_KEY, clean);
@@ -135,16 +134,16 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
         onUnlockSuccess(snap);
       },
       onFallbackPassword: () => {
-        setAuthTab('login');
-        setUsePasswordLogin(true);
+        setFlowHint(lockedUser.handle);
+        setPreferredFlowStep('password');
         onSwitchAccount();
       },
     });
     setChallengeOpen(true);
   };
 
-  const openSignInChallenge = async () => {
-    const cleanId = identifier.trim();
+  const openSignInChallengeFor = async (rawIdentifier: string) => {
+    const cleanId = rawIdentifier.trim();
     if (!cleanId) {
       setError('Enter your @handle or email address first.');
       return;
@@ -156,7 +155,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
         const res = await api.getUnlockProfile(cleanId);
         if (!res.found || !res.profile) {
           setError(
-            `No account found for ${cleanId}. Switch to Register to create your wallet and ${APP_LOCK_CONFIG.pinLength}-digit PIN.`,
+            `No account found for ${cleanId}. Continue with your phone or email to create a new wallet.`,
           );
           return;
         }
@@ -178,7 +177,9 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
         onAuthSuccess(snap);
       },
       onFallbackPassword: () => {
-        setUsePasswordLogin(true);
+        setFlowHint(cleanId);
+        setPreferredFlowStep('password');
+        setChallengeOpen(false);
       },
     });
     setChallengeOpen(true);
@@ -239,52 +240,6 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
       setError(err instanceof Error ? err.message : 'Unable to enable biometrics.');
     } finally {
       setBiometricBusy(false);
-    }
-  };
-
-  const handleBiometricSignIn = async () => {
-    const cleanId = identifier.trim();
-    if (!cleanId) {
-      setError('Enter your @handle or email first to verify your passkey.');
-      return;
-    }
-    setError(null);
-    setBiometricBusy(true);
-    try {
-      const res = await signInWithDeviceBiometric(cleanId);
-      setAuthToken(res.token);
-      rememberIdentifier(res.snapshot.user.handle);
-      onAuthSuccess(res.snapshot);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Fingerprint sign-in failed.');
-    } finally {
-      setBiometricBusy(false);
-    }
-  };
-
-  const handlePasswordOrRegisterSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setBusy(true);
-    try {
-      if (authTab === 'register') {
-        const res = await api.register({ name, handle, email, phone, role, password });
-        setAuthToken(res.token);
-        rememberIdentifier(res.snapshot.user.handle);
-        setSetupStage('choose');
-        setFirstPin('');
-        setConfirmPin('');
-        onAuthSuccess(res.snapshot);
-      } else {
-        const res = await api.login({ identifier, password });
-        setAuthToken(res.token);
-        rememberIdentifier(res.snapshot.user.handle);
-        onAuthSuccess(res.snapshot);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed.');
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -456,6 +411,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
                       onClick={() => {
                         setError(null);
                         setChallengeOpen(false);
+                        setPreferredFlowStep('contact');
                         onSwitchAccount();
                       }}
                       className="text-xs font-semibold text-primary hover:underline cursor-pointer whitespace-nowrap shrink-0"
@@ -494,8 +450,8 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          setAuthTab('login');
-                          setUsePasswordLogin(true);
+                          setFlowHint(lockedUser.handle);
+                          setPreferredFlowStep('password');
                           onSwitchAccount();
                         }}
                         className="font-semibold text-primary hover:underline cursor-pointer whitespace-nowrap"
@@ -615,328 +571,20 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
                   )}
                 </div>
               ) : (
-                /* CASE 3: STREAMLINED SIGN IN / CREATE ACCOUNT */
-                <div className="space-y-6">
-                  <div className="flex items-center justify-between gap-4 pb-4 border-b border-border">
-                    <div>
-                      <h2 className="font-display text-xl font-bold text-ink">
-                        {authTab === 'login' ? 'Sign in to Anbarr Pay' : 'Open your SLE wallet'}
-                      </h2>
-                      <p className="text-xs text-ink-muted mt-0.5">
-                        {authTab === 'login'
-                          ? `Use your ${APP_LOCK_CONFIG.pinLength}-digit PIN, device fingerprint, or password`
-                          : 'Set up your personal or merchant wallet in under a minute'}
-                      </p>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-1 p-1 bg-surface-muted rounded-xl shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAuthTab('login');
-                          setError(null);
-                        }}
-                        className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-                          authTab === 'login'
-                            ? 'bg-surface-card text-ink shadow-xs'
-                            : 'text-ink-muted hover:text-ink'
-                        }`}
-                      >
-                        Sign In
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAuthTab('register');
-                          setError(null);
-                        }}
-                        className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-                          authTab === 'register'
-                            ? 'bg-surface-card text-ink shadow-xs'
-                            : 'text-ink-muted hover:text-ink'
-                        }`}
-                      >
-                        Register
-                      </button>
-                    </div>
-                  </div>
-
-                  {authTab === 'login' ? (
-                    <div className="space-y-5">
-                      <div>
-                        <div className="flex items-center justify-between gap-2 mb-1.5">
-                          <label htmlFor="entry-id" className="text-xs font-semibold text-ink">
-                            Account @handle or email
-                          </label>
-                          {isRecognizedDevice && (
-                            <span className="text-[11px] font-medium text-success">
-                              Recognized on {deviceLabel}
-                            </span>
-                          )}
-                        </div>
-                        <input
-                          id="entry-id"
-                          type="text"
-                          required
-                          value={identifier}
-                          onChange={(e) => {
-                            setIdentifier(e.target.value);
-                            if (error) setError(null);
-                          }}
-                          placeholder="@handle or email@example.com"
-                          className="w-full h-12 px-4 rounded-2xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
-                        />
-                      </div>
-
-                      {!usePasswordLogin ? (
-                        <div className="space-y-4">
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => void openSignInChallenge()}
-                            className="w-full h-13 rounded-2xl bg-primary hover:bg-primary-hover active:scale-[0.99] disabled:opacity-60 text-on-primary text-sm font-semibold inline-flex items-center justify-center gap-2.5 transition-all cursor-pointer"
-                          >
-                            <span className="material-symbols-outlined text-[20px]">
-                              {biometricsAvailable ? 'fingerprint' : 'dialpad'}
-                            </span>
-                            <span>
-                              {busy
-                                ? 'Checking account...'
-                                : biometricsAvailable
-                                  ? 'Continue with PIN or Fingerprint'
-                                  : `Continue with ${APP_LOCK_CONFIG.pinLength}-Digit PIN`}
-                            </span>
-                          </button>
-
-                          <div className="pt-2 flex items-center justify-between gap-3 text-xs">
-                            <span className="text-ink-muted">
-                              Verifies PIN while listening for biometrics
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setUsePasswordLogin(true);
-                                setError(null);
-                              }}
-                              className="font-semibold text-primary hover:underline cursor-pointer whitespace-nowrap shrink-0"
-                            >
-                              Use password
-                            </button>
-                          </div>
-                        </div>
-                      ) : (
-                        <form onSubmit={handlePasswordOrRegisterSubmit} className="space-y-4">
-                          <div>
-                            <div className="flex items-center justify-between gap-2 mb-1.5">
-                              <label
-                                htmlFor="entry-password"
-                                className="text-xs font-semibold text-ink"
-                              >
-                                Password
-                              </label>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setUsePasswordLogin(false);
-                                  setError(null);
-                                }}
-                                className="text-xs font-semibold text-primary hover:underline cursor-pointer"
-                              >
-                                Use PIN or Fingerprint instead
-                              </button>
-                            </div>
-                            <div className="relative">
-                              <input
-                                id="entry-password"
-                                type={showPassword ? 'text' : 'password'}
-                                required
-                                minLength={8}
-                                value={password}
-                                onChange={(e) => setPassword(e.target.value)}
-                                placeholder="Enter your password"
-                                className="w-full h-12 pl-4 pr-11 rounded-2xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
-                              />
-                              <button
-                                type="button"
-                                aria-label={showPassword ? 'Hide password' : 'Show password'}
-                                onClick={() => setShowPassword(!showPassword)}
-                                className="absolute right-2.5 top-1/2 -translate-y-1/2 w-9 h-9 flex items-center justify-center text-ink-subtle hover:text-ink cursor-pointer"
-                              >
-                                <span className="material-symbols-outlined text-[18px]">
-                                  {showPassword ? 'visibility_off' : 'visibility'}
-                                </span>
-                              </button>
-                            </div>
-                          </div>
-
-                          <div className="flex flex-col sm:flex-row gap-2.5">
-                            <button
-                              type="submit"
-                              disabled={busy}
-                              className="flex-1 h-12 rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold transition-colors cursor-pointer"
-                            >
-                              {busy ? 'Signing in...' : 'Sign In'}
-                            </button>
-
-                            {biometricsAvailable && (
-                              <button
-                                type="button"
-                                disabled={busy || biometricBusy}
-                                onClick={handleBiometricSignIn}
-                                className="h-12 px-4 rounded-2xl border border-border hover:bg-surface-muted text-xs sm:text-sm font-semibold text-ink inline-flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                              >
-                                <span className="material-symbols-outlined text-[19px] text-primary">
-                                  fingerprint
-                                </span>
-                                <span>Fingerprint</span>
-                              </button>
-                            )}
-                          </div>
-                        </form>
-                      )}
-                    </div>
-                  ) : (
-                    <form onSubmit={handlePasswordOrRegisterSubmit} className="space-y-4">
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                        <div>
-                          <label htmlFor="reg-name" className="block text-xs font-semibold text-ink mb-1.5">
-                            Full or Business Name
-                          </label>
-                          <input
-                            id="reg-name"
-                            type="text"
-                            required
-                            value={name}
-                            onChange={(e) => setName(e.target.value)}
-                            placeholder="e.g. Salone Roasters"
-                            className="w-full h-11 px-3.5 rounded-xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
-                          />
-                        </div>
-
-                        <div>
-                          <label htmlFor="reg-handle" className="block text-xs font-semibold text-ink mb-1.5">
-                            Anbarr @handle
-                          </label>
-                          <div className="flex items-center h-11 px-3.5 rounded-xl border border-border bg-surface focus-within:border-primary">
-                            <span className="text-sm text-ink-subtle font-mono mr-1">@</span>
-                            <input
-                              id="reg-handle"
-                              type="text"
-                              required
-                              value={handle}
-                              onChange={(e) =>
-                                setHandle(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, ''))
-                              }
-                              placeholder="yourname"
-                              className="w-full bg-transparent text-sm text-ink font-mono placeholder:text-ink-subtle focus:outline-none"
-                            />
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                        <div>
-                          <label htmlFor="reg-email" className="block text-xs font-semibold text-ink mb-1.5">
-                            Email Address
-                          </label>
-                          <input
-                            id="reg-email"
-                            type="email"
-                            required
-                            value={email}
-                            onChange={(e) => setEmail(e.target.value)}
-                            placeholder="you@business.sl"
-                            className="w-full h-11 px-3.5 rounded-xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
-                          />
-                        </div>
-
-                        <div>
-                          <label htmlFor="reg-phone" className="block text-xs font-semibold text-ink mb-1.5">
-                            Phone Number (Optional)
-                          </label>
-                          <input
-                            id="reg-phone"
-                            type="tel"
-                            value={phone}
-                            onChange={(e) => setPhone(e.target.value)}
-                            placeholder="+232 76 000 000"
-                            className="w-full h-11 px-3.5 rounded-xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
-                          />
-                        </div>
-                      </div>
-
-                      <div>
-                        <span className="block text-xs font-semibold text-ink mb-1.5">Account Role</span>
-                        <div className="grid grid-cols-2 gap-3">
-                          <button
-                            type="button"
-                            onClick={() => setRole('merchant')}
-                            className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
-                              role === 'merchant'
-                                ? 'border-primary bg-primary-soft/60 text-ink'
-                                : 'border-border bg-surface text-ink-muted hover:border-border-strong'
-                            }`}
-                          >
-                            <div className="text-xs font-semibold text-ink">Business / Merchant</div>
-                            <div className="text-[11px] text-ink-muted mt-0.5">
-                              Gateway checkout, payouts, cards
-                            </div>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setRole('buyer')}
-                            className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
-                              role === 'buyer'
-                                ? 'border-primary bg-primary-soft/60 text-ink'
-                                : 'border-border bg-surface text-ink-muted hover:border-border-strong'
-                            }`}
-                          >
-                            <div className="text-xs font-semibold text-ink">Personal Wallet</div>
-                            <div className="text-[11px] text-ink-muted mt-0.5">
-                              Send money, pay bills, cards
-                            </div>
-                          </button>
-                        </div>
-                      </div>
-
-                      <div>
-                        <label htmlFor="reg-password" className="block text-xs font-semibold text-ink mb-1.5">
-                          Password
-                        </label>
-                        <div className="relative">
-                          <input
-                            id="reg-password"
-                            type={showPassword ? 'text' : 'password'}
-                            required
-                            minLength={8}
-                            value={password}
-                            onChange={(e) => setPassword(e.target.value)}
-                            placeholder="Minimum 8 characters"
-                            className="w-full h-11 pl-3.5 pr-11 rounded-xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
-                          />
-                          <button
-                            type="button"
-                            aria-label={showPassword ? 'Hide password' : 'Show password'}
-                            onClick={() => setShowPassword(!showPassword)}
-                            className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 flex items-center justify-center text-ink-subtle hover:text-ink cursor-pointer"
-                          >
-                            <span className="material-symbols-outlined text-[18px]">
-                              {showPassword ? 'visibility_off' : 'visibility'}
-                            </span>
-                          </button>
-                        </div>
-                      </div>
-
-                      <button
-                        type="submit"
-                        disabled={busy}
-                        className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold transition-colors cursor-pointer"
-                      >
-                        {busy ? 'Creating account...' : 'Continue to PIN & Biometrics'}
-                      </button>
-                    </form>
-                  )}
-                </div>
+                <FintechAuthFlow
+                  key={`${preferredFlowStep}:${flowHint}`}
+                  initialStep={preferredFlowStep}
+                  defaultHandleHint={flowHint}
+                  onRememberIdentifier={rememberIdentifier}
+                  onStartPinUnlock={openSignInChallengeFor}
+                  onSuccess={(snap) => {
+                    setPreferredFlowStep('contact');
+                    setSetupStage('choose');
+                    setFirstPin('');
+                    setConfirmPin('');
+                    onAuthSuccess(snap);
+                  }}
+                />
               )}
             </div>
 

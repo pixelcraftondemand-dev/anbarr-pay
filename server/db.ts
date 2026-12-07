@@ -1,7 +1,44 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { decryptAtRest, encryptAtRest, hashSha256 } from './security';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gte,
+  ilike,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  lte,
+  ne,
+  or,
+  sql,
+} from 'drizzle-orm';
+import { db as defaultDrizzleDb, type AppDrizzleDb } from '../src/db/index.ts';
+import {
+  cards,
+  checkoutSessions,
+  idempotencyKeys,
+  listings,
+  merchantKeys,
+  meters,
+  orders,
+  paymentRequests,
+  pinResetOtps,
+  pinResetTokens,
+  recipients,
+  sandboxWebhookInbox,
+  scaAuthorizations,
+  securityEvents,
+  sessions,
+  transactions,
+  users,
+  webauthnChallenges,
+  webhookDeliveries,
+  webhookEndpoints,
+} from '../src/db/schema.ts';
+import { decryptAtRest, encryptAtRest, hashSha256 } from './security.ts';
 
 export function toMinor(amount: number): number {
   return Math.round(amount * 100);
@@ -22,6 +59,7 @@ export interface StoredBiometricCredential {
 
 export interface StoredUser {
   id: string;
+  uid?: string;
   name: string;
   handle: string;
   email: string;
@@ -299,1674 +337,1948 @@ export interface WebAuthnChallengeRecord {
   expiresAt: number;
 }
 
+export type IdempotencyAcquireResult =
+  | { outcome: 'acquired' }
+  | { outcome: 'replay'; status: number; body: unknown }
+  | { outcome: 'in_progress'; retryAfterSec: number }
+  | { outcome: 'mismatch' };
+
 export class AnbarrDatabase {
-  public readonly sqlite: DatabaseSync;
-  private txDepth = 0;
+  private readonly drizzleDb: AppDrizzleDb;
+  private readonly txStorage = new AsyncLocalStorage<AppDrizzleDb>();
 
-  constructor(dbFilePath?: string) {
-    const dataDir = path.resolve(process.cwd(), '.data');
-    let targetPath = dbFilePath;
-    if (!targetPath) {
-      if (!fs.existsSync(dataDir)) {
-        fs.mkdirSync(dataDir, { recursive: true });
-      }
-      targetPath = path.resolve(dataDir, 'anbarr.db');
-      if (!targetPath.startsWith(dataDir + path.sep)) {
-        throw new Error('Invalid SQLite path');
-      }
-    }
-
-    this.sqlite = new DatabaseSync(targetPath);
-    if (targetPath !== ':memory:') {
-      this.sqlite.exec('PRAGMA journal_mode = WAL;');
-      this.sqlite.exec('PRAGMA busy_timeout = 5000;');
-    }
-    this.sqlite.exec('PRAGMA foreign_keys = ON;');
-    this.sqlite.exec('PRAGMA synchronous = NORMAL;');
-    this.initSchema();
+  constructor(drizzleInstance: AppDrizzleDb = defaultDrizzleDb) {
+    this.drizzleDb = drizzleInstance;
   }
 
-  private initSchema(): void {
-    this.sqlite.exec(`
-      CREATE TABLE IF NOT EXISTS users (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        handle TEXT NOT NULL UNIQUE,
-        email TEXT NOT NULL UNIQUE,
-        phone TEXT NOT NULL DEFAULT '',
-        role TEXT NOT NULL CHECK(role IN ('buyer', 'merchant')),
-        kyc_tier TEXT NOT NULL DEFAULT 'standard' CHECK(kyc_tier IN ('standard', 'verified')),
-        id_reference TEXT,
-        password_hash TEXT NOT NULL,
-        password_salt TEXT NOT NULL,
-        pin_hash TEXT,
-        pin_salt TEXT,
-        failed_pin_attempts INTEGER NOT NULL DEFAULT 0,
-        total_failed_pin_attempts INTEGER NOT NULL DEFAULT 0,
-        pin_locked_until INTEGER,
-        pin_lockout_tier INTEGER NOT NULL DEFAULT 0,
-        biometric_preview_enabled INTEGER NOT NULL DEFAULT 0,
-        biometric_credentials_json TEXT NOT NULL DEFAULT '[]',
-        balance_minor INTEGER NOT NULL DEFAULT 0,
-        reserved_balance_minor INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL
-      ) STRICT;
-
-      CREATE TABLE IF NOT EXISTS transactions (
-        id TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL,
-        type TEXT NOT NULL,
-        status TEXT NOT NULL,
-        amount_minor INTEGER NOT NULL,
-        fee_minor INTEGER NOT NULL DEFAULT 0,
-        direction TEXT NOT NULL CHECK(direction IN ('credit', 'debit')),
-        channel TEXT NOT NULL,
-        counterparty_name TEXT NOT NULL,
-        counterparty_handle TEXT,
-        note TEXT NOT NULL,
-        order_id TEXT,
-        receipt_token TEXT,
-        created_at TEXT NOT NULL,
-        balance_after_minor INTEGER NOT NULL
-      ) STRICT;
-      CREATE INDEX IF NOT EXISTS idx_tx_user_created ON transactions(user_id, created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS listings (
-        id TEXT PRIMARY KEY,
-        seller_id TEXT NOT NULL,
-        seller_name TEXT NOT NULL,
-        seller_handle TEXT NOT NULL,
-        title TEXT NOT NULL,
-        description TEXT NOT NULL,
-        category TEXT NOT NULL,
-        price_minor INTEGER NOT NULL,
-        escrow_enabled INTEGER NOT NULL DEFAULT 1,
-        active INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT NOT NULL
-      ) STRICT;
-
-      CREATE TABLE IF NOT EXISTS orders (
-        id TEXT PRIMARY KEY,
-        listing_id TEXT,
-        title TEXT NOT NULL,
-        buyer_id TEXT NOT NULL,
-        buyer_name TEXT NOT NULL,
-        buyer_handle TEXT NOT NULL,
-        seller_id TEXT NOT NULL,
-        seller_name TEXT NOT NULL,
-        seller_handle TEXT NOT NULL,
-        quantity INTEGER NOT NULL,
-        total_amount_minor INTEGER NOT NULL,
-        note TEXT NOT NULL,
-        status TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      ) STRICT;
-
-      CREATE TABLE IF NOT EXISTS payment_requests (
-        code TEXT PRIMARY KEY,
-        creator_id TEXT NOT NULL,
-        creator_name TEXT NOT NULL,
-        creator_handle TEXT NOT NULL,
-        title TEXT NOT NULL,
-        amount_minor INTEGER NOT NULL,
-        status TEXT NOT NULL,
-        paid_by_handle TEXT,
-        created_at TEXT NOT NULL,
-        paid_at TEXT
-      ) STRICT;
-
-      CREATE TABLE IF NOT EXISTS cards (
-        id TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL,
-        label TEXT NOT NULL,
-        last4 TEXT NOT NULL,
-        masked_number TEXT NOT NULL,
-        full_number_enc TEXT NOT NULL,
-        expiry TEXT NOT NULL,
-        cvv_enc TEXT NOT NULL,
-        balance_minor INTEGER NOT NULL DEFAULT 0,
-        monthly_limit_minor INTEGER NOT NULL,
-        frozen INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL
-      ) STRICT;
-
-      CREATE TABLE IF NOT EXISTS recipients (
-        id TEXT PRIMARY KEY,
-        owner_id TEXT NOT NULL,
-        name TEXT NOT NULL,
-        handle_or_account TEXT NOT NULL,
-        channel TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      ) STRICT;
-
-      CREATE TABLE IF NOT EXISTS meters (
-        id TEXT PRIMARY KEY,
-        owner_id TEXT NOT NULL,
-        provider TEXT NOT NULL,
-        account_number TEXT NOT NULL,
-        label TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      ) STRICT;
-
-      CREATE TABLE IF NOT EXISTS merchant_keys (
-        id TEXT PRIMARY KEY,
-        owner_id TEXT NOT NULL,
-        label TEXT NOT NULL,
-        public_key TEXT NOT NULL UNIQUE,
-        secret_key_hash TEXT NOT NULL,
-        secret_key_prefix TEXT NOT NULL,
-        webhook_secret_enc TEXT NOT NULL,
-        allowed_origins_json TEXT NOT NULL,
-        webhook_url TEXT,
-        active INTEGER NOT NULL DEFAULT 1,
-        last_used_at TEXT,
-        created_at TEXT NOT NULL
-      ) STRICT;
-
-      CREATE TABLE IF NOT EXISTS checkout_sessions (
-        id TEXT PRIMARY KEY,
-        merchant_id TEXT NOT NULL,
-        merchant_name TEXT NOT NULL,
-        merchant_handle TEXT NOT NULL,
-        public_key TEXT NOT NULL,
-        amount_minor INTEGER NOT NULL,
-        refunded_amount_minor INTEGER NOT NULL DEFAULT 0,
-        reserved_amount_minor INTEGER NOT NULL DEFAULT 0,
-        title TEXT NOT NULL,
-        reference TEXT,
-        customer_email TEXT,
-        metadata_json TEXT,
-        return_url TEXT,
-        cancel_url TEXT,
-        parent_origin TEXT,
-        allowed_origins_json TEXT NOT NULL,
-        status TEXT NOT NULL,
-        payer_id TEXT,
-        payer_handle TEXT,
-        transaction_id TEXT,
-        proof_signature TEXT,
-        created_at TEXT NOT NULL,
-        expires_at TEXT NOT NULL,
-        paid_at TEXT,
-        refunded_at TEXT
-      ) STRICT;
-      CREATE INDEX IF NOT EXISTS idx_chk_merchant ON checkout_sessions(merchant_id, created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS webhook_endpoints (
-        id TEXT PRIMARY KEY,
-        owner_id TEXT NOT NULL,
-        label TEXT NOT NULL,
-        url TEXT NOT NULL,
-        mode TEXT NOT NULL DEFAULT 'https',
-        secret_enc TEXT NOT NULL,
-        secret_prefix TEXT NOT NULL,
-        events_json TEXT NOT NULL,
-        active INTEGER NOT NULL DEFAULT 1,
-        last_status INTEGER,
-        last_delivery_at TEXT,
-        created_at TEXT NOT NULL
-      ) STRICT;
-
-      CREATE TABLE IF NOT EXISTS webhook_deliveries (
-        id TEXT PRIMARY KEY,
-        owner_id TEXT NOT NULL,
-        endpoint_id TEXT NOT NULL,
-        endpoint_url TEXT NOT NULL,
-        event_id TEXT NOT NULL,
-        event_type TEXT NOT NULL,
-        session_id TEXT,
-        status TEXT NOT NULL,
-        http_status INTEGER,
-        response_snippet TEXT,
-        error_message TEXT,
-        attempt_count INTEGER NOT NULL DEFAULT 0,
-        max_attempts INTEGER NOT NULL DEFAULT 4,
-        latency_ms INTEGER,
-        payload_json TEXT NOT NULL,
-        next_retry_at TEXT,
-        locked_until INTEGER,
-        created_at TEXT NOT NULL,
-        delivered_at TEXT
-      ) STRICT;
-      CREATE INDEX IF NOT EXISTS idx_wh_dlv_retry ON webhook_deliveries(status, next_retry_at);
-
-      CREATE TABLE IF NOT EXISTS sandbox_webhook_inbox (
-        id TEXT PRIMARY KEY,
-        owner_id TEXT NOT NULL,
-        event_id TEXT NOT NULL,
-        event_type TEXT NOT NULL,
-        signature_header TEXT NOT NULL,
-        signature_valid INTEGER NOT NULL DEFAULT 1,
-        payload_json TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      ) STRICT;
-
-      CREATE TABLE IF NOT EXISTS security_events (
-        id TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL,
-        event_type TEXT NOT NULL,
-        method TEXT NOT NULL,
-        outcome TEXT NOT NULL,
-        detail TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      ) STRICT;
-      CREATE INDEX IF NOT EXISTS idx_sec_user ON security_events(user_id, created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS sessions (
-        token_hash TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL,
-        expires_at INTEGER NOT NULL,
-        created_at INTEGER NOT NULL
-      ) STRICT;
-      CREATE INDEX IF NOT EXISTS idx_sess_user ON sessions(user_id);
-
-      CREATE TABLE IF NOT EXISTS sca_authorizations (
-        token_hash TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL,
-        action TEXT NOT NULL,
-        target TEXT NOT NULL,
-        amount_minor INTEGER NOT NULL,
-        method TEXT NOT NULL,
-        expires_at INTEGER NOT NULL
-      ) STRICT;
-
-      CREATE TABLE IF NOT EXISTS webauthn_challenges (
-        challenge_id TEXT PRIMARY KEY,
-        challenge TEXT NOT NULL,
-        user_id TEXT,
-        rp_id TEXT NOT NULL,
-        type TEXT NOT NULL,
-        expires_at INTEGER NOT NULL
-      ) STRICT;
-
-      CREATE TABLE IF NOT EXISTS pin_reset_otps (
-        user_id TEXT PRIMARY KEY,
-        otp_hash TEXT NOT NULL,
-        otp_salt TEXT NOT NULL,
-        attempts INTEGER NOT NULL DEFAULT 0,
-        expires_at INTEGER NOT NULL
-      ) STRICT;
-
-      CREATE TABLE IF NOT EXISTS pin_reset_tokens (
-        token_hash TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL,
-        expires_at INTEGER NOT NULL
-      ) STRICT;
-
-      CREATE TABLE IF NOT EXISTS idempotency_keys (
-        cache_key TEXT PRIMARY KEY,
-        status INTEGER NOT NULL,
-        body_json TEXT NOT NULL,
-        expires_at INTEGER NOT NULL
-      ) STRICT;
-    `);
+  private get conn(): AppDrizzleDb {
+    return this.txStorage.getStore() ?? this.drizzleDb;
   }
 
-  public runInTransaction<T>(fn: () => T): T {
-    if (this.txDepth > 0) {
+  private wrapDbError(context: string, err: unknown): never {
+    console.error(`PostgreSQL error (${context}):`, err);
+    throw new Error('Database service temporarily unavailable. Please try again shortly.', {
+      cause: err,
+    });
+  }
+
+  public async runInTransaction<T>(
+    fn: () => Promise<T>,
+    opts: { isolationLevel?: 'read committed' | 'repeatable read' | 'serializable' } = {},
+  ): Promise<T> {
+    if (this.txStorage.getStore()) {
       return fn();
     }
-    this.txDepth += 1;
-    this.sqlite.exec('BEGIN IMMEDIATE');
-    try {
-      const result = fn();
-      this.sqlite.exec('COMMIT');
-      return result;
-    } catch (err) {
-      try {
-        this.sqlite.exec('ROLLBACK');
-      } catch {
-        // ignore rollback error
-      }
-      throw err;
-    } finally {
-      this.txDepth -= 1;
-    }
+    return this.drizzleDb.transaction(
+      async (tx) => {
+        return this.txStorage.run(tx as unknown as AppDrizzleDb, fn);
+      },
+      opts.isolationLevel ? { isolationLevel: opts.isolationLevel } : undefined,
+    );
   }
 
-  public migrateLegacyJsonIfEmpty(legacyFilePath: string): void {
-    const countRow = this.sqlite.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number };
-    if (countRow.cnt > 0 || !fs.existsSync(legacyFilePath)) return;
-
-    try {
-      const raw = JSON.parse(fs.readFileSync(legacyFilePath, 'utf8')) as Record<string, unknown[]>;
-      const users = Array.isArray(raw.users) ? raw.users : [];
-      if (users.length === 0) return;
-
-      this.runInTransaction(() => {
-        for (const u of users as Array<Record<string, unknown>>) {
-          this.insertUser({
-            id: String(u.id),
-            name: String(u.name),
-            handle: String(u.handle),
-            email: String(u.email),
-            phone: String(u.phone ?? ''),
-            role: u.role === 'merchant' ? 'merchant' : 'buyer',
-            kycTier: u.kycTier === 'verified' ? 'verified' : 'standard',
-            idReference: typeof u.idReference === 'string' ? u.idReference : undefined,
-            passwordHash: String(u.passwordHash),
-            passwordSalt: String(u.passwordSalt),
-            pinHash: typeof u.pinHash === 'string' ? u.pinHash : undefined,
-            pinSalt: typeof u.pinSalt === 'string' ? u.pinSalt : undefined,
-            failedPinAttempts: Number(u.failedPinAttempts || 0),
-            totalFailedPinAttempts: Number(u.totalFailedPinAttempts || 0),
-            pinLockedUntil: typeof u.pinLockedUntil === 'number' ? u.pinLockedUntil : undefined,
-            pinLockoutTier: Number(u.pinLockoutTier || 0),
-            biometricPreviewEnabled: Boolean(u.biometricPreviewEnabled),
-            biometricCredentials: Array.isArray(u.biometricCredentials)
-              ? (u.biometricCredentials as StoredBiometricCredential[])
-              : [],
-            balance: Number(u.balance || 0),
-            reservedBalance: Number(u.reservedBalance || 0),
-            createdAt: String(u.createdAt || new Date().toISOString()),
-          });
-        }
-        const cards = Array.isArray(raw.cards) ? raw.cards : [];
-        for (const c of cards as Array<Record<string, unknown>>) {
-          this.insertCard({
-            id: String(c.id),
-            userId: String(c.userId),
-            label: String(c.label),
-            last4: String(c.last4),
-            maskedNumber: String(c.maskedNumber),
-            fullNumber: String(c.fullNumber || ''),
-            expiry: String(c.expiry),
-            cvv: String(c.cvv || ''),
-            balance: Number(c.balance || 0),
-            monthlyLimit: Number(c.monthlyLimit || 1000),
-            frozen: Boolean(c.frozen),
-            createdAt: String(c.createdAt || new Date().toISOString()),
-          });
-        }
-      });
-    } catch {
-      // ignore invalid legacy JSON
-    }
-  }
-
-  private mapUserRow(row: Record<string, unknown> | undefined): StoredUser | null {
+  private mapUserRow(row: typeof users.$inferSelect | undefined): StoredUser | null {
     if (!row) return null;
     return {
-      id: String(row.id),
-      name: String(row.name),
-      handle: String(row.handle),
-      email: String(row.email),
-      phone: String(row.phone),
+      id: row.id,
+      uid: row.uid ?? undefined,
+      name: row.name,
+      handle: row.handle,
+      email: row.email,
+      phone: row.phone,
       role: row.role === 'merchant' ? 'merchant' : 'buyer',
-      kycTier: row.kyc_tier === 'verified' ? 'verified' : 'standard',
-      idReference: typeof row.id_reference === 'string' ? row.id_reference : undefined,
-      passwordHash: String(row.password_hash),
-      passwordSalt: String(row.password_salt),
-      pinHash: typeof row.pin_hash === 'string' ? row.pin_hash : undefined,
-      pinSalt: typeof row.pin_salt === 'string' ? row.pin_salt : undefined,
-      failedPinAttempts: Number(row.failed_pin_attempts),
-      totalFailedPinAttempts: Number(row.total_failed_pin_attempts),
-      pinLockedUntil: typeof row.pin_locked_until === 'number' ? row.pin_locked_until : undefined,
-      pinLockoutTier: Number(row.pin_lockout_tier),
-      biometricPreviewEnabled: Number(row.biometric_preview_enabled) === 1,
-      biometricCredentials: JSON.parse(String(row.biometric_credentials_json || '[]')),
-      balance: fromMinor(Number(row.balance_minor)),
-      reservedBalance: fromMinor(Number(row.reserved_balance_minor)),
-      createdAt: String(row.created_at),
+      kycTier: row.kycTier === 'verified' ? 'verified' : 'standard',
+      idReference: row.idReference ?? undefined,
+      passwordHash: row.passwordHash,
+      passwordSalt: row.passwordSalt,
+      pinHash: row.pinHash ?? undefined,
+      pinSalt: row.pinSalt ?? undefined,
+      failedPinAttempts: Number(row.failedPinAttempts),
+      totalFailedPinAttempts: Number(row.totalFailedPinAttempts),
+      pinLockedUntil: row.pinLockedUntil !== null && row.pinLockedUntil !== undefined
+        ? Number(row.pinLockedUntil)
+        : undefined,
+      pinLockoutTier: Number(row.pinLockoutTier),
+      biometricPreviewEnabled: Boolean(row.biometricPreviewEnabled),
+      biometricCredentials: JSON.parse(row.biometricCredentialsJson || '[]'),
+      balance: fromMinor(Number(row.balanceMinor)),
+      reservedBalance: fromMinor(Number(row.reservedBalanceMinor)),
+      createdAt: row.createdAt,
     };
   }
 
-  public getUserById(id: string): StoredUser | null {
-    const row = this.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
-    return this.mapUserRow(row);
+  public async getUserById(id: string, opts: { forUpdate?: boolean } = {}): Promise<StoredUser | null> {
+    try {
+      const base = this.conn.select().from(users).where(eq(users.id, id));
+      const rows = opts.forUpdate && this.txStorage.getStore()
+        ? await base.for('update')
+        : await base;
+      return this.mapUserRow(rows[0]);
+    } catch (err) {
+      this.wrapDbError('getUserById', err);
+    }
   }
 
-  public getUserByEmailOrHandle(identifier: string): StoredUser | null {
-    const clean = identifier.trim().toLowerCase();
-    const cleanHandle = clean.replace(/^@+/, '');
-    const row = this.sqlite
-      .prepare('SELECT * FROM users WHERE email = ? OR handle = ? LIMIT 1')
-      .get(clean, cleanHandle) as Record<string, unknown> | undefined;
-    return this.mapUserRow(row);
+  /**
+   * Acquires row-level FOR UPDATE locks on multiple users in canonical ascending ID order
+   * within an active PostgreSQL transaction to prevent deadlocks on two-party transfers.
+   */
+  public async getUsersByIdsForUpdate(ids: string[]): Promise<Map<string, StoredUser>> {
+    const uniqueSortedIds = Array.from(new Set(ids)).sort();
+    if (uniqueSortedIds.length === 0) return new Map();
+    try {
+      const base = this.conn
+        .select()
+        .from(users)
+        .where(inArray(users.id, uniqueSortedIds))
+        .orderBy(asc(users.id));
+      const rows = this.txStorage.getStore() ? await base.for('update') : await base;
+      const result = new Map<string, StoredUser>();
+      for (const row of rows) {
+        const mapped = this.mapUserRow(row);
+        if (mapped) result.set(mapped.id, mapped);
+      }
+      return result;
+    } catch (err) {
+      this.wrapDbError('getUsersByIdsForUpdate', err);
+    }
   }
 
-  public findUserByHandleOrEmailExact(handle: string, email: string): StoredUser | null {
-    const row = this.sqlite
-      .prepare('SELECT * FROM users WHERE handle = ? OR email = ? LIMIT 1')
-      .get(handle, email) as Record<string, unknown> | undefined;
-    return this.mapUserRow(row);
+  public async getUserByUid(uid: string): Promise<StoredUser | null> {
+    try {
+      const rows = await this.conn.select().from(users).where(eq(users.uid, uid)).limit(1);
+      return this.mapUserRow(rows[0]);
+    } catch (err) {
+      this.wrapDbError('getUserByUid', err);
+    }
   }
 
-  public searchDirectoryUsers(excludeId: string, q: string): StoredUser[] {
-    const pattern = `%${q}%`;
-    const rows = q
-      ? (this.sqlite
-          .prepare(
-            'SELECT * FROM users WHERE id != ? AND (handle LIKE ? OR LOWER(name) LIKE ?) ORDER BY created_at DESC LIMIT 20',
-          )
-          .all(excludeId, pattern, pattern) as Array<Record<string, unknown>>)
-      : (this.sqlite
-          .prepare('SELECT * FROM users WHERE id != ? ORDER BY created_at DESC LIMIT 20')
-          .all(excludeId) as Array<Record<string, unknown>>);
-    return rows.map((r) => this.mapUserRow(r)!);
+  public async getUserByEmailOrHandle(identifier: string): Promise<StoredUser | null> {
+    try {
+      const clean = identifier.trim().toLowerCase();
+      const cleanHandle = clean.replace(/^@+/, '');
+      const rows = await this.conn
+        .select()
+        .from(users)
+        .where(or(eq(users.email, clean), eq(users.handle, cleanHandle)))
+        .limit(1);
+      return this.mapUserRow(rows[0]);
+    } catch (err) {
+      this.wrapDbError('getUserByEmailOrHandle', err);
+    }
   }
 
-  public insertUser(user: StoredUser): void {
-    this.sqlite
-      .prepare(
-        `INSERT INTO users (
-          id, name, handle, email, phone, role, kyc_tier, id_reference,
-          password_hash, password_salt, pin_hash, pin_salt,
-          failed_pin_attempts, total_failed_pin_attempts, pin_locked_until, pin_lockout_tier,
-          biometric_preview_enabled, biometric_credentials_json,
-          balance_minor, reserved_balance_minor, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        user.id,
-        user.name,
-        user.handle,
-        user.email,
-        user.phone,
-        user.role,
-        user.kycTier,
-        user.idReference ?? null,
-        user.passwordHash,
-        user.passwordSalt,
-        user.pinHash ?? null,
-        user.pinSalt ?? null,
-        user.failedPinAttempts,
-        user.totalFailedPinAttempts,
-        user.pinLockedUntil ?? null,
-        user.pinLockoutTier,
-        user.biometricPreviewEnabled ? 1 : 0,
-        JSON.stringify(user.biometricCredentials ?? []),
-        toMinor(user.balance),
-        toMinor(user.reservedBalance),
-        user.createdAt,
-      );
+  public async findUserByHandleOrEmailExact(handle: string, email: string): Promise<StoredUser | null> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(users)
+        .where(or(eq(users.handle, handle), eq(users.email, email)))
+        .limit(1);
+      return this.mapUserRow(rows[0]);
+    } catch (err) {
+      this.wrapDbError('findUserByHandleOrEmailExact', err);
+    }
   }
 
-  public updateUser(user: StoredUser): void {
-    this.sqlite
-      .prepare(
-        `UPDATE users SET
-          name = ?, phone = ?, kyc_tier = ?, id_reference = ?,
-          pin_hash = ?, pin_salt = ?,
-          failed_pin_attempts = ?, total_failed_pin_attempts = ?, pin_locked_until = ?, pin_lockout_tier = ?,
-          biometric_preview_enabled = ?, biometric_credentials_json = ?,
-          balance_minor = ?, reserved_balance_minor = ?
-        WHERE id = ?`,
-      )
-      .run(
-        user.name,
-        user.phone,
-        user.kycTier,
-        user.idReference ?? null,
-        user.pinHash ?? null,
-        user.pinSalt ?? null,
-        user.failedPinAttempts,
-        user.totalFailedPinAttempts,
-        user.pinLockedUntil ?? null,
-        user.pinLockoutTier,
-        user.biometricPreviewEnabled ? 1 : 0,
-        JSON.stringify(user.biometricCredentials ?? []),
-        toMinor(user.balance),
-        toMinor(user.reservedBalance),
-        user.id,
-      );
+  public async getUserByEmailExact(email: string): Promise<StoredUser | null> {
+    try {
+      const clean = email.trim().toLowerCase();
+      if (!clean) return null;
+      const rows = await this.conn
+        .select()
+        .from(users)
+        .where(eq(users.email, clean))
+        .limit(1);
+      return this.mapUserRow(rows[0]);
+    } catch (err) {
+      this.wrapDbError('getUserByEmailExact', err);
+    }
   }
 
-  public getUserDailyOutflow(userId: string): number {
-    const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    const row = this.sqlite
-      .prepare(
-        `SELECT COALESCE(SUM(amount_minor + fee_minor), 0) AS total_minor
-         FROM transactions
-         WHERE user_id = ? AND direction = 'debit' AND status != 'refunded' AND created_at >= ?`,
-      )
-      .get(userId, sinceIso) as { total_minor: number };
-    return fromMinor(Number(row.total_minor || 0));
+  public async getUserByPhone(phone: string): Promise<StoredUser | null> {
+    try {
+      const digits = phone.replace(/\D/g, '');
+      if (digits.length < 7) return null;
+      const rows = await this.conn
+        .select()
+        .from(users)
+        .where(sql`regexp_replace(${users.phone}, '[^0-9]', '', 'g') = ${digits}`)
+        .limit(1);
+      return this.mapUserRow(rows[0]);
+    } catch (err) {
+      this.wrapDbError('getUserByPhone', err);
+    }
   }
 
-  public insertTransaction(tx: StoredTransaction): void {
-    this.sqlite
-      .prepare(
-        `INSERT INTO transactions (
-          id, user_id, type, status, amount_minor, fee_minor, direction, channel,
-          counterparty_name, counterparty_handle, note, order_id, receipt_token, created_at, balance_after_minor
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        tx.id,
-        tx.userId,
-        tx.type,
-        tx.status,
-        toMinor(tx.amount),
-        toMinor(tx.fee),
-        tx.direction,
-        tx.channel,
-        tx.counterpartyName,
-        tx.counterpartyHandle ?? null,
-        tx.note,
-        tx.orderId ?? null,
-        tx.receiptToken ?? null,
-        tx.createdAt,
-        toMinor(tx.balanceAfter),
-      );
+  public async searchDirectoryUsers(excludeId: string, q: string): Promise<StoredUser[]> {
+    try {
+      const pattern = `%${q}%`;
+      const rows = q
+        ? await this.conn
+            .select()
+            .from(users)
+            .where(and(ne(users.id, excludeId), or(ilike(users.handle, pattern), ilike(users.name, pattern))))
+            .orderBy(desc(users.createdAt))
+            .limit(20)
+        : await this.conn
+            .select()
+            .from(users)
+            .where(ne(users.id, excludeId))
+            .orderBy(desc(users.createdAt))
+            .limit(20);
+      return rows.map((r) => this.mapUserRow(r)!);
+    } catch (err) {
+      this.wrapDbError('searchDirectoryUsers', err);
+    }
   }
 
-  private mapTransactionRow(row: Record<string, unknown>): StoredTransaction {
+  public async insertUser(user: StoredUser): Promise<void> {
+    try {
+      await this.conn.insert(users).values({
+        id: user.id,
+        uid: user.uid ?? null,
+        name: user.name,
+        handle: user.handle,
+        email: user.email,
+        phone: user.phone,
+        role: user.role,
+        kycTier: user.kycTier,
+        idReference: user.idReference ?? null,
+        passwordHash: user.passwordHash,
+        passwordSalt: user.passwordSalt,
+        pinHash: user.pinHash ?? null,
+        pinSalt: user.pinSalt ?? null,
+        failedPinAttempts: user.failedPinAttempts,
+        totalFailedPinAttempts: user.totalFailedPinAttempts,
+        pinLockedUntil: user.pinLockedUntil ?? null,
+        pinLockoutTier: user.pinLockoutTier,
+        biometricPreviewEnabled: Boolean(user.biometricPreviewEnabled),
+        biometricCredentialsJson: JSON.stringify(user.biometricCredentials ?? []),
+        balanceMinor: toMinor(user.balance),
+        reservedBalanceMinor: toMinor(user.reservedBalance),
+        createdAt: user.createdAt,
+      });
+    } catch (err) {
+      this.wrapDbError('insertUser', err);
+    }
+  }
+
+  /**
+   * Updates financial balance and user state; requires an active PostgreSQL transaction
+   * (`BEGIN`/`COMMIT`/`ROLLBACK`) and enforces non-negative minor-unit balances.
+   */
+  public async updateUser(user: StoredUser): Promise<void> {
+    if (!this.txStorage.getStore()) {
+      throw new Error('Financial user balance updates must execute inside an active database transaction.');
+    }
+    const balanceMinor = toMinor(user.balance);
+    const reservedBalanceMinor = toMinor(user.reservedBalance);
+    if (balanceMinor < 0 || reservedBalanceMinor < 0) {
+      throw new Error('Wallet balance and reserve cannot be negative.');
+    }
+    try {
+      await this.conn
+        .update(users)
+        .set({
+          uid: user.uid ?? null,
+          name: user.name,
+          phone: user.phone,
+          kycTier: user.kycTier,
+          idReference: user.idReference ?? null,
+          pinHash: user.pinHash ?? null,
+          pinSalt: user.pinSalt ?? null,
+          failedPinAttempts: user.failedPinAttempts,
+          totalFailedPinAttempts: user.totalFailedPinAttempts,
+          pinLockedUntil: user.pinLockedUntil ?? null,
+          pinLockoutTier: user.pinLockoutTier,
+          biometricPreviewEnabled: Boolean(user.biometricPreviewEnabled),
+          biometricCredentialsJson: JSON.stringify(user.biometricCredentials ?? []),
+          balanceMinor,
+          reservedBalanceMinor,
+        })
+        .where(eq(users.id, user.id));
+    } catch (err) {
+      this.wrapDbError('updateUser', err);
+    }
+  }
+
+  /**
+   * Updates non-financial auth, KYC, PIN, and biometric fields without modifying
+   * wallet balances so concurrent credits/debits cannot be overwritten.
+   */
+  public async updateUserSecurityState(user: StoredUser): Promise<void> {
+    try {
+      await this.conn
+        .update(users)
+        .set({
+          uid: user.uid ?? null,
+          name: user.name,
+          phone: user.phone,
+          kycTier: user.kycTier,
+          idReference: user.idReference ?? null,
+          pinHash: user.pinHash ?? null,
+          pinSalt: user.pinSalt ?? null,
+          failedPinAttempts: user.failedPinAttempts,
+          totalFailedPinAttempts: user.totalFailedPinAttempts,
+          pinLockedUntil: user.pinLockedUntil ?? null,
+          pinLockoutTier: user.pinLockoutTier,
+          biometricPreviewEnabled: Boolean(user.biometricPreviewEnabled),
+          biometricCredentialsJson: JSON.stringify(user.biometricCredentials ?? []),
+        })
+        .where(eq(users.id, user.id));
+    } catch (err) {
+      this.wrapDbError('updateUserSecurityState', err);
+    }
+  }
+
+  public async getUserDailyOutflow(userId: string): Promise<number> {
+    try {
+      const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+      const rows = await this.conn
+        .select({
+          totalMinor: sql<number>`COALESCE(SUM(${transactions.amountMinor} + ${transactions.feeMinor}), 0)`,
+        })
+        .from(transactions)
+        .where(
+          and(
+            eq(transactions.userId, userId),
+            eq(transactions.direction, 'debit'),
+            ne(transactions.status, 'refunded'),
+            gte(transactions.createdAt, sinceIso),
+          ),
+        );
+      return fromMinor(Number(rows[0]?.totalMinor || 0));
+    } catch (err) {
+      this.wrapDbError('getUserDailyOutflow', err);
+    }
+  }
+
+  public async insertTransaction(tx: StoredTransaction): Promise<void> {
+    try {
+      await this.conn.insert(transactions).values({
+        id: tx.id,
+        userId: tx.userId,
+        type: tx.type,
+        status: tx.status,
+        amountMinor: toMinor(tx.amount),
+        feeMinor: toMinor(tx.fee),
+        direction: tx.direction,
+        channel: tx.channel,
+        counterpartyName: tx.counterpartyName,
+        counterpartyHandle: tx.counterpartyHandle ?? null,
+        note: tx.note,
+        orderId: tx.orderId ?? null,
+        receiptToken: tx.receiptToken ?? null,
+        createdAt: tx.createdAt,
+        balanceAfterMinor: toMinor(tx.balanceAfter),
+      });
+    } catch (err) {
+      this.wrapDbError('insertTransaction', err);
+    }
+  }
+
+  private mapTransactionRow(row: typeof transactions.$inferSelect): StoredTransaction {
     return {
-      id: String(row.id),
-      userId: String(row.user_id),
+      id: row.id,
+      userId: row.userId,
       type: row.type as StoredTransaction['type'],
       status: row.status as StoredTransaction['status'],
-      amount: fromMinor(Number(row.amount_minor)),
-      fee: fromMinor(Number(row.fee_minor)),
+      amount: fromMinor(Number(row.amountMinor)),
+      fee: fromMinor(Number(row.feeMinor)),
       direction: row.direction as 'credit' | 'debit',
       channel: row.channel as StoredTransaction['channel'],
-      counterpartyName: String(row.counterparty_name),
-      counterpartyHandle: typeof row.counterparty_handle === 'string' ? row.counterparty_handle : undefined,
-      note: String(row.note),
-      orderId: typeof row.order_id === 'string' ? row.order_id : undefined,
-      receiptToken: typeof row.receipt_token === 'string' ? row.receipt_token : undefined,
-      createdAt: String(row.created_at),
-      balanceAfter: fromMinor(Number(row.balance_after_minor)),
+      counterpartyName: row.counterpartyName,
+      counterpartyHandle: row.counterpartyHandle ?? undefined,
+      note: row.note,
+      orderId: row.orderId ?? undefined,
+      receiptToken: row.receiptToken ?? undefined,
+      createdAt: row.createdAt,
+      balanceAfter: fromMinor(Number(row.balanceAfterMinor)),
     };
   }
 
-  public getUserTransactions(
+  public async getUserTransactions(
     userId: string,
     opts: { limit?: number; offset?: number; q?: string; filter?: string } = {},
-  ): { transactions: StoredTransaction[]; total: number; hasMore: boolean } {
-    const limit = Math.min(50, Math.max(1, opts.limit ?? 15));
-    const offset = Math.max(0, opts.offset ?? 0);
-    const clauses = ['user_id = ?'];
-    const args: Array<string | number> = [userId];
+  ): Promise<{ transactions: StoredTransaction[]; total: number; hasMore: boolean }> {
+    try {
+      const limit = Math.min(50, Math.max(1, opts.limit ?? 15));
+      const offset = Math.max(0, opts.offset ?? 0);
+      const conditions = [eq(transactions.userId, userId)];
 
-    if (opts.filter === 'credit') {
-      clauses.push("direction = 'credit'");
-    } else if (opts.filter === 'debit') {
-      clauses.push("direction = 'debit'");
-    } else if (opts.filter === 'escrow') {
-      clauses.push("type IN ('escrow_hold', 'escrow_release', 'escrow_refund')");
+      if (opts.filter === 'credit') {
+        conditions.push(eq(transactions.direction, 'credit'));
+      } else if (opts.filter === 'debit') {
+        conditions.push(eq(transactions.direction, 'debit'));
+      } else if (opts.filter === 'escrow') {
+        conditions.push(inArray(transactions.type, ['escrow_hold', 'escrow_release', 'escrow_refund']));
+      }
+
+      if (opts.q) {
+        const pat = `%${opts.q}%`;
+        conditions.push(
+          or(
+            ilike(transactions.counterpartyName, pat),
+            ilike(sql`COALESCE(${transactions.counterpartyHandle}, '')`, pat),
+            ilike(transactions.note, pat),
+            ilike(transactions.id, pat),
+          )!,
+        );
+      }
+
+      const whereClause = and(...conditions);
+      const countRows = await this.conn
+        .select({ cnt: sql<number>`COUNT(*)` })
+        .from(transactions)
+        .where(whereClause);
+      const rows = await this.conn
+        .select()
+        .from(transactions)
+        .where(whereClause)
+        .orderBy(desc(transactions.createdAt))
+        .limit(limit)
+        .offset(offset);
+
+      const total = Number(countRows[0]?.cnt || 0);
+      return {
+        transactions: rows.map((r) => this.mapTransactionRow(r)),
+        total,
+        hasMore: offset + rows.length < total,
+      };
+    } catch (err) {
+      this.wrapDbError('getUserTransactions', err);
     }
-
-    if (opts.q) {
-      const pat = `%${opts.q.toLowerCase()}%`;
-      clauses.push(
-        '(LOWER(counterparty_name) LIKE ? OR LOWER(COALESCE(counterparty_handle, \'\')) LIKE ? OR LOWER(note) LIKE ? OR LOWER(id) LIKE ?)',
-      );
-      args.push(pat, pat, pat, pat);
-    }
-
-    const where = clauses.join(' AND ');
-    const countRow = this.sqlite
-      .prepare(`SELECT COUNT(*) AS cnt FROM transactions WHERE ${where}`)
-      .get(...args) as { cnt: number };
-    const rows = this.sqlite
-      .prepare(`SELECT * FROM transactions WHERE ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
-      .all(...args, limit, offset) as Array<Record<string, unknown>>;
-
-    const total = Number(countRow.cnt || 0);
-    return {
-      transactions: rows.map((r) => this.mapTransactionRow(r)),
-      total,
-      hasMore: offset + rows.length < total,
-    };
   }
 
-  public findTransactionForMerchant(txOrOrderId: string, merchantId: string): StoredTransaction | null {
-    const row = this.sqlite
-      .prepare('SELECT * FROM transactions WHERE (id = ? OR order_id = ?) AND user_id = ? LIMIT 1')
-      .get(txOrOrderId, txOrOrderId, merchantId) as Record<string, unknown> | undefined;
-    return row ? this.mapTransactionRow(row) : null;
+  public async findTransactionForMerchant(
+    txOrOrderId: string,
+    merchantId: string,
+  ): Promise<StoredTransaction | null> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(transactions)
+        .where(
+          and(
+            eq(transactions.userId, merchantId),
+            or(eq(transactions.id, txOrOrderId), eq(transactions.orderId, txOrOrderId)),
+          ),
+        )
+        .limit(1);
+      return rows[0] ? this.mapTransactionRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('findTransactionForMerchant', err);
+    }
   }
 
-  public updateEscrowHoldTxStatus(orderId: string, buyerId: string, status: StoredTransaction['status']): void {
-    this.sqlite
-      .prepare("UPDATE transactions SET status = ? WHERE order_id = ? AND user_id = ? AND type = 'escrow_hold'")
-      .run(status, orderId, buyerId);
+  public async updateEscrowHoldTxStatus(
+    orderId: string,
+    buyerId: string,
+    status: StoredTransaction['status'],
+  ): Promise<void> {
+    try {
+      await this.conn
+        .update(transactions)
+        .set({ status })
+        .where(
+          and(
+            eq(transactions.orderId, orderId),
+            eq(transactions.userId, buyerId),
+            eq(transactions.type, 'escrow_hold'),
+          ),
+        );
+    } catch (err) {
+      this.wrapDbError('updateEscrowHoldTxStatus', err);
+    }
   }
 
   // --- Orders & Listings ---
-  private mapOrderRow(row: Record<string, unknown>): StoredOrder {
+  private mapOrderRow(row: typeof orders.$inferSelect): StoredOrder {
     return {
-      id: String(row.id),
-      listingId: typeof row.listing_id === 'string' ? row.listing_id : undefined,
-      title: String(row.title),
-      buyerId: String(row.buyer_id),
-      buyerName: String(row.buyer_name),
-      buyerHandle: String(row.buyer_handle),
-      sellerId: String(row.seller_id),
-      sellerName: String(row.seller_name),
-      sellerHandle: String(row.seller_handle),
+      id: row.id,
+      listingId: row.listingId ?? undefined,
+      title: row.title,
+      buyerId: row.buyerId,
+      buyerName: row.buyerName,
+      buyerHandle: row.buyerHandle,
+      sellerId: row.sellerId,
+      sellerName: row.sellerName,
+      sellerHandle: row.sellerHandle,
       quantity: Number(row.quantity),
-      totalAmount: fromMinor(Number(row.total_amount_minor)),
-      note: String(row.note),
+      totalAmount: fromMinor(Number(row.totalAmountMinor)),
+      note: row.note,
       status: row.status as StoredOrder['status'],
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
     };
   }
 
-  public insertOrder(order: StoredOrder): void {
-    this.sqlite
-      .prepare(
-        `INSERT INTO orders (
-          id, listing_id, title, buyer_id, buyer_name, buyer_handle,
-          seller_id, seller_name, seller_handle, quantity, total_amount_minor,
-          note, status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        order.id,
-        order.listingId ?? null,
-        order.title,
-        order.buyerId,
-        order.buyerName,
-        order.buyerHandle,
-        order.sellerId,
-        order.sellerName,
-        order.sellerHandle,
-        order.quantity,
-        toMinor(order.totalAmount),
-        order.note,
-        order.status,
-        order.createdAt,
-        order.updatedAt,
-      );
+  public async insertOrder(order: StoredOrder): Promise<void> {
+    try {
+      await this.conn.insert(orders).values({
+        id: order.id,
+        listingId: order.listingId ?? null,
+        title: order.title,
+        buyerId: order.buyerId,
+        buyerName: order.buyerName,
+        buyerHandle: order.buyerHandle,
+        sellerId: order.sellerId,
+        sellerName: order.sellerName,
+        sellerHandle: order.sellerHandle,
+        quantity: order.quantity,
+        totalAmountMinor: toMinor(order.totalAmount),
+        note: order.note,
+        status: order.status,
+        createdAt: order.createdAt,
+        updatedAt: order.updatedAt,
+      });
+    } catch (err) {
+      this.wrapDbError('insertOrder', err);
+    }
   }
 
-  public getOrderById(id: string): StoredOrder | null {
-    const row = this.sqlite.prepare('SELECT * FROM orders WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
-    return row ? this.mapOrderRow(row) : null;
+  public async getOrderById(id: string, opts: { forUpdate?: boolean } = {}): Promise<StoredOrder | null> {
+    try {
+      const base = this.conn.select().from(orders).where(eq(orders.id, id));
+      const rows = opts.forUpdate && this.txStorage.getStore()
+        ? await base.for('update')
+        : await base;
+      return rows[0] ? this.mapOrderRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getOrderById', err);
+    }
   }
 
-  public getUserOrders(userId: string): StoredOrder[] {
-    const rows = this.sqlite
-      .prepare('SELECT * FROM orders WHERE buyer_id = ? OR seller_id = ? ORDER BY created_at DESC')
-      .all(userId, userId) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapOrderRow(r));
+  public async getUserOrders(userId: string): Promise<StoredOrder[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(orders)
+        .where(or(eq(orders.buyerId, userId), eq(orders.sellerId, userId)))
+        .orderBy(desc(orders.createdAt));
+      return rows.map((r) => this.mapOrderRow(r));
+    } catch (err) {
+      this.wrapDbError('getUserOrders', err);
+    }
   }
 
-  public getUserEscrowHeldBalance(buyerId: string): number {
-    const row = this.sqlite
-      .prepare("SELECT COALESCE(SUM(total_amount_minor), 0) AS total_minor FROM orders WHERE buyer_id = ? AND status = 'in_escrow'")
-      .get(buyerId) as { total_minor: number };
-    return fromMinor(Number(row.total_minor || 0));
+  public async getUserEscrowHeldBalance(buyerId: string): Promise<number> {
+    try {
+      const rows = await this.conn
+        .select({ totalMinor: sql<number>`COALESCE(SUM(${orders.totalAmountMinor}), 0)` })
+        .from(orders)
+        .where(and(eq(orders.buyerId, buyerId), eq(orders.status, 'in_escrow')));
+      return fromMinor(Number(rows[0]?.totalMinor || 0));
+    } catch (err) {
+      this.wrapDbError('getUserEscrowHeldBalance', err);
+    }
   }
 
-  public updateOrderStatus(id: string, status: StoredOrder['status'], updatedAt: string): void {
-    this.sqlite
-      .prepare('UPDATE orders SET status = ?, updated_at = ? WHERE id = ?')
-      .run(status, updatedAt, id);
+  public async updateOrderStatus(
+    id: string,
+    status: StoredOrder['status'],
+    updatedAt: string,
+  ): Promise<void> {
+    try {
+      await this.conn.update(orders).set({ status, updatedAt }).where(eq(orders.id, id));
+    } catch (err) {
+      this.wrapDbError('updateOrderStatus', err);
+    }
   }
 
-  private mapListingRow(row: Record<string, unknown>): StoredListing {
+  private mapListingRow(row: typeof listings.$inferSelect): StoredListing {
     return {
-      id: String(row.id),
-      sellerId: String(row.seller_id),
-      sellerName: String(row.seller_name),
-      sellerHandle: String(row.seller_handle),
-      title: String(row.title),
-      description: String(row.description),
+      id: row.id,
+      sellerId: row.sellerId,
+      sellerName: row.sellerName,
+      sellerHandle: row.sellerHandle,
+      title: row.title,
+      description: row.description,
       category: row.category as StoredListing['category'],
-      price: fromMinor(Number(row.price_minor)),
-      escrowEnabled: Number(row.escrow_enabled) === 1,
-      active: Number(row.active) === 1,
-      createdAt: String(row.created_at),
+      price: fromMinor(Number(row.priceMinor)),
+      escrowEnabled: Boolean(row.escrowEnabled),
+      active: Boolean(row.active),
+      createdAt: row.createdAt,
     };
   }
 
-  public getActiveListings(opts: { limit: number; offset: number; q?: string; category?: string }) {
-    const clauses = ['active = 1'];
-    const args: Array<string | number> = [];
-    if (opts.category && opts.category !== 'All') {
-      clauses.push('category = ?');
-      args.push(opts.category);
+  public async getActiveListings(opts: {
+    limit: number;
+    offset: number;
+    q?: string;
+    category?: string;
+  }): Promise<{ listings: StoredListing[]; total: number; hasMore: boolean }> {
+    try {
+      const conditions = [eq(listings.active, true)];
+      if (opts.category && opts.category !== 'All') {
+        conditions.push(eq(listings.category, opts.category));
+      }
+      if (opts.q) {
+        const pat = `%${opts.q}%`;
+        conditions.push(
+          or(
+            ilike(listings.title, pat),
+            ilike(listings.description, pat),
+            ilike(listings.sellerName, pat),
+            ilike(listings.sellerHandle, pat),
+          )!,
+        );
+      }
+      const whereClause = and(...conditions);
+      const countRows = await this.conn
+        .select({ cnt: sql<number>`COUNT(*)` })
+        .from(listings)
+        .where(whereClause);
+      const rows = await this.conn
+        .select()
+        .from(listings)
+        .where(whereClause)
+        .orderBy(desc(listings.createdAt))
+        .limit(opts.limit)
+        .offset(opts.offset);
+      const total = Number(countRows[0]?.cnt || 0);
+      return {
+        listings: rows.map((r) => this.mapListingRow(r)),
+        total,
+        hasMore: opts.offset + rows.length < total,
+      };
+    } catch (err) {
+      this.wrapDbError('getActiveListings', err);
     }
-    if (opts.q) {
-      const pat = `%${opts.q.toLowerCase()}%`;
-      clauses.push(
-        '(LOWER(title) LIKE ? OR LOWER(description) LIKE ? OR LOWER(seller_name) LIKE ? OR LOWER(seller_handle) LIKE ?)',
-      );
-      args.push(pat, pat, pat, pat);
+  }
+
+  public async insertListing(listing: StoredListing): Promise<void> {
+    try {
+      await this.conn.insert(listings).values({
+        id: listing.id,
+        sellerId: listing.sellerId,
+        sellerName: listing.sellerName,
+        sellerHandle: listing.sellerHandle,
+        title: listing.title,
+        description: listing.description,
+        category: listing.category,
+        priceMinor: toMinor(listing.price),
+        escrowEnabled: Boolean(listing.escrowEnabled),
+        active: Boolean(listing.active),
+        createdAt: listing.createdAt,
+      });
+    } catch (err) {
+      this.wrapDbError('insertListing', err);
     }
-    const where = clauses.join(' AND ');
-    const countRow = this.sqlite
-      .prepare(`SELECT COUNT(*) AS cnt FROM listings WHERE ${where}`)
-      .get(...args) as { cnt: number };
-    const rows = this.sqlite
-      .prepare(`SELECT * FROM listings WHERE ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
-      .all(...args, opts.limit, opts.offset) as Array<Record<string, unknown>>;
-    const total = Number(countRow.cnt || 0);
-    return {
-      listings: rows.map((r) => this.mapListingRow(r)),
-      total,
-      hasMore: opts.offset + rows.length < total,
-    };
   }
 
-  public insertListing(listing: StoredListing): void {
-    this.sqlite
-      .prepare(
-        `INSERT INTO listings (
-          id, seller_id, seller_name, seller_handle, title, description,
-          category, price_minor, escrow_enabled, active, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        listing.id,
-        listing.sellerId,
-        listing.sellerName,
-        listing.sellerHandle,
-        listing.title,
-        listing.description,
-        listing.category,
-        toMinor(listing.price),
-        listing.escrowEnabled ? 1 : 0,
-        listing.active ? 1 : 0,
-        listing.createdAt,
-      );
+  public async getListingById(id: string): Promise<StoredListing | null> {
+    try {
+      const rows = await this.conn.select().from(listings).where(eq(listings.id, id));
+      return rows[0] ? this.mapListingRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getListingById', err);
+    }
   }
 
-  public getListingById(id: string): StoredListing | null {
-    const row = this.sqlite.prepare('SELECT * FROM listings WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
-    return row ? this.mapListingRow(row) : null;
-  }
-
-  public deactivateListing(id: string): void {
-    this.sqlite.prepare('UPDATE listings SET active = 0 WHERE id = ?').run(id);
+  public async deactivateListing(id: string): Promise<void> {
+    try {
+      await this.conn.update(listings).set({ active: false }).where(eq(listings.id, id));
+    } catch (err) {
+      this.wrapDbError('deactivateListing', err);
+    }
   }
 
   // --- Payment Requests ---
-  private mapPaymentRequestRow(row: Record<string, unknown>): StoredPaymentRequest {
+  private mapPaymentRequestRow(row: typeof paymentRequests.$inferSelect): StoredPaymentRequest {
     return {
-      code: String(row.code),
-      creatorId: String(row.creator_id),
-      creatorName: String(row.creator_name),
-      creatorHandle: String(row.creator_handle),
-      title: String(row.title),
-      amount: fromMinor(Number(row.amount_minor)),
+      code: row.code,
+      creatorId: row.creatorId,
+      creatorName: row.creatorName,
+      creatorHandle: row.creatorHandle,
+      title: row.title,
+      amount: fromMinor(Number(row.amountMinor)),
       status: row.status as StoredPaymentRequest['status'],
-      paidByHandle: typeof row.paid_by_handle === 'string' ? row.paid_by_handle : undefined,
-      createdAt: String(row.created_at),
-      paidAt: typeof row.paid_at === 'string' ? row.paid_at : undefined,
+      paidByHandle: row.paidByHandle ?? undefined,
+      createdAt: row.createdAt,
+      paidAt: row.paidAt ?? undefined,
     };
   }
 
-  public getUserPaymentRequests(userId: string): StoredPaymentRequest[] {
-    const rows = this.sqlite
-      .prepare('SELECT * FROM payment_requests WHERE creator_id = ? ORDER BY created_at DESC')
-      .all(userId) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapPaymentRequestRow(r));
+  public async getUserPaymentRequests(userId: string): Promise<StoredPaymentRequest[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(paymentRequests)
+        .where(eq(paymentRequests.creatorId, userId))
+        .orderBy(desc(paymentRequests.createdAt));
+      return rows.map((r) => this.mapPaymentRequestRow(r));
+    } catch (err) {
+      this.wrapDbError('getUserPaymentRequests', err);
+    }
   }
 
-  public getPaymentRequestByCode(code: string): StoredPaymentRequest | null {
-    const row = this.sqlite.prepare('SELECT * FROM payment_requests WHERE code = ?').get(code) as
-      | Record<string, unknown>
-      | undefined;
-    return row ? this.mapPaymentRequestRow(row) : null;
+  public async getPaymentRequestByCode(
+    code: string,
+    opts: { forUpdate?: boolean } = {},
+  ): Promise<StoredPaymentRequest | null> {
+    try {
+      const base = this.conn.select().from(paymentRequests).where(eq(paymentRequests.code, code));
+      const rows = opts.forUpdate && this.txStorage.getStore()
+        ? await base.for('update')
+        : await base;
+      return rows[0] ? this.mapPaymentRequestRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getPaymentRequestByCode', err);
+    }
   }
 
-  public insertPaymentRequest(pr: StoredPaymentRequest): void {
-    this.sqlite
-      .prepare(
-        `INSERT INTO payment_requests (
-          code, creator_id, creator_name, creator_handle, title, amount_minor,
-          status, paid_by_handle, created_at, paid_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        pr.code,
-        pr.creatorId,
-        pr.creatorName,
-        pr.creatorHandle,
-        pr.title,
-        toMinor(pr.amount),
-        pr.status,
-        pr.paidByHandle ?? null,
-        pr.createdAt,
-        pr.paidAt ?? null,
-      );
+  public async insertPaymentRequest(pr: StoredPaymentRequest): Promise<void> {
+    try {
+      await this.conn.insert(paymentRequests).values({
+        code: pr.code,
+        creatorId: pr.creatorId,
+        creatorName: pr.creatorName,
+        creatorHandle: pr.creatorHandle,
+        title: pr.title,
+        amountMinor: toMinor(pr.amount),
+        status: pr.status,
+        paidByHandle: pr.paidByHandle ?? null,
+        createdAt: pr.createdAt,
+        paidAt: pr.paidAt ?? null,
+      });
+    } catch (err) {
+      this.wrapDbError('insertPaymentRequest', err);
+    }
   }
 
-  public markPaymentRequestPaid(code: string, paidByHandle: string, paidAt: string): void {
-    this.sqlite
-      .prepare("UPDATE payment_requests SET status = 'paid', paid_by_handle = ?, paid_at = ? WHERE code = ?")
-      .run(paidByHandle, paidAt, code);
+  public async markPaymentRequestPaid(
+    code: string,
+    paidByHandle: string,
+    paidAt: string,
+  ): Promise<void> {
+    try {
+      await this.conn
+        .update(paymentRequests)
+        .set({ status: 'paid', paidByHandle, paidAt })
+        .where(eq(paymentRequests.code, code));
+    } catch (err) {
+      this.wrapDbError('markPaymentRequestPaid', err);
+    }
   }
 
   // --- Virtual Cards (encrypted PAN & CVV at rest) ---
-  private mapCardRow(row: Record<string, unknown>): StoredCard {
+  private mapCardRow(row: typeof cards.$inferSelect): StoredCard {
     return {
-      id: String(row.id),
-      userId: String(row.user_id),
-      label: String(row.label),
-      last4: String(row.last4),
-      maskedNumber: String(row.masked_number),
-      fullNumber: decryptAtRest(String(row.full_number_enc)),
-      expiry: String(row.expiry),
-      cvv: decryptAtRest(String(row.cvv_enc)),
-      balance: fromMinor(Number(row.balance_minor)),
-      monthlyLimit: fromMinor(Number(row.monthly_limit_minor)),
-      frozen: Number(row.frozen) === 1,
-      createdAt: String(row.created_at),
+      id: row.id,
+      userId: row.userId,
+      label: row.label,
+      last4: row.last4,
+      maskedNumber: row.maskedNumber,
+      fullNumber: decryptAtRest(row.fullNumberEnc),
+      expiry: row.expiry,
+      cvv: decryptAtRest(row.cvvEnc),
+      balance: fromMinor(Number(row.balanceMinor)),
+      monthlyLimit: fromMinor(Number(row.monthlyLimitMinor)),
+      frozen: Boolean(row.frozen),
+      createdAt: row.createdAt,
     };
   }
 
-  public getUserCards(userId: string): StoredCard[] {
-    const rows = this.sqlite
-      .prepare('SELECT * FROM cards WHERE user_id = ? ORDER BY created_at DESC')
-      .all(userId) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapCardRow(r));
+  public async getUserCards(userId: string): Promise<StoredCard[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(cards)
+        .where(eq(cards.userId, userId))
+        .orderBy(desc(cards.createdAt));
+      return rows.map((r) => this.mapCardRow(r));
+    } catch (err) {
+      this.wrapDbError('getUserCards', err);
+    }
   }
 
-  public getCardByIdForUser(cardId: string, userId: string): StoredCard | null {
-    const row = this.sqlite
-      .prepare('SELECT * FROM cards WHERE id = ? AND user_id = ?')
-      .get(cardId, userId) as Record<string, unknown> | undefined;
-    return row ? this.mapCardRow(row) : null;
+  public async getCardByIdForUser(
+    cardId: string,
+    userId: string,
+    opts: { forUpdate?: boolean } = {},
+  ): Promise<StoredCard | null> {
+    try {
+      const base = this.conn
+        .select()
+        .from(cards)
+        .where(and(eq(cards.id, cardId), eq(cards.userId, userId)));
+      const rows = opts.forUpdate && this.txStorage.getStore()
+        ? await base.for('update')
+        : await base;
+      return rows[0] ? this.mapCardRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getCardByIdForUser', err);
+    }
   }
 
-  public insertCard(card: StoredCard): void {
-    this.sqlite
-      .prepare(
-        `INSERT INTO cards (
-          id, user_id, label, last4, masked_number, full_number_enc, expiry, cvv_enc,
-          balance_minor, monthly_limit_minor, frozen, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        card.id,
-        card.userId,
-        card.label,
-        card.last4,
-        card.maskedNumber,
-        encryptAtRest(card.fullNumber),
-        card.expiry,
-        encryptAtRest(card.cvv),
-        toMinor(card.balance),
-        toMinor(card.monthlyLimit),
-        card.frozen ? 1 : 0,
-        card.createdAt,
-      );
+  public async insertCard(card: StoredCard): Promise<void> {
+    try {
+      await this.conn.insert(cards).values({
+        id: card.id,
+        userId: card.userId,
+        label: card.label,
+        last4: card.last4,
+        maskedNumber: card.maskedNumber,
+        fullNumberEnc: encryptAtRest(card.fullNumber),
+        expiry: card.expiry,
+        cvvEnc: encryptAtRest(card.cvv),
+        balanceMinor: toMinor(card.balance),
+        monthlyLimitMinor: toMinor(card.monthlyLimit),
+        frozen: Boolean(card.frozen),
+        createdAt: card.createdAt,
+      });
+    } catch (err) {
+      this.wrapDbError('insertCard', err);
+    }
   }
 
-  public updateCard(card: StoredCard): void {
-    this.sqlite
-      .prepare('UPDATE cards SET balance_minor = ?, monthly_limit_minor = ?, frozen = ? WHERE id = ?')
-      .run(toMinor(card.balance), toMinor(card.monthlyLimit), card.frozen ? 1 : 0, card.id);
+  public async updateCard(card: StoredCard): Promise<void> {
+    const balanceMinor = toMinor(card.balance);
+    if (balanceMinor < 0) {
+      throw new Error('Virtual card balance cannot be negative.');
+    }
+    try {
+      await this.conn
+        .update(cards)
+        .set({
+          balanceMinor,
+          monthlyLimitMinor: toMinor(card.monthlyLimit),
+          frozen: Boolean(card.frozen),
+        })
+        .where(eq(cards.id, card.id));
+    } catch (err) {
+      this.wrapDbError('updateCard', err);
+    }
   }
 
   // --- Recipients & Meters ---
-  public getUserRecipients(ownerId: string): StoredRecipient[] {
-    const rows = this.sqlite
-      .prepare('SELECT * FROM recipients WHERE owner_id = ? ORDER BY created_at DESC')
-      .all(ownerId) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      id: String(r.id),
-      ownerId: String(r.owner_id),
-      name: String(r.name),
-      handleOrAccount: String(r.handle_or_account),
-      channel: r.channel as StoredRecipient['channel'],
-      createdAt: String(r.created_at),
-    }));
+  public async getUserRecipients(ownerId: string): Promise<StoredRecipient[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(recipients)
+        .where(eq(recipients.ownerId, ownerId))
+        .orderBy(desc(recipients.createdAt));
+      return rows.map((r) => ({
+        id: r.id,
+        ownerId: r.ownerId,
+        name: r.name,
+        handleOrAccount: r.handleOrAccount,
+        channel: r.channel as StoredRecipient['channel'],
+        createdAt: r.createdAt,
+      }));
+    } catch (err) {
+      this.wrapDbError('getUserRecipients', err);
+    }
   }
 
-  public insertRecipient(rec: StoredRecipient): void {
-    this.sqlite
-      .prepare('INSERT INTO recipients (id, owner_id, name, handle_or_account, channel, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(rec.id, rec.ownerId, rec.name, rec.handleOrAccount, rec.channel, rec.createdAt);
+  public async insertRecipient(rec: StoredRecipient): Promise<void> {
+    try {
+      await this.conn.insert(recipients).values({
+        id: rec.id,
+        ownerId: rec.ownerId,
+        name: rec.name,
+        handleOrAccount: rec.handleOrAccount,
+        channel: rec.channel,
+        createdAt: rec.createdAt,
+      });
+    } catch (err) {
+      this.wrapDbError('insertRecipient', err);
+    }
   }
 
-  public deleteRecipient(id: string, ownerId: string): boolean {
-    const info = this.sqlite
-      .prepare('DELETE FROM recipients WHERE id = ? AND owner_id = ?')
-      .run(id, ownerId);
-    return Number(info.changes) > 0;
+  public async deleteRecipient(id: string, ownerId: string): Promise<boolean> {
+    try {
+      const deleted = await this.conn
+        .delete(recipients)
+        .where(and(eq(recipients.id, id), eq(recipients.ownerId, ownerId)))
+        .returning({ id: recipients.id });
+      return deleted.length > 0;
+    } catch (err) {
+      this.wrapDbError('deleteRecipient', err);
+    }
   }
 
-  public getUserMeters(ownerId: string): StoredMeter[] {
-    const rows = this.sqlite
-      .prepare('SELECT * FROM meters WHERE owner_id = ? ORDER BY created_at DESC')
-      .all(ownerId) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      id: String(r.id),
-      ownerId: String(r.owner_id),
-      provider: r.provider as StoredMeter['provider'],
-      accountNumber: String(r.account_number),
-      label: String(r.label),
-      createdAt: String(r.created_at),
-    }));
+  public async getUserMeters(ownerId: string): Promise<StoredMeter[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(meters)
+        .where(eq(meters.ownerId, ownerId))
+        .orderBy(desc(meters.createdAt));
+      return rows.map((r) => ({
+        id: r.id,
+        ownerId: r.ownerId,
+        provider: r.provider as StoredMeter['provider'],
+        accountNumber: r.accountNumber,
+        label: r.label,
+        createdAt: r.createdAt,
+      }));
+    } catch (err) {
+      this.wrapDbError('getUserMeters', err);
+    }
   }
 
-  public getMeterByIdForUser(id: string, ownerId: string): StoredMeter | null {
-    const row = this.sqlite
-      .prepare('SELECT * FROM meters WHERE id = ? AND owner_id = ?')
-      .get(id, ownerId) as Record<string, unknown> | undefined;
-    if (!row) return null;
-    return {
-      id: String(row.id),
-      ownerId: String(row.owner_id),
-      provider: row.provider as StoredMeter['provider'],
-      accountNumber: String(row.account_number),
-      label: String(row.label),
-      createdAt: String(row.created_at),
-    };
+  public async getMeterByIdForUser(id: string, ownerId: string): Promise<StoredMeter | null> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(meters)
+        .where(and(eq(meters.id, id), eq(meters.ownerId, ownerId)));
+      const r = rows[0];
+      if (!r) return null;
+      return {
+        id: r.id,
+        ownerId: r.ownerId,
+        provider: r.provider as StoredMeter['provider'],
+        accountNumber: r.accountNumber,
+        label: r.label,
+        createdAt: r.createdAt,
+      };
+    } catch (err) {
+      this.wrapDbError('getMeterByIdForUser', err);
+    }
   }
 
-  public insertMeter(m: StoredMeter): void {
-    this.sqlite
-      .prepare('INSERT INTO meters (id, owner_id, provider, account_number, label, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(m.id, m.ownerId, m.provider, m.accountNumber, m.label, m.createdAt);
+  public async insertMeter(m: StoredMeter): Promise<void> {
+    try {
+      await this.conn.insert(meters).values({
+        id: m.id,
+        ownerId: m.ownerId,
+        provider: m.provider,
+        accountNumber: m.accountNumber,
+        label: m.label,
+        createdAt: m.createdAt,
+      });
+    } catch (err) {
+      this.wrapDbError('insertMeter', err);
+    }
   }
 
-  public deleteMeter(id: string, ownerId: string): boolean {
-    const info = this.sqlite
-      .prepare('DELETE FROM meters WHERE id = ? AND owner_id = ?')
-      .run(id, ownerId);
-    return Number(info.changes) > 0;
+  public async deleteMeter(id: string, ownerId: string): Promise<boolean> {
+    try {
+      const deleted = await this.conn
+        .delete(meters)
+        .where(and(eq(meters.id, id), eq(meters.ownerId, ownerId)))
+        .returning({ id: meters.id });
+      return deleted.length > 0;
+    } catch (err) {
+      this.wrapDbError('deleteMeter', err);
+    }
   }
 
   // --- Merchant Keys ---
-  private mapMerchantKeyRow(row: Record<string, unknown>): StoredMerchantKey {
+  private mapMerchantKeyRow(row: typeof merchantKeys.$inferSelect): StoredMerchantKey {
     return {
-      id: String(row.id),
-      ownerId: String(row.owner_id),
-      label: String(row.label),
-      publicKey: String(row.public_key),
-      secretKeyHash: String(row.secret_key_hash),
-      secretKeyPrefix: String(row.secret_key_prefix),
-      webhookSecret: decryptAtRest(String(row.webhook_secret_enc)),
-      allowedOrigins: JSON.parse(String(row.allowed_origins_json || '[]')),
-      webhookUrl: typeof row.webhook_url === 'string' ? row.webhook_url : undefined,
-      active: Number(row.active) === 1,
-      lastUsedAt: typeof row.last_used_at === 'string' ? row.last_used_at : undefined,
-      createdAt: String(row.created_at),
+      id: row.id,
+      ownerId: row.ownerId,
+      label: row.label,
+      publicKey: row.publicKey,
+      secretKeyHash: row.secretKeyHash,
+      secretKeyPrefix: row.secretKeyPrefix,
+      webhookSecret: decryptAtRest(row.webhookSecretEnc),
+      allowedOrigins: JSON.parse(row.allowedOriginsJson || '[]'),
+      webhookUrl: row.webhookUrl ?? undefined,
+      active: Boolean(row.active),
+      lastUsedAt: row.lastUsedAt ?? undefined,
+      createdAt: row.createdAt,
     };
   }
 
-  public getActiveKeysForUser(ownerId: string): StoredMerchantKey[] {
-    const rows = this.sqlite
-      .prepare('SELECT * FROM merchant_keys WHERE owner_id = ? AND active = 1 ORDER BY created_at DESC')
-      .all(ownerId) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapMerchantKeyRow(r));
+  public async getActiveKeysForUser(ownerId: string): Promise<StoredMerchantKey[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(merchantKeys)
+        .where(and(eq(merchantKeys.ownerId, ownerId), eq(merchantKeys.active, true)))
+        .orderBy(desc(merchantKeys.createdAt));
+      return rows.map((r) => this.mapMerchantKeyRow(r));
+    } catch (err) {
+      this.wrapDbError('getActiveKeysForUser', err);
+    }
   }
 
-  public getAllActiveKeys(): StoredMerchantKey[] {
-    const rows = this.sqlite
-      .prepare('SELECT * FROM merchant_keys WHERE active = 1')
-      .all() as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapMerchantKeyRow(r));
+  public async getAllActiveKeys(): Promise<StoredMerchantKey[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(merchantKeys)
+        .where(eq(merchantKeys.active, true));
+      return rows.map((r) => this.mapMerchantKeyRow(r));
+    } catch (err) {
+      this.wrapDbError('getAllActiveKeys', err);
+    }
   }
 
-  public getKeyByIdForUser(id: string, ownerId: string): StoredMerchantKey | null {
-    const row = this.sqlite
-      .prepare('SELECT * FROM merchant_keys WHERE id = ? AND owner_id = ? AND active = 1')
-      .get(id, ownerId) as Record<string, unknown> | undefined;
-    return row ? this.mapMerchantKeyRow(row) : null;
+  public async getKeyByIdForUser(id: string, ownerId: string): Promise<StoredMerchantKey | null> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(merchantKeys)
+        .where(
+          and(
+            eq(merchantKeys.id, id),
+            eq(merchantKeys.ownerId, ownerId),
+            eq(merchantKeys.active, true),
+          ),
+        );
+      return rows[0] ? this.mapMerchantKeyRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getKeyByIdForUser', err);
+    }
   }
 
-  public getKeyByPublicKey(publicKey: string, requireActive = false): StoredMerchantKey | null {
-    const sql = requireActive
-      ? 'SELECT * FROM merchant_keys WHERE public_key = ? AND active = 1'
-      : 'SELECT * FROM merchant_keys WHERE public_key = ?';
-    const row = this.sqlite.prepare(sql).get(publicKey) as Record<string, unknown> | undefined;
-    return row ? this.mapMerchantKeyRow(row) : null;
+  public async getKeyByPublicKey(
+    publicKey: string,
+    requireActive = false,
+  ): Promise<StoredMerchantKey | null> {
+    try {
+      const whereClause = requireActive
+        ? and(eq(merchantKeys.publicKey, publicKey), eq(merchantKeys.active, true))
+        : eq(merchantKeys.publicKey, publicKey);
+      const rows = await this.conn.select().from(merchantKeys).where(whereClause);
+      return rows[0] ? this.mapMerchantKeyRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getKeyByPublicKey', err);
+    }
   }
 
-  public insertMerchantKey(k: StoredMerchantKey): void {
-    this.sqlite
-      .prepare(
-        `INSERT INTO merchant_keys (
-          id, owner_id, label, public_key, secret_key_hash, secret_key_prefix,
-          webhook_secret_enc, allowed_origins_json, webhook_url, active, last_used_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        k.id,
-        k.ownerId,
-        k.label,
-        k.publicKey,
-        k.secretKeyHash,
-        k.secretKeyPrefix,
-        encryptAtRest(k.webhookSecret),
-        JSON.stringify(k.allowedOrigins),
-        k.webhookUrl ?? null,
-        k.active ? 1 : 0,
-        k.lastUsedAt ?? null,
-        k.createdAt,
-      );
+  public async insertMerchantKey(k: StoredMerchantKey): Promise<void> {
+    try {
+      await this.conn.insert(merchantKeys).values({
+        id: k.id,
+        ownerId: k.ownerId,
+        label: k.label,
+        publicKey: k.publicKey,
+        secretKeyHash: k.secretKeyHash,
+        secretKeyPrefix: k.secretKeyPrefix,
+        webhookSecretEnc: encryptAtRest(k.webhookSecret),
+        allowedOriginsJson: JSON.stringify(k.allowedOrigins),
+        webhookUrl: k.webhookUrl ?? null,
+        active: Boolean(k.active),
+        lastUsedAt: k.lastUsedAt ?? null,
+        createdAt: k.createdAt,
+      });
+    } catch (err) {
+      this.wrapDbError('insertMerchantKey', err);
+    }
   }
 
-  public updateMerchantKey(k: StoredMerchantKey): void {
-    this.sqlite
-      .prepare(
-        `UPDATE merchant_keys SET
-          label = ?, secret_key_hash = ?, secret_key_prefix = ?,
-          allowed_origins_json = ?, active = ?, last_used_at = ?
-        WHERE id = ?`,
-      )
-      .run(
-        k.label,
-        k.secretKeyHash,
-        k.secretKeyPrefix,
-        JSON.stringify(k.allowedOrigins),
-        k.active ? 1 : 0,
-        k.lastUsedAt ?? null,
-        k.id,
-      );
+  public async updateMerchantKey(k: StoredMerchantKey): Promise<void> {
+    try {
+      await this.conn
+        .update(merchantKeys)
+        .set({
+          label: k.label,
+          secretKeyHash: k.secretKeyHash,
+          secretKeyPrefix: k.secretKeyPrefix,
+          allowedOriginsJson: JSON.stringify(k.allowedOrigins),
+          active: Boolean(k.active),
+          lastUsedAt: k.lastUsedAt ?? null,
+        })
+        .where(eq(merchantKeys.id, k.id));
+    } catch (err) {
+      this.wrapDbError('updateMerchantKey', err);
+    }
   }
 
   // --- Checkout Sessions ---
-  private mapCheckoutSessionRow(row: Record<string, unknown>): StoredCheckoutSession {
+  private mapCheckoutSessionRow(
+    row: typeof checkoutSessions.$inferSelect,
+  ): StoredCheckoutSession {
     return {
-      id: String(row.id),
-      merchantId: String(row.merchant_id),
-      merchantName: String(row.merchant_name),
-      merchantHandle: String(row.merchant_handle),
-      publicKey: String(row.public_key),
-      amount: fromMinor(Number(row.amount_minor)),
-      refundedAmount: fromMinor(Number(row.refunded_amount_minor || 0)),
-      reservedAmount: fromMinor(Number(row.reserved_amount_minor || 0)),
-      title: String(row.title),
-      reference: typeof row.reference === 'string' ? row.reference : undefined,
-      customerEmail: typeof row.customer_email === 'string' ? row.customer_email : undefined,
-      metadata: typeof row.metadata_json === 'string' ? JSON.parse(row.metadata_json) : undefined,
-      returnUrl: typeof row.return_url === 'string' ? row.return_url : undefined,
-      cancelUrl: typeof row.cancel_url === 'string' ? row.cancel_url : undefined,
-      parentOrigin: typeof row.parent_origin === 'string' ? row.parent_origin : undefined,
-      allowedOrigins: JSON.parse(String(row.allowed_origins_json || '[]')),
+      id: row.id,
+      merchantId: row.merchantId,
+      merchantName: row.merchantName,
+      merchantHandle: row.merchantHandle,
+      publicKey: row.publicKey,
+      amount: fromMinor(Number(row.amountMinor)),
+      refundedAmount: fromMinor(Number(row.refundedAmountMinor || 0)),
+      reservedAmount: fromMinor(Number(row.reservedAmountMinor || 0)),
+      title: row.title,
+      reference: row.reference ?? undefined,
+      customerEmail: row.customerEmail ?? undefined,
+      metadata: row.metadataJson ? JSON.parse(row.metadataJson) : undefined,
+      returnUrl: row.returnUrl ?? undefined,
+      cancelUrl: row.cancelUrl ?? undefined,
+      parentOrigin: row.parentOrigin ?? undefined,
+      allowedOrigins: JSON.parse(row.allowedOriginsJson || '[]'),
       status: row.status as StoredCheckoutSession['status'],
-      payerId: typeof row.payer_id === 'string' ? row.payer_id : undefined,
-      payerHandle: typeof row.payer_handle === 'string' ? row.payer_handle : undefined,
-      transactionId: typeof row.transaction_id === 'string' ? row.transaction_id : undefined,
-      proofSignature: typeof row.proof_signature === 'string' ? row.proof_signature : undefined,
-      createdAt: String(row.created_at),
-      expiresAt: String(row.expires_at),
-      paidAt: typeof row.paid_at === 'string' ? row.paid_at : undefined,
-      refundedAt: typeof row.refunded_at === 'string' ? row.refunded_at : undefined,
+      payerId: row.payerId ?? undefined,
+      payerHandle: row.payerHandle ?? undefined,
+      transactionId: row.transactionId ?? undefined,
+      proofSignature: row.proofSignature ?? undefined,
+      createdAt: row.createdAt,
+      expiresAt: row.expiresAt,
+      paidAt: row.paidAt ?? undefined,
+      refundedAt: row.refundedAt ?? undefined,
     };
   }
 
-  public insertCheckoutSession(s: StoredCheckoutSession): void {
-    this.sqlite
-      .prepare(
-        `INSERT INTO checkout_sessions (
-          id, merchant_id, merchant_name, merchant_handle, public_key,
-          amount_minor, refunded_amount_minor, reserved_amount_minor,
-          title, reference, customer_email, metadata_json,
-          return_url, cancel_url, parent_origin, allowed_origins_json,
-          status, payer_id, payer_handle, transaction_id, proof_signature,
-          created_at, expires_at, paid_at, refunded_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        s.id,
-        s.merchantId,
-        s.merchantName,
-        s.merchantHandle,
-        s.publicKey,
-        toMinor(s.amount),
-        toMinor(s.refundedAmount),
-        toMinor(s.reservedAmount),
-        s.title,
-        s.reference ?? null,
-        s.customerEmail ?? null,
-        s.metadata ? JSON.stringify(s.metadata) : null,
-        s.returnUrl ?? null,
-        s.cancelUrl ?? null,
-        s.parentOrigin ?? null,
-        JSON.stringify(s.allowedOrigins),
-        s.status,
-        s.payerId ?? null,
-        s.payerHandle ?? null,
-        s.transactionId ?? null,
-        s.proofSignature ?? null,
-        s.createdAt,
-        s.expiresAt,
-        s.paidAt ?? null,
-        s.refundedAt ?? null,
-      );
+  public async insertCheckoutSession(s: StoredCheckoutSession): Promise<void> {
+    try {
+      await this.conn.insert(checkoutSessions).values({
+        id: s.id,
+        merchantId: s.merchantId,
+        merchantName: s.merchantName,
+        merchantHandle: s.merchantHandle,
+        publicKey: s.publicKey,
+        amountMinor: toMinor(s.amount),
+        refundedAmountMinor: toMinor(s.refundedAmount),
+        reservedAmountMinor: toMinor(s.reservedAmount),
+        title: s.title,
+        reference: s.reference ?? null,
+        customerEmail: s.customerEmail ?? null,
+        metadataJson: s.metadata ? JSON.stringify(s.metadata) : null,
+        returnUrl: s.returnUrl ?? null,
+        cancelUrl: s.cancelUrl ?? null,
+        parentOrigin: s.parentOrigin ?? null,
+        allowedOriginsJson: JSON.stringify(s.allowedOrigins),
+        status: s.status,
+        payerId: s.payerId ?? null,
+        payerHandle: s.payerHandle ?? null,
+        transactionId: s.transactionId ?? null,
+        proofSignature: s.proofSignature ?? null,
+        createdAt: s.createdAt,
+        expiresAt: s.expiresAt,
+        paidAt: s.paidAt ?? null,
+        refundedAt: s.refundedAt ?? null,
+      });
+    } catch (err) {
+      this.wrapDbError('insertCheckoutSession', err);
+    }
   }
 
-  public updateCheckoutSession(s: StoredCheckoutSession): void {
-    this.sqlite
-      .prepare(
-        `UPDATE checkout_sessions SET
-          refunded_amount_minor = ?, reserved_amount_minor = ?, status = ?,
-          payer_id = ?, payer_handle = ?, transaction_id = ?, proof_signature = ?,
-          paid_at = ?, refunded_at = ?
-        WHERE id = ?`,
-      )
-      .run(
-        toMinor(s.refundedAmount),
-        toMinor(s.reservedAmount),
-        s.status,
-        s.payerId ?? null,
-        s.payerHandle ?? null,
-        s.transactionId ?? null,
-        s.proofSignature ?? null,
-        s.paidAt ?? null,
-        s.refundedAt ?? null,
-        s.id,
-      );
+  public async updateCheckoutSession(s: StoredCheckoutSession): Promise<void> {
+    try {
+      await this.conn
+        .update(checkoutSessions)
+        .set({
+          refundedAmountMinor: toMinor(s.refundedAmount),
+          reservedAmountMinor: toMinor(s.reservedAmount),
+          status: s.status,
+          payerId: s.payerId ?? null,
+          payerHandle: s.payerHandle ?? null,
+          transactionId: s.transactionId ?? null,
+          proofSignature: s.proofSignature ?? null,
+          paidAt: s.paidAt ?? null,
+          refundedAt: s.refundedAt ?? null,
+        })
+        .where(eq(checkoutSessions.id, s.id));
+    } catch (err) {
+      this.wrapDbError('updateCheckoutSession', err);
+    }
   }
 
-  public getCheckoutSessionById(id: string): StoredCheckoutSession | null {
-    const row = this.sqlite.prepare('SELECT * FROM checkout_sessions WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
-    return row ? this.mapCheckoutSessionRow(row) : null;
+  public async getCheckoutSessionById(
+    id: string,
+    opts: { forUpdate?: boolean } = {},
+  ): Promise<StoredCheckoutSession | null> {
+    try {
+      const base = this.conn.select().from(checkoutSessions).where(eq(checkoutSessions.id, id));
+      const rows = opts.forUpdate && this.txStorage.getStore()
+        ? await base.for('update')
+        : await base;
+      return rows[0] ? this.mapCheckoutSessionRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getCheckoutSessionById', err);
+    }
   }
 
-  public findCheckoutSessionForMerchant(opts: {
+  public async findCheckoutSessionForMerchant(opts: {
     merchantId: string;
     sessionId?: string;
     transactionId?: string;
-  }): StoredCheckoutSession | null {
-    if (opts.sessionId) {
-      const row = this.sqlite
-        .prepare('SELECT * FROM checkout_sessions WHERE id = ? AND merchant_id = ?')
-        .get(opts.sessionId, opts.merchantId) as Record<string, unknown> | undefined;
-      return row ? this.mapCheckoutSessionRow(row) : null;
+  }): Promise<StoredCheckoutSession | null> {
+    try {
+      if (opts.sessionId) {
+        const rows = await this.conn
+          .select()
+          .from(checkoutSessions)
+          .where(
+            and(
+              eq(checkoutSessions.id, opts.sessionId),
+              eq(checkoutSessions.merchantId, opts.merchantId),
+            ),
+          );
+        return rows[0] ? this.mapCheckoutSessionRow(rows[0]) : null;
+      }
+      if (opts.transactionId) {
+        const rows = await this.conn
+          .select()
+          .from(checkoutSessions)
+          .where(
+            and(
+              eq(checkoutSessions.transactionId, opts.transactionId),
+              eq(checkoutSessions.merchantId, opts.merchantId),
+            ),
+          );
+        return rows[0] ? this.mapCheckoutSessionRow(rows[0]) : null;
+      }
+      return null;
+    } catch (err) {
+      this.wrapDbError('findCheckoutSessionForMerchant', err);
     }
-    if (opts.transactionId) {
-      const row = this.sqlite
-        .prepare('SELECT * FROM checkout_sessions WHERE transaction_id = ? AND merchant_id = ?')
-        .get(opts.transactionId, opts.merchantId) as Record<string, unknown> | undefined;
-      return row ? this.mapCheckoutSessionRow(row) : null;
-    }
-    return null;
   }
 
-  public listMerchantSessions(
+  public async listMerchantSessions(
     merchantId: string,
     opts: { status?: string; reference?: string; limit?: number; offset?: number } = {},
   ) {
-    const clauses = ['merchant_id = ?'];
-    const args: Array<string | number> = [merchantId];
-    if (opts.status) {
-      clauses.push('status = ?');
-      args.push(opts.status);
+    try {
+      const conditions = [eq(checkoutSessions.merchantId, merchantId)];
+      if (opts.status) conditions.push(eq(checkoutSessions.status, opts.status));
+      if (opts.reference) conditions.push(eq(checkoutSessions.reference, opts.reference));
+
+      const whereClause = and(...conditions);
+      const limit = Math.min(100, Math.max(1, opts.limit ?? 30));
+      const offset = Math.max(0, opts.offset ?? 0);
+
+      const countRows = await this.conn
+        .select({ cnt: sql<number>`COUNT(*)` })
+        .from(checkoutSessions)
+        .where(whereClause);
+      const rows = await this.conn
+        .select()
+        .from(checkoutSessions)
+        .where(whereClause)
+        .orderBy(desc(checkoutSessions.createdAt))
+        .limit(limit)
+        .offset(offset);
+
+      const total = Number(countRows[0]?.cnt || 0);
+      return {
+        sessions: rows.map((r) => this.mapCheckoutSessionRow(r)),
+        total,
+        hasMore: offset + rows.length < total,
+      };
+    } catch (err) {
+      this.wrapDbError('listMerchantSessions', err);
     }
-    if (opts.reference) {
-      clauses.push('reference = ?');
-      args.push(opts.reference);
-    }
-    const where = clauses.join(' AND ');
-    const limit = Math.min(100, Math.max(1, opts.limit ?? 30));
-    const offset = Math.max(0, opts.offset ?? 0);
-    const countRow = this.sqlite
-      .prepare(`SELECT COUNT(*) AS cnt FROM checkout_sessions WHERE ${where}`)
-      .get(...args) as { cnt: number };
-    const rows = this.sqlite
-      .prepare(`SELECT * FROM checkout_sessions WHERE ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
-      .all(...args, limit, offset) as Array<Record<string, unknown>>;
-    const total = Number(countRow.cnt || 0);
-    return {
-      sessions: rows.map((r) => this.mapCheckoutSessionRow(r)),
-      total,
-      hasMore: offset + rows.length < total,
-    };
   }
 
-  public expireStaleMerchantSessions(merchantId: string): StoredCheckoutSession[] {
-    const nowIso = new Date().toISOString();
-    const staleRows = this.sqlite
-      .prepare("SELECT * FROM checkout_sessions WHERE merchant_id = ? AND status = 'open' AND expires_at < ?")
-      .all(merchantId, nowIso) as Array<Record<string, unknown>>;
-    if (staleRows.length > 0) {
-      this.sqlite
-        .prepare("UPDATE checkout_sessions SET status = 'expired' WHERE merchant_id = ? AND status = 'open' AND expires_at < ?")
-        .run(merchantId, nowIso);
+  public async expireStaleMerchantSessions(merchantId: string): Promise<StoredCheckoutSession[]> {
+    try {
+      const nowIso = new Date().toISOString();
+      const updated = await this.conn
+        .update(checkoutSessions)
+        .set({ status: 'expired' })
+        .where(
+          and(
+            eq(checkoutSessions.merchantId, merchantId),
+            eq(checkoutSessions.status, 'open'),
+            lt(checkoutSessions.expiresAt, nowIso),
+          ),
+        )
+        .returning();
+      return updated.map((r) => this.mapCheckoutSessionRow(r));
+    } catch (err) {
+      this.wrapDbError('expireStaleMerchantSessions', err);
     }
-    return staleRows.map((r) => ({ ...this.mapCheckoutSessionRow(r), status: 'expired' }));
   }
 
   // --- Webhooks & Deliveries & Sandbox Inbox ---
-  private mapWebhookRow(row: Record<string, unknown>): StoredWebhookEndpoint {
+  private mapWebhookRow(row: typeof webhookEndpoints.$inferSelect): StoredWebhookEndpoint {
     return {
-      id: String(row.id),
-      ownerId: String(row.owner_id),
-      label: String(row.label),
-      url: String(row.url),
+      id: row.id,
+      ownerId: row.ownerId,
+      label: row.label,
+      url: row.url,
       mode: row.mode === 'sandbox_inbox' ? 'sandbox_inbox' : 'https',
-      secret: decryptAtRest(String(row.secret_enc)),
-      secretPrefix: String(row.secret_prefix),
-      events: JSON.parse(String(row.events_json || '[]')),
-      active: Number(row.active) === 1,
-      lastStatus: typeof row.last_status === 'number' ? row.last_status : undefined,
-      lastDeliveryAt: typeof row.last_delivery_at === 'string' ? row.last_delivery_at : undefined,
-      createdAt: String(row.created_at),
+      secret: decryptAtRest(row.secretEnc),
+      secretPrefix: row.secretPrefix,
+      events: JSON.parse(row.eventsJson || '[]'),
+      active: Boolean(row.active),
+      lastStatus: row.lastStatus ?? undefined,
+      lastDeliveryAt: row.lastDeliveryAt ?? undefined,
+      createdAt: row.createdAt,
     };
   }
 
-  public getWebhooksForUser(ownerId: string): StoredWebhookEndpoint[] {
-    const rows = this.sqlite
-      .prepare('SELECT * FROM webhook_endpoints WHERE owner_id = ? ORDER BY created_at DESC')
-      .all(ownerId) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapWebhookRow(r));
+  public async getWebhooksForUser(ownerId: string): Promise<StoredWebhookEndpoint[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(webhookEndpoints)
+        .where(eq(webhookEndpoints.ownerId, ownerId))
+        .orderBy(desc(webhookEndpoints.createdAt));
+      return rows.map((r) => this.mapWebhookRow(r));
+    } catch (err) {
+      this.wrapDbError('getWebhooksForUser', err);
+    }
   }
 
-  public getWebhookById(id: string): StoredWebhookEndpoint | null {
-    const row = this.sqlite.prepare('SELECT * FROM webhook_endpoints WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
-    return row ? this.mapWebhookRow(row) : null;
+  public async getWebhookById(id: string): Promise<StoredWebhookEndpoint | null> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(webhookEndpoints)
+        .where(eq(webhookEndpoints.id, id));
+      return rows[0] ? this.mapWebhookRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getWebhookById', err);
+    }
   }
 
-  public insertWebhookEndpoint(ep: StoredWebhookEndpoint): void {
-    this.sqlite
-      .prepare(
-        `INSERT INTO webhook_endpoints (
-          id, owner_id, label, url, mode, secret_enc, secret_prefix, events_json, active, last_status, last_delivery_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        ep.id,
-        ep.ownerId,
-        ep.label,
-        ep.url,
-        ep.mode,
-        encryptAtRest(ep.secret),
-        ep.secretPrefix,
-        JSON.stringify(ep.events),
-        ep.active ? 1 : 0,
-        ep.lastStatus ?? null,
-        ep.lastDeliveryAt ?? null,
-        ep.createdAt,
-      );
+  public async insertWebhookEndpoint(ep: StoredWebhookEndpoint): Promise<void> {
+    try {
+      await this.conn.insert(webhookEndpoints).values({
+        id: ep.id,
+        ownerId: ep.ownerId,
+        label: ep.label,
+        url: ep.url,
+        mode: ep.mode,
+        secretEnc: encryptAtRest(ep.secret),
+        secretPrefix: ep.secretPrefix,
+        eventsJson: JSON.stringify(ep.events),
+        active: Boolean(ep.active),
+        lastStatus: ep.lastStatus ?? null,
+        lastDeliveryAt: ep.lastDeliveryAt ?? null,
+        createdAt: ep.createdAt,
+      });
+    } catch (err) {
+      this.wrapDbError('insertWebhookEndpoint', err);
+    }
   }
 
-  public updateWebhookEndpoint(ep: StoredWebhookEndpoint): void {
-    this.sqlite
-      .prepare(
-        `UPDATE webhook_endpoints SET
-          label = ?, url = ?, mode = ?, secret_enc = ?, secret_prefix = ?,
-          events_json = ?, active = ?, last_status = ?, last_delivery_at = ?
-        WHERE id = ?`,
-      )
-      .run(
-        ep.label,
-        ep.url,
-        ep.mode,
-        encryptAtRest(ep.secret),
-        ep.secretPrefix,
-        JSON.stringify(ep.events),
-        ep.active ? 1 : 0,
-        ep.lastStatus ?? null,
-        ep.lastDeliveryAt ?? null,
-        ep.id,
-      );
+  public async updateWebhookEndpoint(ep: StoredWebhookEndpoint): Promise<void> {
+    try {
+      await this.conn
+        .update(webhookEndpoints)
+        .set({
+          label: ep.label,
+          url: ep.url,
+          mode: ep.mode,
+          secretEnc: encryptAtRest(ep.secret),
+          secretPrefix: ep.secretPrefix,
+          eventsJson: JSON.stringify(ep.events),
+          active: Boolean(ep.active),
+          lastStatus: ep.lastStatus ?? null,
+          lastDeliveryAt: ep.lastDeliveryAt ?? null,
+        })
+        .where(eq(webhookEndpoints.id, ep.id));
+    } catch (err) {
+      this.wrapDbError('updateWebhookEndpoint', err);
+    }
   }
 
-  public deleteWebhookEndpoint(id: string, ownerId: string): StoredWebhookEndpoint | null {
-    const existing = this.getWebhookById(id);
-    if (!existing || existing.ownerId !== ownerId) return null;
-    this.sqlite.prepare('DELETE FROM webhook_endpoints WHERE id = ? AND owner_id = ?').run(id, ownerId);
-    return existing;
+  public async deleteWebhookEndpoint(
+    id: string,
+    ownerId: string,
+  ): Promise<StoredWebhookEndpoint | null> {
+    try {
+      const deleted = await this.conn
+        .delete(webhookEndpoints)
+        .where(and(eq(webhookEndpoints.id, id), eq(webhookEndpoints.ownerId, ownerId)))
+        .returning();
+      return deleted[0] ? this.mapWebhookRow(deleted[0]) : null;
+    } catch (err) {
+      this.wrapDbError('deleteWebhookEndpoint', err);
+    }
   }
 
-  private mapDeliveryRow(row: Record<string, unknown>): StoredWebhookDelivery {
+  private mapDeliveryRow(row: typeof webhookDeliveries.$inferSelect): StoredWebhookDelivery {
     return {
-      id: String(row.id),
-      ownerId: String(row.owner_id),
-      endpointId: String(row.endpoint_id),
-      endpointUrl: String(row.endpoint_url),
-      eventId: String(row.event_id),
-      eventType: row.event_type as WebhookEventType,
-      sessionId: typeof row.session_id === 'string' ? row.session_id : undefined,
+      id: row.id,
+      ownerId: row.ownerId,
+      endpointId: row.endpointId,
+      endpointUrl: row.endpointUrl,
+      eventId: row.eventId,
+      eventType: row.eventType as WebhookEventType,
+      sessionId: row.sessionId ?? undefined,
       status: row.status as StoredWebhookDelivery['status'],
-      httpStatus: typeof row.http_status === 'number' ? row.http_status : undefined,
-      responseSnippet: typeof row.response_snippet === 'string' ? row.response_snippet : undefined,
-      errorMessage: typeof row.error_message === 'string' ? row.error_message : undefined,
-      attemptCount: Number(row.attempt_count),
-      maxAttempts: Number(row.max_attempts),
-      latencyMs: typeof row.latency_ms === 'number' ? row.latency_ms : undefined,
-      payloadJson: String(row.payload_json),
-      nextRetryAt: typeof row.next_retry_at === 'string' ? row.next_retry_at : undefined,
-      lockedUntil: typeof row.locked_until === 'number' ? row.locked_until : undefined,
-      createdAt: String(row.created_at),
-      deliveredAt: typeof row.delivered_at === 'string' ? row.delivered_at : undefined,
+      httpStatus: row.httpStatus ?? undefined,
+      responseSnippet: row.responseSnippet ?? undefined,
+      errorMessage: row.errorMessage ?? undefined,
+      attemptCount: Number(row.attemptCount),
+      maxAttempts: Number(row.maxAttempts),
+      latencyMs: row.latencyMs ?? undefined,
+      payloadJson: row.payloadJson,
+      nextRetryAt: row.nextRetryAt ?? undefined,
+      lockedUntil: row.lockedUntil !== null && row.lockedUntil !== undefined
+        ? Number(row.lockedUntil)
+        : undefined,
+      createdAt: row.createdAt,
+      deliveredAt: row.deliveredAt ?? undefined,
     };
   }
 
-  public insertDelivery(d: StoredWebhookDelivery): void {
-    this.sqlite
-      .prepare(
-        `INSERT INTO webhook_deliveries (
-          id, owner_id, endpoint_id, endpoint_url, event_id, event_type, session_id,
-          status, http_status, response_snippet, error_message, attempt_count, max_attempts,
-          latency_ms, payload_json, next_retry_at, locked_until, created_at, delivered_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        d.id,
-        d.ownerId,
-        d.endpointId,
-        d.endpointUrl,
-        d.eventId,
-        d.eventType,
-        d.sessionId ?? null,
-        d.status,
-        d.httpStatus ?? null,
-        d.responseSnippet ?? null,
-        d.errorMessage ?? null,
-        d.attemptCount,
-        d.maxAttempts,
-        d.latencyMs ?? null,
-        d.payloadJson,
-        d.nextRetryAt ?? null,
-        d.lockedUntil ?? null,
-        d.createdAt,
-        d.deliveredAt ?? null,
-      );
+  public async insertDelivery(d: StoredWebhookDelivery): Promise<void> {
+    try {
+      await this.conn.insert(webhookDeliveries).values({
+        id: d.id,
+        ownerId: d.ownerId,
+        endpointId: d.endpointId,
+        endpointUrl: d.endpointUrl,
+        eventId: d.eventId,
+        eventType: d.eventType,
+        sessionId: d.sessionId ?? null,
+        status: d.status,
+        httpStatus: d.httpStatus ?? null,
+        responseSnippet: d.responseSnippet ?? null,
+        errorMessage: d.errorMessage ?? null,
+        attemptCount: d.attemptCount,
+        maxAttempts: d.maxAttempts,
+        latencyMs: d.latencyMs ?? null,
+        payloadJson: d.payloadJson,
+        nextRetryAt: d.nextRetryAt ?? null,
+        lockedUntil: d.lockedUntil ?? null,
+        createdAt: d.createdAt,
+        deliveredAt: d.deliveredAt ?? null,
+      });
+    } catch (err) {
+      this.wrapDbError('insertDelivery', err);
+    }
   }
 
-  public updateDelivery(d: StoredWebhookDelivery): void {
-    this.sqlite
-      .prepare(
-        `UPDATE webhook_deliveries SET
-          status = ?, http_status = ?, response_snippet = ?, error_message = ?,
-          attempt_count = ?, max_attempts = ?, latency_ms = ?,
-          next_retry_at = ?, locked_until = ?, delivered_at = ?
-        WHERE id = ?`,
-      )
-      .run(
-        d.status,
-        d.httpStatus ?? null,
-        d.responseSnippet ?? null,
-        d.errorMessage ?? null,
-        d.attemptCount,
-        d.maxAttempts,
-        d.latencyMs ?? null,
-        d.nextRetryAt ?? null,
-        d.lockedUntil ?? null,
-        d.deliveredAt ?? null,
-        d.id,
-      );
+  public async updateDelivery(d: StoredWebhookDelivery): Promise<void> {
+    try {
+      await this.conn
+        .update(webhookDeliveries)
+        .set({
+          status: d.status,
+          httpStatus: d.httpStatus ?? null,
+          responseSnippet: d.responseSnippet ?? null,
+          errorMessage: d.errorMessage ?? null,
+          attemptCount: d.attemptCount,
+          maxAttempts: d.maxAttempts,
+          latencyMs: d.latencyMs ?? null,
+          nextRetryAt: d.nextRetryAt ?? null,
+          lockedUntil: d.lockedUntil ?? null,
+          deliveredAt: d.deliveredAt ?? null,
+        })
+        .where(eq(webhookDeliveries.id, d.id));
+    } catch (err) {
+      this.wrapDbError('updateDelivery', err);
+    }
   }
 
-  public getDeliveriesForUser(ownerId: string, limit = 40): StoredWebhookDelivery[] {
-    const rows = this.sqlite
-      .prepare('SELECT * FROM webhook_deliveries WHERE owner_id = ? ORDER BY created_at DESC LIMIT ?')
-      .all(ownerId, limit) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapDeliveryRow(r));
+  public async getDeliveriesForUser(ownerId: string, limit = 40): Promise<StoredWebhookDelivery[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(webhookDeliveries)
+        .where(eq(webhookDeliveries.ownerId, ownerId))
+        .orderBy(desc(webhookDeliveries.createdAt))
+        .limit(limit);
+      return rows.map((r) => this.mapDeliveryRow(r));
+    } catch (err) {
+      this.wrapDbError('getDeliveriesForUser', err);
+    }
   }
 
-  public getDeliveryByIdForUser(id: string, ownerId: string): StoredWebhookDelivery | null {
-    const row = this.sqlite
-      .prepare('SELECT * FROM webhook_deliveries WHERE id = ? AND owner_id = ?')
-      .get(id, ownerId) as Record<string, unknown> | undefined;
-    return row ? this.mapDeliveryRow(row) : null;
+  public async getDeliveryByIdForUser(
+    id: string,
+    ownerId: string,
+  ): Promise<StoredWebhookDelivery | null> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(webhookDeliveries)
+        .where(and(eq(webhookDeliveries.id, id), eq(webhookDeliveries.ownerId, ownerId)));
+      return rows[0] ? this.mapDeliveryRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getDeliveryByIdForUser', err);
+    }
   }
 
-  public claimDueWebhookDeliveries(limit = 10): StoredWebhookDelivery[] {
-    const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
-    const lockUntil = nowMs + 30_000;
-    return this.runInTransaction(() => {
-      const rows = this.sqlite
-        .prepare(
-          `SELECT * FROM webhook_deliveries
-           WHERE status = 'retrying'
-             AND next_retry_at IS NOT NULL
-             AND next_retry_at <= ?
-             AND attempt_count < max_attempts
-             AND (locked_until IS NULL OR locked_until < ?)
-           ORDER BY next_retry_at ASC
-           LIMIT ?`,
-        )
-        .all(nowIso, nowMs, limit) as Array<Record<string, unknown>>;
+  public async claimDueWebhookDeliveries(limit = 10): Promise<StoredWebhookDelivery[]> {
+    try {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const lockUntil = nowMs + 30_000;
+      return await this.runInTransaction(async () => {
+        const rows = await this.conn
+          .select()
+          .from(webhookDeliveries)
+          .where(
+            and(
+              eq(webhookDeliveries.status, 'retrying'),
+              isNotNull(webhookDeliveries.nextRetryAt),
+              lte(webhookDeliveries.nextRetryAt, nowIso),
+              sql`${webhookDeliveries.attemptCount} < ${webhookDeliveries.maxAttempts}`,
+              or(isNull(webhookDeliveries.lockedUntil), lt(webhookDeliveries.lockedUntil, nowMs)),
+            ),
+          )
+          .orderBy(webhookDeliveries.nextRetryAt)
+          .limit(limit)
+          .for('update', { skipLocked: true });
 
-      const claimed: StoredWebhookDelivery[] = [];
-      for (const row of rows) {
-        const d = this.mapDeliveryRow(row);
-        d.lockedUntil = lockUntil;
-        d.nextRetryAt = undefined;
-        this.sqlite
-          .prepare('UPDATE webhook_deliveries SET locked_until = ?, next_retry_at = NULL WHERE id = ?')
-          .run(lockUntil, d.id);
-        claimed.push(d);
-      }
-      return claimed;
-    });
+        const claimed: StoredWebhookDelivery[] = [];
+        for (const row of rows) {
+          const d = this.mapDeliveryRow(row);
+          d.lockedUntil = lockUntil;
+          d.nextRetryAt = undefined;
+          await this.conn
+            .update(webhookDeliveries)
+            .set({ lockedUntil: lockUntil, nextRetryAt: null })
+            .where(eq(webhookDeliveries.id, d.id));
+          claimed.push(d);
+        }
+        return claimed;
+      });
+    } catch (err) {
+      this.wrapDbError('claimDueWebhookDeliveries', err);
+    }
   }
 
-  public insertSandboxInboxMessage(msg: StoredSandboxWebhookMessage): void {
-    this.sqlite
-      .prepare(
-        `INSERT INTO sandbox_webhook_inbox (
-          id, owner_id, event_id, event_type, signature_header, signature_valid, payload_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        msg.id,
-        msg.ownerId,
-        msg.eventId,
-        msg.eventType,
-        msg.signatureHeader,
-        msg.signatureValid ? 1 : 0,
-        msg.payloadJson,
-        msg.createdAt,
-      );
+  public async insertSandboxInboxMessage(msg: StoredSandboxWebhookMessage): Promise<void> {
+    try {
+      await this.conn.insert(sandboxWebhookInbox).values({
+        id: msg.id,
+        ownerId: msg.ownerId,
+        eventId: msg.eventId,
+        eventType: msg.eventType,
+        signatureHeader: msg.signatureHeader,
+        signatureValid: Boolean(msg.signatureValid),
+        payloadJson: msg.payloadJson,
+        createdAt: msg.createdAt,
+      });
+    } catch (err) {
+      this.wrapDbError('insertSandboxInboxMessage', err);
+    }
   }
 
-  public getSandboxInboxForUser(ownerId: string, limit = 25): StoredSandboxWebhookMessage[] {
-    const rows = this.sqlite
-      .prepare('SELECT * FROM sandbox_webhook_inbox WHERE owner_id = ? ORDER BY created_at DESC LIMIT ?')
-      .all(ownerId, limit) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      id: String(r.id),
-      ownerId: String(r.owner_id),
-      eventId: String(r.event_id),
-      eventType: r.event_type as WebhookEventType,
-      signatureHeader: String(r.signature_header),
-      signatureValid: Number(r.signature_valid) === 1,
-      payloadJson: String(r.payload_json),
-      createdAt: String(r.created_at),
-    }));
+  public async getSandboxInboxForUser(
+    ownerId: string,
+    limit = 25,
+  ): Promise<StoredSandboxWebhookMessage[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(sandboxWebhookInbox)
+        .where(eq(sandboxWebhookInbox.ownerId, ownerId))
+        .orderBy(desc(sandboxWebhookInbox.createdAt))
+        .limit(limit);
+      return rows.map((r) => ({
+        id: r.id,
+        ownerId: r.ownerId,
+        eventId: r.eventId,
+        eventType: r.eventType as WebhookEventType,
+        signatureHeader: r.signatureHeader,
+        signatureValid: Boolean(r.signatureValid),
+        payloadJson: r.payloadJson,
+        createdAt: r.createdAt,
+      }));
+    } catch (err) {
+      this.wrapDbError('getSandboxInboxForUser', err);
+    }
   }
 
   // --- Security Audit Events ---
-  public insertSecurityEvent(ev: StoredSecurityEvent): void {
-    this.sqlite
-      .prepare(
-        'INSERT INTO security_events (id, user_id, event_type, method, outcome, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      )
-      .run(ev.id, ev.userId, ev.eventType, ev.method, ev.outcome, ev.detail, ev.createdAt);
+  public async insertSecurityEvent(ev: StoredSecurityEvent): Promise<void> {
+    try {
+      await this.conn.insert(securityEvents).values({
+        id: ev.id,
+        userId: ev.userId,
+        eventType: ev.eventType,
+        method: ev.method,
+        outcome: ev.outcome,
+        detail: ev.detail,
+        createdAt: ev.createdAt,
+      });
+    } catch (err) {
+      this.wrapDbError('insertSecurityEvent', err);
+    }
   }
 
-  public getSecurityEventsForUser(userId: string, limit = 30): StoredSecurityEvent[] {
-    const rows = this.sqlite
-      .prepare('SELECT * FROM security_events WHERE user_id = ? ORDER BY created_at DESC LIMIT ?')
-      .all(userId, limit) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      id: String(r.id),
-      userId: String(r.user_id),
-      eventType: r.event_type as StoredSecurityEvent['eventType'],
-      method: r.method as StoredSecurityEvent['method'],
-      outcome: r.outcome as StoredSecurityEvent['outcome'],
-      detail: String(r.detail),
-      createdAt: String(r.created_at),
-    }));
+  public async getSecurityEventsForUser(
+    userId: string,
+    limit = 30,
+  ): Promise<StoredSecurityEvent[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(securityEvents)
+        .where(eq(securityEvents.userId, userId))
+        .orderBy(desc(securityEvents.createdAt))
+        .limit(limit);
+      return rows.map((r) => ({
+        id: r.id,
+        userId: r.userId,
+        eventType: r.eventType as StoredSecurityEvent['eventType'],
+        method: r.method as StoredSecurityEvent['method'],
+        outcome: r.outcome as StoredSecurityEvent['outcome'],
+        detail: r.detail,
+        createdAt: r.createdAt,
+      }));
+    } catch (err) {
+      this.wrapDbError('getSecurityEventsForUser', err);
+    }
   }
 
   // --- Durable Auth Sessions, SCA, WebAuthn Challenges, OTPs & Idempotency ---
-  public saveSession(tokenHash: string, userId: string, expiresAt: number): void {
-    this.runInTransaction(() => {
-      this.sqlite.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(Date.now());
-      this.sqlite
-        .prepare('INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)')
-        .run(tokenHash, userId, expiresAt, Date.now());
-      // Cap active sessions per user at 5 (evict oldest)
-      const old = this.sqlite
-        .prepare('SELECT token_hash FROM sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT -1 OFFSET 5')
-        .all(userId) as Array<{ token_hash: string }>;
-      for (const row of old) {
-        this.sqlite.prepare('DELETE FROM sessions WHERE token_hash = ?').run(row.token_hash);
-      }
-    });
-  }
-
-  public getSessionUserId(rawToken: string): string | null {
-    const tokenHash = hashSha256(rawToken);
-    const row = this.sqlite
-      .prepare('SELECT user_id, expires_at FROM sessions WHERE token_hash = ?')
-      .get(tokenHash) as { user_id: string; expires_at: number } | undefined;
-    if (!row) return null;
-    if (Date.now() > Number(row.expires_at)) {
-      this.sqlite.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
-      return null;
+  public async saveSession(tokenHash: string, userId: string, expiresAt: number): Promise<void> {
+    try {
+      const now = Date.now();
+      await this.runInTransaction(async () => {
+        await this.conn.delete(sessions).where(lte(sessions.expiresAt, now));
+        await this.conn.insert(sessions).values({
+          tokenHash,
+          userId,
+          expiresAt,
+          createdAt: now,
+        });
+        // Cap active sessions per user at 5 (evict oldest)
+        const old = await this.conn
+          .select({ tokenHash: sessions.tokenHash })
+          .from(sessions)
+          .where(eq(sessions.userId, userId))
+          .orderBy(desc(sessions.createdAt))
+          .offset(5);
+        if (old.length > 0) {
+          await this.conn
+            .delete(sessions)
+            .where(inArray(sessions.tokenHash, old.map((o) => o.tokenHash)));
+        }
+      });
+    } catch (err) {
+      this.wrapDbError('saveSession', err);
     }
-    return row.user_id;
   }
 
-  public deleteSession(rawToken: string): void {
-    this.sqlite.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashSha256(rawToken));
+  public async getSessionUserId(rawToken: string): Promise<string | null> {
+    try {
+      const tokenHash = hashSha256(rawToken);
+      const rows = await this.conn
+        .select({ userId: sessions.userId, expiresAt: sessions.expiresAt })
+        .from(sessions)
+        .where(eq(sessions.tokenHash, tokenHash))
+        .limit(1);
+      const row = rows[0];
+      if (!row) return null;
+      if (Date.now() > Number(row.expiresAt)) {
+        await this.conn.delete(sessions).where(eq(sessions.tokenHash, tokenHash));
+        return null;
+      }
+      return row.userId;
+    } catch (err) {
+      this.wrapDbError('getSessionUserId', err);
+    }
   }
 
-  public revokeAllUserSessions(userId: string): void {
-    this.sqlite.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+  public async deleteSession(rawToken: string): Promise<void> {
+    try {
+      await this.conn.delete(sessions).where(eq(sessions.tokenHash, hashSha256(rawToken)));
+    } catch (err) {
+      this.wrapDbError('deleteSession', err);
+    }
   }
 
-  public saveScaAuthorization(tokenHash: string, record: ScaAuthRecord): void {
-    this.sqlite.prepare('DELETE FROM sca_authorizations WHERE expires_at <= ?').run(Date.now());
-    this.sqlite
-      .prepare(
-        `INSERT INTO sca_authorizations (token_hash, user_id, action, target, amount_minor, method, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
+  public async revokeAllUserSessions(userId: string): Promise<void> {
+    try {
+      await this.conn.delete(sessions).where(eq(sessions.userId, userId));
+    } catch (err) {
+      this.wrapDbError('revokeAllUserSessions', err);
+    }
+  }
+
+  public async saveScaAuthorization(tokenHash: string, record: ScaAuthRecord): Promise<void> {
+    try {
+      await this.conn.delete(scaAuthorizations).where(lte(scaAuthorizations.expiresAt, Date.now()));
+      await this.conn.insert(scaAuthorizations).values({
         tokenHash,
-        record.userId,
-        record.action,
-        record.target,
-        record.amountMinor,
-        record.method,
-        record.expiresAt,
-      );
+        userId: record.userId,
+        action: record.action,
+        target: record.target,
+        amountMinor: record.amountMinor,
+        method: record.method,
+        expiresAt: record.expiresAt,
+      });
+    } catch (err) {
+      this.wrapDbError('saveScaAuthorization', err);
+    }
   }
 
-  public consumeScaAuthorization(rawToken: string): ScaAuthRecord | null {
-    const tokenHash = hashSha256(rawToken);
-    return this.runInTransaction(() => {
-      const row = this.sqlite
-        .prepare('SELECT * FROM sca_authorizations WHERE token_hash = ?')
-        .get(tokenHash) as Record<string, unknown> | undefined;
-      if (!row) return null;
-      this.sqlite.prepare('DELETE FROM sca_authorizations WHERE token_hash = ?').run(tokenHash);
-      if (Date.now() > Number(row.expires_at)) return null;
+  public async consumeScaAuthorization(rawToken: string): Promise<ScaAuthRecord | null> {
+    try {
+      const tokenHash = hashSha256(rawToken);
+      const deleted = await this.conn
+        .delete(scaAuthorizations)
+        .where(eq(scaAuthorizations.tokenHash, tokenHash))
+        .returning();
+      const row = deleted[0];
+      if (!row || Date.now() > Number(row.expiresAt)) return null;
       return {
-        userId: String(row.user_id),
-        action: String(row.action),
-        target: String(row.target),
-        amountMinor: Number(row.amount_minor),
+        userId: row.userId,
+        action: row.action,
+        target: row.target,
+        amountMinor: Number(row.amountMinor),
         method: row.method === 'biometric' ? 'biometric' : 'pin',
-        expiresAt: Number(row.expires_at),
+        expiresAt: Number(row.expiresAt),
       };
-    });
+    } catch (err) {
+      this.wrapDbError('consumeScaAuthorization', err);
+    }
   }
 
-  public saveWebAuthnChallenge(record: WebAuthnChallengeRecord): void {
-    this.sqlite.prepare('DELETE FROM webauthn_challenges WHERE expires_at <= ?').run(Date.now());
-    this.sqlite
-      .prepare(
-        `INSERT INTO webauthn_challenges (challenge_id, challenge, user_id, rp_id, type, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        record.challengeId,
-        record.challenge,
-        record.userId ?? null,
-        record.rpId,
-        record.type,
-        record.expiresAt,
-      );
+  public async saveWebAuthnChallenge(record: WebAuthnChallengeRecord): Promise<void> {
+    try {
+      await this.conn
+        .delete(webauthnChallenges)
+        .where(lte(webauthnChallenges.expiresAt, Date.now()));
+      await this.conn.insert(webauthnChallenges).values({
+        challengeId: record.challengeId,
+        challenge: record.challenge,
+        userId: record.userId ?? null,
+        rpId: record.rpId,
+        type: record.type,
+        expiresAt: record.expiresAt,
+      });
+    } catch (err) {
+      this.wrapDbError('saveWebAuthnChallenge', err);
+    }
   }
 
-  public consumeWebAuthnChallenge(challengeId: string): WebAuthnChallengeRecord | null {
-    return this.runInTransaction(() => {
-      const row = this.sqlite
-        .prepare('SELECT * FROM webauthn_challenges WHERE challenge_id = ?')
-        .get(challengeId) as Record<string, unknown> | undefined;
-      if (!row) return null;
-      this.sqlite.prepare('DELETE FROM webauthn_challenges WHERE challenge_id = ?').run(challengeId);
-      if (Date.now() > Number(row.expires_at)) return null;
+  public async consumeWebAuthnChallenge(
+    challengeId: string,
+  ): Promise<WebAuthnChallengeRecord | null> {
+    try {
+      const deleted = await this.conn
+        .delete(webauthnChallenges)
+        .where(eq(webauthnChallenges.challengeId, challengeId))
+        .returning();
+      const row = deleted[0];
+      if (!row || Date.now() > Number(row.expiresAt)) return null;
       return {
-        challengeId: String(row.challenge_id),
-        challenge: String(row.challenge),
-        userId: typeof row.user_id === 'string' ? row.user_id : undefined,
-        rpId: String(row.rp_id),
+        challengeId: row.challengeId,
+        challenge: row.challenge,
+        userId: row.userId ?? undefined,
+        rpId: row.rpId,
         type: row.type === 'register' ? 'register' : 'login',
-        expiresAt: Number(row.expires_at),
+        expiresAt: Number(row.expiresAt),
       };
-    });
+    } catch (err) {
+      this.wrapDbError('consumeWebAuthnChallenge', err);
+    }
   }
 
-  public savePinResetOtp(userId: string, otpHash: string, otpSalt: string, expiresAt: number): void {
-    this.sqlite
-      .prepare(
-        `INSERT OR REPLACE INTO pin_reset_otps (user_id, otp_hash, otp_salt, attempts, expires_at)
-         VALUES (?, ?, ?, 0, ?)`,
-      )
-      .run(userId, otpHash, otpSalt, expiresAt);
+  public async savePinResetOtp(
+    userId: string,
+    otpHash: string,
+    otpSalt: string,
+    expiresAt: number,
+  ): Promise<void> {
+    try {
+      await this.conn
+        .insert(pinResetOtps)
+        .values({
+          userId,
+          otpHash,
+          otpSalt,
+          attempts: 0,
+          expiresAt,
+        })
+        .onConflictDoUpdate({
+          target: pinResetOtps.userId,
+          set: { otpHash, otpSalt, attempts: 0, expiresAt },
+        });
+    } catch (err) {
+      this.wrapDbError('savePinResetOtp', err);
+    }
   }
 
-  public getPinResetOtp(userId: string) {
-    return this.sqlite.prepare('SELECT * FROM pin_reset_otps WHERE user_id = ?').get(userId) as
-      | { user_id: string; otp_hash: string; otp_salt: string; attempts: number; expires_at: number }
-      | undefined;
+  public async getPinResetOtp(userId: string) {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(pinResetOtps)
+        .where(eq(pinResetOtps.userId, userId))
+        .limit(1);
+      const r = rows[0];
+      if (!r) return undefined;
+      return {
+        user_id: r.userId,
+        otp_hash: r.otpHash,
+        otp_salt: r.otpSalt,
+        attempts: Number(r.attempts),
+        expires_at: Number(r.expiresAt),
+      };
+    } catch (err) {
+      this.wrapDbError('getPinResetOtp', err);
+    }
   }
 
-  public incrementPinResetOtpAttempts(userId: string): void {
-    this.sqlite.prepare('UPDATE pin_reset_otps SET attempts = attempts + 1 WHERE user_id = ?').run(userId);
+  public async incrementPinResetOtpAttempts(userId: string): Promise<void> {
+    try {
+      await this.conn
+        .update(pinResetOtps)
+        .set({ attempts: sql`${pinResetOtps.attempts} + 1` })
+        .where(eq(pinResetOtps.userId, userId));
+    } catch (err) {
+      this.wrapDbError('incrementPinResetOtpAttempts', err);
+    }
   }
 
-  public deletePinResetOtp(userId: string): void {
-    this.sqlite.prepare('DELETE FROM pin_reset_otps WHERE user_id = ?').run(userId);
+  public async deletePinResetOtp(userId: string): Promise<void> {
+    try {
+      await this.conn.delete(pinResetOtps).where(eq(pinResetOtps.userId, userId));
+    } catch (err) {
+      this.wrapDbError('deletePinResetOtp', err);
+    }
   }
 
-  public savePinResetToken(rawToken: string, userId: string, expiresAt: number): void {
-    this.sqlite.prepare('DELETE FROM pin_reset_tokens WHERE expires_at <= ?').run(Date.now());
-    this.sqlite
-      .prepare('INSERT INTO pin_reset_tokens (token_hash, user_id, expires_at) VALUES (?, ?, ?)')
-      .run(hashSha256(rawToken), userId, expiresAt);
+  public async savePinResetToken(
+    rawToken: string,
+    userId: string,
+    expiresAt: number,
+  ): Promise<void> {
+    try {
+      await this.conn.delete(pinResetTokens).where(lte(pinResetTokens.expiresAt, Date.now()));
+      await this.conn.insert(pinResetTokens).values({
+        tokenHash: hashSha256(rawToken),
+        userId,
+        expiresAt,
+      });
+    } catch (err) {
+      this.wrapDbError('savePinResetToken', err);
+    }
   }
 
-  public consumePinResetToken(rawToken: string): { userId: string } | null {
-    const tokenHash = hashSha256(rawToken);
-    return this.runInTransaction(() => {
-      const row = this.sqlite
-        .prepare('SELECT user_id, expires_at FROM pin_reset_tokens WHERE token_hash = ?')
-        .get(tokenHash) as { user_id: string; expires_at: number } | undefined;
-      if (!row) return null;
-      this.sqlite.prepare('DELETE FROM pin_reset_tokens WHERE token_hash = ?').run(tokenHash);
-      if (Date.now() > Number(row.expires_at)) return null;
-      return { userId: row.user_id };
-    });
+  public async consumePinResetToken(rawToken: string): Promise<{ userId: string } | null> {
+    try {
+      const deleted = await this.conn
+        .delete(pinResetTokens)
+        .where(eq(pinResetTokens.tokenHash, hashSha256(rawToken)))
+        .returning();
+      const row = deleted[0];
+      if (!row || Date.now() > Number(row.expiresAt)) return null;
+      return { userId: row.userId };
+    } catch (err) {
+      this.wrapDbError('consumePinResetToken', err);
+    }
   }
 
-  public getIdempotency(cacheKey: string): { status: number; body: unknown } | null {
-    this.sqlite.prepare('DELETE FROM idempotency_keys WHERE expires_at <= ?').run(Date.now());
-    const row = this.sqlite
-      .prepare('SELECT status, body_json, expires_at FROM idempotency_keys WHERE cache_key = ?')
-      .get(cacheKey) as { status: number; body_json: string; expires_at: number } | undefined;
-    if (!row || Date.now() > Number(row.expires_at)) return null;
-    return { status: Number(row.status), body: JSON.parse(row.body_json) };
+  public async acquireIdempotencyLock(params: {
+    cacheKey: string;
+    requestHash: string;
+    lockTtlMs?: number;
+    ttlMs?: number;
+  }): Promise<IdempotencyAcquireResult> {
+    const now = Date.now();
+    const lockTtlMs = params.lockTtlMs ?? 60_000;
+    const ttlMs = params.ttlMs ?? 24 * 60 * 60 * 1000;
+
+    try {
+      return await this.runInTransaction(async () => {
+        await this.conn.delete(idempotencyKeys).where(lte(idempotencyKeys.expiresAt, now));
+
+        // Atomic insert-if-absent avoids concurrent duplicate lock creation races in PostgreSQL
+        const inserted = await this.conn
+          .insert(idempotencyKeys)
+          .values({
+            cacheKey: params.cacheKey,
+            requestHash: params.requestHash,
+            state: 'processing',
+            status: 0,
+            bodyJson: '',
+            lockedUntil: now + lockTtlMs,
+            createdAt: now,
+            expiresAt: now + ttlMs,
+          })
+          .onConflictDoNothing({ target: idempotencyKeys.cacheKey })
+          .returning({ cacheKey: idempotencyKeys.cacheKey });
+
+        if (inserted.length > 0) {
+          return { outcome: 'acquired' };
+        }
+
+        const existingRows = await this.conn
+          .select()
+          .from(idempotencyKeys)
+          .where(eq(idempotencyKeys.cacheKey, params.cacheKey))
+          .for('update');
+        const existing = existingRows[0];
+
+        if (!existing) {
+          await this.conn.insert(idempotencyKeys).values({
+            cacheKey: params.cacheKey,
+            requestHash: params.requestHash,
+            state: 'processing',
+            status: 0,
+            bodyJson: '',
+            lockedUntil: now + lockTtlMs,
+            createdAt: now,
+            expiresAt: now + ttlMs,
+          });
+          return { outcome: 'acquired' };
+        }
+
+        if (existing.requestHash && existing.requestHash !== params.requestHash) {
+          return { outcome: 'mismatch' };
+        }
+
+        if (existing.state === 'completed') {
+          return {
+            outcome: 'replay',
+            status: Number(existing.status),
+            body: existing.bodyJson ? JSON.parse(existing.bodyJson) : null,
+          };
+        }
+
+        if (Number(existing.lockedUntil) > now) {
+          const retryAfterSec = Math.max(
+            1,
+            Math.ceil((Number(existing.lockedUntil) - now) / 1000),
+          );
+          return { outcome: 'in_progress', retryAfterSec };
+        }
+
+        // Stale lock recovery if a previous worker terminated mid-flight
+        await this.conn
+          .update(idempotencyKeys)
+          .set({
+            state: 'processing',
+            status: 0,
+            bodyJson: '',
+            lockedUntil: now + lockTtlMs,
+            expiresAt: now + ttlMs,
+          })
+          .where(eq(idempotencyKeys.cacheKey, params.cacheKey));
+        return { outcome: 'acquired' };
+      });
+    } catch (err) {
+      this.wrapDbError('acquireIdempotencyLock', err);
+    }
   }
 
-  public saveIdempotency(cacheKey: string, status: number, body: unknown, ttlMs = 24 * 60 * 60 * 1000): void {
-    this.sqlite
-      .prepare(
-        'INSERT OR REPLACE INTO idempotency_keys (cache_key, status, body_json, expires_at) VALUES (?, ?, ?, ?)',
-      )
-      .run(cacheKey, status, JSON.stringify(body), Date.now() + ttlMs);
+  public async completeIdempotencyLock(
+    cacheKey: string,
+    status: number,
+    body: unknown,
+    ttlMs = 24 * 60 * 60 * 1000,
+  ): Promise<void> {
+    try {
+      const now = Date.now();
+      await this.conn
+        .update(idempotencyKeys)
+        .set({
+          state: 'completed',
+          status,
+          bodyJson: JSON.stringify(body ?? null),
+          lockedUntil: 0,
+          expiresAt: now + ttlMs,
+        })
+        .where(eq(idempotencyKeys.cacheKey, cacheKey));
+    } catch (err) {
+      this.wrapDbError('completeIdempotencyLock', err);
+    }
+  }
+
+  public async releaseIdempotencyLock(cacheKey: string): Promise<void> {
+    try {
+      await this.conn
+        .delete(idempotencyKeys)
+        .where(
+          and(
+            eq(idempotencyKeys.cacheKey, cacheKey),
+            eq(idempotencyKeys.state, 'processing'),
+          ),
+        );
+    } catch (err) {
+      this.wrapDbError('releaseIdempotencyLock', err);
+    }
   }
 }

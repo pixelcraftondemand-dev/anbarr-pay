@@ -1,5 +1,6 @@
 import React, { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { AuthGate } from '../AuthGate';
+import { SecurityChallengeContext, SecurityChallengeModal } from '../SecurityChallengeModal';
 import type { WalletModalType } from '../modals/WalletActionModal';
 import { api, formatShortDate, formatSLE } from '../../lib/api';
 import {
@@ -100,6 +101,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
   } | null>(null);
   const [embedDemoAmount, setEmbedDemoAmount] = useState('25');
   const [embedDemoTitle, setEmbedDemoTitle] = useState('Website Storefront Order');
+  const [scaContext, setScaContext] = useState<SecurityChallengeContext | null>(null);
 
   const loadGatewayOverview = useCallback(async () => {
     if (!snapshot) return;
@@ -236,64 +238,110 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
     }
   };
 
-  const handleCreateGatewayKey = async (e: React.FormEvent) => {
+  const handleCreateGatewayKey = (e: React.FormEvent) => {
     e.preventDefault();
     if (!snapshot) return;
     setGatewayError(null);
-    setCreatingKey(true);
-    try {
-      const allowedOrigins = keyOrigins
-        .split(/[\s,]+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const res = await api.createGatewayKey({
-        label: keyLabel.trim() || `${snapshot.user.name} Website`,
-        allowedOrigins: allowedOrigins.length > 0 ? allowedOrigins : ['*'],
-        webhookUrl: keyWebhook.trim() || undefined,
-      });
-      setFreshSecrets({
-        title: `New credentials for ${res.key.label}`,
-        publicKey: res.key.publicKey,
-        secretKey: res.secretKey,
-        webhookSecret: res.webhookSecret,
-      });
-      setKeyLabel('');
-      setKeyWebhook('');
-      await loadGatewayOverview();
-      onSnapshotUpdate(snapshot, `Created gateway key ${res.key.publicKey}`);
-    } catch (err) {
-      setGatewayError(err instanceof Error ? err.message : 'Unable to create gateway API key.');
-    } finally {
-      setCreatingKey(false);
-    }
+    const allowedOrigins = keyOrigins
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const nextLabel = keyLabel.trim() || `${snapshot.user.name} Website`;
+    const nextWebhook = keyWebhook.trim() || undefined;
+
+    setScaContext({
+      mode: 'action-sca',
+      identifier: snapshot.user.handle,
+      displayName: snapshot.user.name,
+      biometricsEnrolled: snapshot.user.biometricsEnabled,
+      action: 'key_manage',
+      target: 'create',
+      amount: 0,
+      title: 'Create Gateway API Key',
+      subtitle: `Authorize new credentials for ${nextLabel}`,
+      onAuthorized: async (scaToken) => {
+        setCreatingKey(true);
+        try {
+          const res = await api.createGatewayKey({
+            label: nextLabel,
+            allowedOrigins: allowedOrigins.length > 0 ? allowedOrigins : ['*'],
+            webhookUrl: nextWebhook,
+            scaToken,
+          });
+          setFreshSecrets({
+            title: `New credentials for ${res.key.label}`,
+            publicKey: res.key.publicKey,
+            secretKey: res.secretKey,
+            webhookSecret: res.webhookSecret,
+          });
+          setKeyLabel('');
+          setKeyWebhook('');
+          await loadGatewayOverview();
+          onSnapshotUpdate(snapshot, `Created gateway key ${res.key.publicKey}`);
+        } catch (err) {
+          setGatewayError(err instanceof Error ? err.message : 'Unable to create gateway API key.');
+        } finally {
+          setCreatingKey(false);
+        }
+      },
+    });
   };
 
-  const handleRotateGatewayKey = async (id: string) => {
+  const handleRotateGatewayKey = (id: string) => {
     if (!snapshot) return;
     setGatewayError(null);
-    try {
-      const res = await api.rotateGatewayKey(id);
-      setGatewayKeys((prev) => prev.map((k) => (k.id === id ? res.key : k)));
-      setFreshSecrets({
-        title: `Rotated secret key for ${res.key.label}`,
-        publicKey: res.key.publicKey,
-        secretKey: res.secretKey,
-      });
-      onSnapshotUpdate(snapshot, 'API secret key rotated');
-    } catch (err) {
-      setGatewayError(err instanceof Error ? err.message : 'Unable to rotate API key.');
-    }
+    const targetKey = gatewayKeys.find((k) => k.id === id);
+    setScaContext({
+      mode: 'action-sca',
+      identifier: snapshot.user.handle,
+      displayName: snapshot.user.name,
+      biometricsEnrolled: snapshot.user.biometricsEnabled,
+      action: 'key_manage',
+      target: id.toLowerCase(),
+      amount: 0,
+      title: 'Rotate Secret API Key',
+      subtitle: targetKey ? `${targetKey.label} (${targetKey.publicKey})` : id,
+      onAuthorized: async (scaToken) => {
+        try {
+          const res = await api.rotateGatewayKey(id, scaToken);
+          setGatewayKeys((prev) => prev.map((k) => (k.id === id ? res.key : k)));
+          setFreshSecrets({
+            title: `Rotated secret key for ${res.key.label}`,
+            publicKey: res.key.publicKey,
+            secretKey: res.secretKey,
+          });
+          onSnapshotUpdate(snapshot, 'API secret key rotated');
+        } catch (err) {
+          setGatewayError(err instanceof Error ? err.message : 'Unable to rotate API key.');
+        }
+      },
+    });
   };
 
-  const handleRevokeGatewayKey = async (id: string) => {
+  const handleRevokeGatewayKey = (id: string) => {
     if (!snapshot) return;
-    try {
-      await api.revokeGatewayKey(id);
-      setGatewayKeys((prev) => prev.filter((k) => k.id !== id));
-      onSnapshotUpdate(snapshot, 'Gateway API key revoked');
-    } catch (err) {
-      setGatewayError(err instanceof Error ? err.message : 'Unable to revoke API key.');
-    }
+    setGatewayError(null);
+    const targetKey = gatewayKeys.find((k) => k.id === id);
+    setScaContext({
+      mode: 'action-sca',
+      identifier: snapshot.user.handle,
+      displayName: snapshot.user.name,
+      biometricsEnrolled: snapshot.user.biometricsEnabled,
+      action: 'key_manage',
+      target: id.toLowerCase(),
+      amount: 0,
+      title: 'Revoke Gateway API Key',
+      subtitle: targetKey ? `${targetKey.label} (${targetKey.publicKey})` : id,
+      onAuthorized: async (scaToken) => {
+        try {
+          await api.revokeGatewayKey(id, scaToken);
+          setGatewayKeys((prev) => prev.filter((k) => k.id !== id));
+          onSnapshotUpdate(snapshot, 'Gateway API key revoked');
+        } catch (err) {
+          setGatewayError(err instanceof Error ? err.message : 'Unable to revoke API key.');
+        }
+      },
+    });
   };
 
   const handleCreateWebhook = async (e: React.FormEvent) => {
@@ -1648,11 +1696,18 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
           <WalletActionModal
             type={walletModal}
             availableBalance={snapshot.user.balance}
+            user={snapshot.user}
             onClose={() => setWalletModal(null)}
             onUpdated={(next, msg) => onSnapshotUpdate(next, msg)}
           />
         </Suspense>
       )}
+
+      <SecurityChallengeModal
+        open={Boolean(scaContext)}
+        context={scaContext}
+        onClose={() => setScaContext(null)}
+      />
     </div>
   );
 };

@@ -5,7 +5,9 @@ import {
   index,
   integer,
   pgTable,
+  primaryKey,
   text,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
 
 export const users = pgTable('users', {
@@ -184,6 +186,13 @@ export const checkoutSessions = pgTable(
     payerHandle: text('payer_handle'),
     transactionId: text('transaction_id'),
     proofSignature: text('proof_signature'),
+    // DealGuard: the payment is held in the merchant's reserve until the merchant releases it.
+    escrow: boolean('escrow').notNull().default(false),
+    escrowStatus: text('escrow_status'),
+    // 'wallet' (an Anbarr Pay user paid) or 'mobile_money' (a phone paid through Monime).
+    paidVia: text('paid_via'),
+    payerPhone: text('payer_phone'),
+    payerNetwork: text('payer_network'),
     createdAt: text('created_at').notNull(),
     expiresAt: text('expires_at').notNull(),
     paidAt: text('paid_at'),
@@ -356,3 +365,47 @@ export const merchantKeysRelations = relations(merchantKeys, ({ one }) => ({
 export const webhookEndpointsRelations = relations(webhookEndpoints, ({ one }) => ({
   owner: one(users, { fields: [webhookEndpoints.ownerId], references: [users.id] }),
 }));
+
+/**
+ * Money moving between Anbarr Pay and a mobile-money phone through the rail (Monime):
+ * deposit (phone → wallet), withdrawal (wallet → phone), checkout_collection (a phone pays a
+ * merchant checkout session) and refund_payout (a refund paid back to the phone).
+ */
+export const railMovements = pgTable(
+  'rail_movements',
+  {
+    id: text('id').primaryKey(),
+    kind: text('kind').notNull(),
+    userId: text('user_id'),
+    sessionId: text('session_id'),
+    network: text('network').notNull(),
+    phone: text('phone').notNull(),
+    amountMinor: bigint('amount_minor', { mode: 'number' }).notNull(),
+    feeMinor: bigint('fee_minor', { mode: 'number' }).notNull().default(0),
+    status: text('status').notNull(),
+    idempotencyKey: text('idempotency_key').notNull(),
+    attempt: integer('attempt').notNull().default(1),
+    providerRef: text('provider_ref').unique(),
+    payerInstruction: text('payer_instruction'),
+    transactionId: text('transaction_id'),
+    failureReason: text('failure_reason'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('uq_rail_movement_key').on(table.kind, table.userId, table.idempotencyKey),
+    index('idx_rail_movement_status').on(table.status, table.updatedAt),
+    index('idx_rail_movement_session').on(table.sessionId),
+  ],
+);
+
+/** Rail webhook event ids already applied: the rail retries, so each event is applied once. */
+export const railWebhookEvents = pgTable(
+  'rail_webhook_events',
+  {
+    provider: text('provider').notNull(),
+    eventId: text('event_id').notNull(),
+    receivedAt: text('received_at').notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.provider, table.eventId] })],
+);

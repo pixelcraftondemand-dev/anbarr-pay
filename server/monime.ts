@@ -1,0 +1,236 @@
+import crypto from 'node:crypto';
+
+/**
+ * Orange Money and Afrimoney through Monime (docs.monime.io, API release caph.2025-08-23), the
+ * Sierra Leone aggregator that fronts both networks behind one API.
+ *
+ * - Collections use a one-time PAYMENT CODE for the exact amount, restricted to the payer's phone
+ *   and network. The payer dials the returned USSD code and approves in their own wallet.
+ * - Payouts send money from the Monime account to a phone (`destination.type = momo`).
+ * - Outcomes arrive as signed webhooks (`monime-signature: t=<unix>,v1=<base64 HMAC-SHA256 of
+ *   "<t>_<raw body>">`). Nothing is ever marked paid from the request's own response.
+ *
+ * Test and live are chosen by the token Monime issues (`mon_test_…` vs `mon_…`).
+ */
+
+export type Network = 'orange' | 'africell';
+
+export interface CollectionRequest {
+  reference: string;
+  network: Network;
+  phoneE164: string;
+  amountMinor: number;
+  currency: 'SLE';
+  idempotencyKey: string;
+  label: string;
+}
+
+export interface PayoutRequest {
+  reference: string;
+  network: Network;
+  phoneE164: string;
+  amountMinor: number;
+  currency: 'SLE';
+  idempotencyKey: string;
+}
+
+export interface PayoutResult {
+  providerRef: string;
+  status: 'processing' | 'completed' | 'failed';
+  failureReason?: string;
+}
+
+/** Thrown when the rail did not accept (or could not be asked): nothing moved; safe to retry the same key. */
+export class RailUnavailableError extends Error {}
+
+export interface MobileMoneyRail {
+  readonly name: string;
+  /** True for real money (a live Monime token). */
+  readonly live: boolean;
+  networks(): Network[];
+  collect(req: CollectionRequest): Promise<{ providerRef: string; instruction?: string }>;
+  payout(req: PayoutRequest): Promise<PayoutResult>;
+}
+
+export interface MonimeConfig {
+  baseUrl: string;
+  apiVersion: string;
+  accessToken: string;
+  spaceId: string;
+  webhookSecret: string;
+  codeDuration: string;
+  timeoutMs: number;
+  providerIds: Record<Network, string>;
+  payoutFinancialAccountId?: string;
+}
+
+/** Null when Monime is not configured; throws when it is half-configured. */
+export function monimeConfigFromEnv(env: NodeJS.ProcessEnv = process.env): MonimeConfig | null {
+  const accessToken = env.MONIME_ACCESS_TOKEN?.trim() || '';
+  const spaceId = env.MONIME_SPACE_ID?.trim() || '';
+  const webhookSecret = env.MONIME_WEBHOOK_SECRET?.trim() || '';
+  if (!accessToken && !spaceId && !webhookSecret) return null;
+  if (!accessToken.startsWith('mon_')) throw new Error('MONIME_ACCESS_TOKEN must be a Monime token (mon_…).');
+  if (!spaceId.startsWith('spc-')) throw new Error('MONIME_SPACE_ID must be a Monime space id (spc-…).');
+  if (webhookSecret.length < 32) throw new Error('MONIME_WEBHOOK_SECRET must be at least 32 characters.');
+  const baseUrl = (env.MONIME_BASE_URL?.trim() || 'https://api.monime.io').replace(/\/+$/, '');
+  const local = /^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(baseUrl);
+  if (!baseUrl.startsWith('https://') && !local) throw new Error('MONIME_BASE_URL must be https.');
+  return {
+    baseUrl,
+    apiVersion: env.MONIME_API_VERSION?.trim() || 'caph.2025-08-23',
+    accessToken,
+    spaceId,
+    webhookSecret,
+    codeDuration: env.MONIME_CODE_DURATION?.trim() || '30m',
+    timeoutMs: 20_000,
+    providerIds: {
+      orange: env.MONIME_PROVIDER_ORANGE?.trim() || 'm17',
+      africell: env.MONIME_PROVIDER_AFRICELL?.trim() || 'm18',
+    },
+    payoutFinancialAccountId: env.MONIME_PAYOUT_ACCOUNT_ID?.trim() || undefined,
+  };
+}
+
+/** "+23276123456" → "076123456" (Monime's examples use the national format). */
+export function localNumber(e164: string): string {
+  const digits = e164.replace(/\D/g, '');
+  return digits.startsWith('232') && digits.length === 11 ? '0' + digits.slice(3) : digits;
+}
+
+/** Monime wants 25–64 characters; a hash of our key is stable and fits. */
+export function monimeIdempotencyKey(ours: string): string {
+  return 'anbarr-' + crypto.createHash('sha256').update(ours).digest('hex').slice(0, 40);
+}
+
+export function signMonimeBody(secret: string, timestamp: string, rawBody: string): string {
+  return crypto.createHmac('sha256', secret).update(`${timestamp}_${rawBody}`, 'utf8').digest('base64');
+}
+
+/** Checks `monime-signature` over the raw bytes: right secret, at most 5 minutes old. */
+export function verifyMonimeSignature(
+  header: string | undefined,
+  rawBody: string,
+  secret: string,
+  nowSeconds: number = Math.floor(Date.now() / 1000),
+): boolean {
+  if (!header || !rawBody) return false;
+  let t: string | undefined;
+  let v1: string | undefined;
+  for (const part of header.split(',')) {
+    const [k, ...rest] = part.trim().split('=');
+    const value = rest.join('=');
+    if (k === 't') t = value;
+    if (k === 'v1') v1 = value;
+  }
+  if (!t || !v1 || !/^\d+$/.test(t)) return false;
+  const age = nowSeconds - Number(t);
+  if (age > 300 || age < -60) return false;
+  const expected = Buffer.from(signMonimeBody(secret, t, rawBody), 'base64');
+  let actual: Buffer;
+  try {
+    actual = Buffer.from(v1, 'base64');
+  } catch {
+    return false;
+  }
+  return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+}
+
+export function failureText(detail: unknown): string {
+  const d = (detail ?? {}) as { code?: string; message?: string };
+  const text = [d.code, d.message].filter(Boolean).join(': ').trim();
+  return text ? text.slice(0, 300) : 'Monime reported the payout failed.';
+}
+
+export class MonimeRail implements MobileMoneyRail {
+  readonly name = 'monime';
+  readonly live: boolean;
+
+  constructor(private readonly config: MonimeConfig, private readonly fetchImpl: typeof fetch = fetch) {
+    this.live = !config.accessToken.startsWith('mon_test_');
+  }
+
+  networks(): Network[] {
+    return Object.keys(this.config.providerIds) as Network[];
+  }
+
+  private async post(path: string, body: unknown, idempotencyKey: string): Promise<Record<string, unknown>> {
+    let res: Response;
+    try {
+      res = await this.fetchImpl(this.config.baseUrl + path, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.config.accessToken}`,
+          'Monime-Space-Id': this.config.spaceId,
+          'Monime-Version': this.config.apiVersion,
+          'Idempotency-Key': monimeIdempotencyKey(idempotencyKey),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(this.config.timeoutMs),
+      });
+    } catch {
+      throw new RailUnavailableError('Monime could not be reached.');
+    }
+    const text = await res.text();
+    if (!res.ok) {
+      // Never log request headers: they carry the access token.
+      console.error(`[monime] ${path} refused: HTTP ${res.status} ${text.slice(0, 300)}`);
+      throw new RailUnavailableError(`Monime did not accept the request (HTTP ${res.status}).`);
+    }
+    try {
+      const parsed = JSON.parse(text) as { result?: Record<string, unknown> };
+      return parsed.result ?? {};
+    } catch {
+      throw new RailUnavailableError('Monime returned an unreadable response.');
+    }
+  }
+
+  async collect(req: CollectionRequest): Promise<{ providerRef: string; instruction?: string }> {
+    const result = await this.post(
+      '/v1/payment-codes',
+      {
+        name: req.label.slice(0, 60),
+        mode: 'one_time',
+        amount: { currency: req.currency, value: req.amountMinor },
+        duration: this.config.codeDuration,
+        authorizedProviders: [this.config.providerIds[req.network]],
+        authorizedPhoneNumber: localNumber(req.phoneE164),
+        reference: req.reference,
+        metadata: { reference: req.reference },
+      },
+      req.idempotencyKey,
+    );
+    const id = String(result.id ?? '');
+    if (!id) throw new RailUnavailableError('Monime returned no payment code id.');
+    const ussd = String(result.ussdCode ?? '');
+    return {
+      providerRef: id,
+      instruction: ussd ? `Dial ${ussd} on ${localNumber(req.phoneE164)} and approve the payment.` : undefined,
+    };
+  }
+
+  async payout(req: PayoutRequest): Promise<PayoutResult> {
+    const body: Record<string, unknown> = {
+      amount: { currency: req.currency, value: req.amountMinor },
+      destination: {
+        type: 'momo',
+        providerId: this.config.providerIds[req.network],
+        phoneNumber: localNumber(req.phoneE164),
+      },
+      metadata: { reference: req.reference },
+    };
+    if (this.config.payoutFinancialAccountId) {
+      body.source = { financialAccountId: this.config.payoutFinancialAccountId };
+    }
+    const result = await this.post('/v1/payouts', body, req.idempotencyKey);
+    const id = String(result.id ?? '');
+    if (!id) throw new RailUnavailableError('Monime returned no payout id.');
+    const status = result.status === 'completed' ? 'completed' : result.status === 'failed' ? 'failed' : 'processing';
+    return {
+      providerRef: id,
+      status,
+      failureReason: status === 'failed' ? failureText(result.failureDetail) : undefined,
+    };
+  }
+}

@@ -1,0 +1,617 @@
+import crypto from 'node:crypto';
+import {
+  fromMinor,
+  toMinor,
+  type AnbarrDatabase,
+  type StoredCheckoutSession,
+  type StoredRailMovement,
+  type StoredTransaction,
+  type StoredUser,
+  type WebhookEventType,
+} from './db.ts';
+import { RailUnavailableError, type MobileMoneyRail, type Network } from './monime.ts';
+
+/**
+ * Money between Anbarr Pay and a mobile-money phone, through the configured rail (Monime).
+ *
+ * Deposit (phone → wallet): the rail collects with a USSD payment code; the wallet is credited
+ * only when a VERIFIED rail webhook confirms the exact amount.
+ *
+ * Withdrawal (wallet → phone): the wallet is debited FIRST (so nobody can withdraw money they do
+ * not have), then the rail pays the phone. If the rail says the payout failed, the debit is
+ * reversed. If the rail never answered, nothing is reversed (it may have paid): the sweep resends
+ * with the SAME idempotency key, which the rail replays instead of paying twice.
+ *
+ * Checkout collection (a phone pays a merchant's checkout session, no Anbarr Pay account needed):
+ * on confirmation the merchant is credited. With DealGuard (`escrow`) the whole amount is held in
+ * the merchant's reserve until the merchant releases it; otherwise the usual 15% refund reserve.
+ *
+ * Refund payout: a refund of a mobile-money payment is paid back to the phone that paid.
+ */
+
+export interface MobileMoneyDeps {
+  db: AnbarrDatabase;
+  rail: MobileMoneyRail | null;
+  reserveBps: number;
+  newId: (prefix: string) => string;
+  recordSecurityEvent: (
+    userId: string,
+    eventType: 'mobile_money_deposit' | 'mobile_money_withdrawal' | 'escrow_released' | 'gateway_payment',
+    method: 'system',
+    outcome: 'success' | 'blocked',
+    detail: string,
+  ) => Promise<void>;
+  checkOutflowLimits: (user: StoredUser, amount: number) => Promise<{ ok: true } | { ok: false; error: string }>;
+  checkBalanceCap: (user: StoredUser, amount: number) => { ok: true } | { ok: false; error: string };
+  dispatchMerchantWebhookEvent: (
+    merchantId: string,
+    eventType: WebhookEventType,
+    payload: Record<string, unknown>,
+    sessionId?: string,
+  ) => Promise<unknown>;
+}
+
+export class MobileMoneyError extends Error {
+  constructor(message: string, public readonly status: number) {
+    super(message);
+  }
+}
+
+const SUCCESS = new Set(['completed', 'success', 'succeeded', 'paid']);
+const FAILURE = new Set(['failed', 'expired', 'cancelled', 'canceled', 'declined', 'rejected']);
+
+/** "+23276123456", "076123456", "76123456" → "+23276123456". */
+export function sierraLeonePhone(raw: unknown): string {
+  const digits = String(raw ?? '').replace(/\D/g, '');
+  if (digits.startsWith('232') && digits.length === 11) return '+' + digits;
+  if (digits.startsWith('0') && digits.length === 9) return '+232' + digits.slice(1);
+  if (digits.length === 8) return '+232' + digits;
+  throw new MobileMoneyError('Enter a Sierra Leone mobile number, e.g. 076 123456.', 400);
+}
+
+/** The app's channel ids ('orange', 'africell'), or none: then the network is read from the number. */
+export function networkFor(channel: unknown, phoneE164: string): Network {
+  const c = String(channel ?? '').trim().toLowerCase().replace('_money', '').replace('afrimoney', 'africell');
+  if (c === 'orange' || c === 'africell') return c;
+  const prefix = phoneE164.slice(4, 6);
+  if (['72', '73', '74', '75', '76', '78', '79'].includes(prefix)) return 'orange';
+  if (['30', '33', '34', '77', '80', '88', '99'].includes(prefix)) return 'africell';
+  throw new MobileMoneyError('That number is not on Orange Money or Afrimoney. Choose the network.', 400);
+}
+
+export function maskPhone(e164: string): string {
+  return e164.length > 6 ? `${e164.slice(0, 6)}•••${e164.slice(-3)}` : e164;
+}
+
+export function publicMovement(m: StoredRailMovement) {
+  return {
+    id: m.id,
+    kind: m.kind,
+    status: m.status,
+    amount: m.amount,
+    fee: m.fee,
+    currency: 'SLE',
+    network: m.network,
+    phone: maskPhone(m.phone),
+    payerInstruction: m.status === 'processing' && m.kind !== 'withdrawal' ? m.payerInstruction ?? null : null,
+    failureReason: m.status === 'failed' ? m.failureReason ?? null : null,
+    transactionId: m.transactionId ?? null,
+    createdAt: m.createdAt,
+    updatedAt: m.updatedAt,
+  };
+}
+
+export function createMobileMoney(deps: MobileMoneyDeps) {
+  const { db } = deps;
+  const now = () => new Date().toISOString();
+
+  function requireRail(network: Network): MobileMoneyRail {
+    if (!deps.rail) {
+      throw new MobileMoneyError('Mobile money is not connected yet. Please try again later.', 503);
+    }
+    if (!deps.rail.networks().includes(network)) {
+      throw new MobileMoneyError(`${network === 'orange' ? 'Orange Money' : 'Afrimoney'} is not available right now.`, 409);
+    }
+    return deps.rail;
+  }
+
+  function movement(partial: Omit<StoredRailMovement, 'createdAt' | 'updatedAt' | 'attempt' | 'status'> & {
+    status?: StoredRailMovement['status'];
+  }): StoredRailMovement {
+    const at = now();
+    return { attempt: 1, status: 'pending', ...partial, createdAt: at, updatedAt: at };
+  }
+
+  // ---------------- deposit ----------------
+
+  async function startDeposit(user: StoredUser, input: { channel?: unknown; phone: unknown; amount: number; idempotencyKey: string }) {
+    const phone = sierraLeonePhone(input.phone);
+    const network = networkFor(input.channel, phone);
+    const rail = requireRail(network);
+    const replay = await db.getRailMovementByKey('deposit', user.id, input.idempotencyKey);
+    if (replay) return replay;
+    const cap = deps.checkBalanceCap(user, input.amount);
+    if (cap.ok === false) throw new MobileMoneyError(cap.error, 400);
+
+    const m = movement({
+      id: deps.newId('DEP'),
+      kind: 'deposit',
+      userId: user.id,
+      network,
+      phone,
+      amount: input.amount,
+      fee: 0,
+      idempotencyKey: input.idempotencyKey,
+    });
+    if (!(await db.insertRailMovement(m))) {
+      return (await db.getRailMovementByKey('deposit', user.id, input.idempotencyKey))!;
+    }
+    try {
+      const collection = await rail.collect({
+        reference: m.id,
+        network,
+        phoneE164: phone,
+        amountMinor: toMinor(input.amount),
+        currency: 'SLE',
+        idempotencyKey: `deposit-${m.id}`,
+        label: `Anbarr Pay top-up ${m.id}`,
+      });
+      Object.assign(m, { status: 'processing', providerRef: collection.providerRef, payerInstruction: collection.instruction, updatedAt: now() });
+    } catch (err) {
+      if (!(err instanceof RailUnavailableError)) throw err;
+      Object.assign(m, { status: 'failed', failureReason: 'The mobile-money network did not accept the request. Try again.', updatedAt: now() });
+    }
+    await db.updateRailMovement(m);
+    return m;
+  }
+
+  // ---------------- withdrawal ----------------
+
+  async function startWithdrawal(user: StoredUser, input: {
+    channel?: unknown; phone: unknown; amount: number; fee: number; idempotencyKey: string;
+  }) {
+    const phone = sierraLeonePhone(input.phone);
+    const network = networkFor(input.channel, phone);
+    requireRail(network);
+    const replay = await db.getRailMovementByKey('withdrawal', user.id, input.idempotencyKey);
+    if (replay) return replay;
+
+    const totalMinor = toMinor(input.amount) + toMinor(input.fee);
+    const m = await db.runInTransaction(async () => {
+      const fresh = (await db.getUserById(user.id, { forUpdate: true }))!;
+      const limits = await deps.checkOutflowLimits(fresh, fromMinor(totalMinor));
+      if (limits.ok === false) throw new MobileMoneyError(limits.error, 400);
+      if (toMinor(fresh.balance) < totalMinor) {
+        throw new MobileMoneyError(
+          `Insufficient balance. Need SLE ${fromMinor(totalMinor).toFixed(2)} including SLE ${input.fee.toFixed(2)} fee.`,
+          400,
+        );
+      }
+      const record = movement({
+        id: deps.newId('WDR'),
+        kind: 'withdrawal',
+        userId: fresh.id,
+        network,
+        phone,
+        amount: input.amount,
+        fee: input.fee,
+        status: 'processing',
+        idempotencyKey: input.idempotencyKey,
+      });
+      if (!(await db.insertRailMovement(record))) return null;
+      fresh.balance = fromMinor(toMinor(fresh.balance) - totalMinor);
+      const tx: StoredTransaction = {
+        id: deps.newId('TXN'),
+        userId: fresh.id,
+        type: 'withdrawal',
+        status: 'pending',
+        amount: input.amount,
+        fee: input.fee,
+        direction: 'debit',
+        channel: network,
+        counterpartyName: maskPhone(phone),
+        note: `Payout to ${maskPhone(phone)} (${network === 'orange' ? 'Orange Money' : 'Afrimoney'})`,
+        createdAt: now(),
+        balanceAfter: fresh.balance,
+      };
+      record.transactionId = tx.id;
+      await db.updateUser(fresh);
+      await db.insertTransaction(tx);
+      await db.updateRailMovement(record);
+      return record;
+    });
+    if (!m) return (await db.getRailMovementByKey('withdrawal', user.id, input.idempotencyKey))!;
+    await deps.recordSecurityEvent(user.id, 'mobile_money_withdrawal', 'system', 'success',
+      `Withdrawal ${m.id} of SLE ${input.amount.toFixed(2)} to ${maskPhone(phone)}`).catch(() => {});
+    await sendPayout(m);
+    return (await db.getRailMovement(m.id))!;
+  }
+
+  /** Asks the rail to pay; on no answer the movement stays processing for the sweep. */
+  async function sendPayout(m: StoredRailMovement): Promise<void> {
+    if (!deps.rail) return;
+    try {
+      const result = await deps.rail.payout({
+        reference: m.id,
+        network: m.network as Network,
+        phoneE164: m.phone,
+        amountMinor: toMinor(m.amount),
+        currency: 'SLE',
+        idempotencyKey: `${m.kind}-${m.id}-${m.attempt}`,
+      });
+      const fresh = (await db.getRailMovement(m.id))!;
+      if (!fresh.providerRef) {
+        fresh.providerRef = result.providerRef;
+        fresh.updatedAt = now();
+        await db.updateRailMovement(fresh);
+      }
+      if (result.status !== 'processing') {
+        await settlePayout(result.providerRef, result.status, result.failureReason);
+      }
+    } catch (err) {
+      if (!(err instanceof RailUnavailableError)) throw err;
+      const fresh = (await db.getRailMovement(m.id))!;
+      fresh.updatedAt = now();
+      await db.updateRailMovement(fresh);
+      console.warn(`[mobile-money] payout ${m.id} not sent yet: ${err.message}`);
+    }
+  }
+
+  /** Applies a payout outcome. Returns false when the reference is not one of ours. */
+  async function settlePayout(providerRef: string, status: 'completed' | 'failed', failureReason?: string): Promise<boolean> {
+    const result = await db.runInTransaction(async () => {
+      const m = await db.getRailMovementByProviderRef(providerRef, { forUpdate: true });
+      if (!m || (m.kind !== 'withdrawal' && m.kind !== 'refund_payout')) return { found: false as const };
+      if (m.status !== 'processing') return { found: true as const, changed: false, m };
+      m.updatedAt = now();
+      if (status === 'completed') {
+        m.status = 'completed';
+        if (m.kind === 'withdrawal' && m.transactionId) await db.updateTransactionStatus(m.transactionId, 'completed');
+      } else {
+        m.status = 'failed';
+        m.failureReason = failureReason || 'The mobile-money network refused the payout.';
+        if (m.kind === 'withdrawal' && m.userId) {
+          // The phone was not paid: the money (and the fee) goes back to the wallet.
+          const user = (await db.getUserById(m.userId, { forUpdate: true }))!;
+          const backMinor = toMinor(m.amount) + toMinor(m.fee);
+          user.balance = fromMinor(toMinor(user.balance) + backMinor);
+          await db.updateUser(user);
+          if (m.transactionId) await db.updateTransactionStatus(m.transactionId, 'failed');
+          await db.insertTransaction({
+            id: deps.newId('TXN'),
+            userId: user.id,
+            type: 'withdrawal',
+            status: 'completed',
+            amount: fromMinor(backMinor),
+            fee: 0,
+            direction: 'credit',
+            channel: m.network as StoredTransaction['channel'],
+            counterpartyName: 'Withdrawal reversed',
+            note: `Payout ${m.id} failed: ${m.failureReason}`.slice(0, 200),
+            createdAt: now(),
+            balanceAfter: user.balance,
+          });
+        }
+      }
+      await db.updateRailMovement(m);
+      return { found: true as const, changed: true, m };
+    });
+    if (!result.found) return false;
+    if (result.changed && result.m.kind === 'refund_payout' && result.m.sessionId && result.m.userId) {
+      await deps.dispatchMerchantWebhookEvent(
+        result.m.userId,
+        status === 'completed' ? 'refund.payout.completed' : 'refund.payout.failed',
+        {
+          sessionId: result.m.sessionId,
+          payoutId: result.m.id,
+          amount: result.m.amount,
+          currency: 'SLE',
+          phone: maskPhone(result.m.phone),
+          failureReason: result.m.failureReason ?? null,
+        },
+        result.m.sessionId,
+      ).catch(() => {});
+    }
+    return true;
+  }
+
+  // ---------------- checkout session paid by mobile money ----------------
+
+  async function startSessionCollection(merchantId: string, sessionId: string, input: {
+    channel?: unknown; phone: unknown; idempotencyKey: string;
+  }) {
+    const phone = sierraLeonePhone(input.phone);
+    const network = networkFor(input.channel, phone);
+    const rail = requireRail(network);
+    const session = await db.getCheckoutSessionById(sessionId);
+    if (!session || session.merchantId !== merchantId) throw new MobileMoneyError('Checkout session not found.', 404);
+    const key = `${sessionId}:${input.idempotencyKey}`;
+    const replay = await db.getRailMovementByKey('checkout_collection', merchantId, key);
+    if (replay) return { movement: replay, session };
+    if (session.status !== 'open') throw new MobileMoneyError(`Checkout session is already ${session.status}.`, 409);
+    if (Date.now() > Date.parse(session.expiresAt)) throw new MobileMoneyError('Checkout session expired.', 409);
+    const pending = (await db.listRailMovementsForSession(sessionId)).find(
+      (m) => m.kind === 'checkout_collection' && m.status === 'processing',
+    );
+    if (pending && (pending.phone !== phone || pending.network !== network)) {
+      throw new MobileMoneyError('A payment for this checkout is still waiting on a phone. Wait for it to finish or expire.', 409);
+    }
+    if (pending) return { movement: pending, session };
+
+    const m = movement({
+      id: deps.newId('COL'),
+      kind: 'checkout_collection',
+      userId: merchantId,
+      sessionId,
+      network,
+      phone,
+      amount: session.amount,
+      fee: 0,
+      idempotencyKey: key,
+    });
+    if (!(await db.insertRailMovement(m))) {
+      return { movement: (await db.getRailMovementByKey('checkout_collection', merchantId, key))!, session };
+    }
+    try {
+      const collection = await rail.collect({
+        reference: m.id,
+        network,
+        phoneE164: phone,
+        amountMinor: toMinor(session.amount),
+        currency: 'SLE',
+        idempotencyKey: `collect-${m.id}`,
+        label: `${session.merchantName}: ${session.title}`,
+      });
+      Object.assign(m, { status: 'processing', providerRef: collection.providerRef, payerInstruction: collection.instruction, updatedAt: now() });
+    } catch (err) {
+      if (!(err instanceof RailUnavailableError)) throw err;
+      Object.assign(m, { status: 'failed', failureReason: 'The mobile-money network did not accept the request. Try again.', updatedAt: now() });
+    }
+    await db.updateRailMovement(m);
+    return { movement: m, session };
+  }
+
+  /**
+   * Applies a VERIFIED collection callback (deposit or checkout). Throws when the outcome could
+   * not be recorded, so the webhook asks the rail to redeliver.
+   */
+  async function resolveCollection(providerRef: string, reportedStatus: string, amountMinor: number, currency: string) {
+    const status = reportedStatus.trim().toLowerCase();
+    const outcome = await db.runInTransaction(async () => {
+      const m = await db.getRailMovementByProviderRef(providerRef, { forUpdate: true });
+      if (!m || (m.kind !== 'deposit' && m.kind !== 'checkout_collection')) return { result: 'unknown_reference' as const };
+      if (m.status !== 'processing') return { result: 'already_final' as const };
+      m.updatedAt = now();
+      if (FAILURE.has(status)) {
+        m.status = 'failed';
+        m.failureReason = `The payment was not approved on the phone (${status}).`;
+        await db.updateRailMovement(m);
+        return { result: 'failed' as const, m };
+      }
+      if (!SUCCESS.has(status)) return { result: 'pending' as const };
+      if (amountMinor !== toMinor(m.amount) || currency.toUpperCase() !== 'SLE') {
+        m.failureReason = `rail_amount_mismatch: reported ${amountMinor} ${currency}`;
+        await db.updateRailMovement(m);
+        console.error(`[mobile-money] ${m.id} reported ${amountMinor} ${currency} for ${toMinor(m.amount)} SLE; not credited`);
+        return { result: 'amount_mismatch' as const };
+      }
+
+      if (m.kind === 'deposit') {
+        const user = (await db.getUserById(m.userId!, { forUpdate: true }))!;
+        user.balance = fromMinor(toMinor(user.balance) + toMinor(m.amount));
+        const tx: StoredTransaction = {
+          id: deps.newId('TXN'),
+          userId: user.id,
+          type: 'deposit',
+          status: 'completed',
+          amount: m.amount,
+          fee: 0,
+          direction: 'credit',
+          channel: m.network as StoredTransaction['channel'],
+          counterpartyName: m.network === 'orange' ? 'Orange Money' : 'Afrimoney',
+          note: `Top-up from ${maskPhone(m.phone)}`,
+          createdAt: now(),
+          balanceAfter: user.balance,
+        };
+        m.status = 'completed';
+        m.transactionId = tx.id;
+        await db.updateUser(user);
+        await db.insertTransaction(tx);
+        await db.updateRailMovement(m);
+        return { result: 'succeeded' as const, m };
+      }
+
+      // checkout_collection
+      const session = (await db.getCheckoutSessionById(m.sessionId!, { forUpdate: true }))!;
+      if (session.status === 'paid' || session.status === 'refunded') {
+        // Paid twice (another attempt landed first): this money goes back to the phone.
+        m.status = 'completed';
+        m.failureReason = 'duplicate_payment_refunded';
+        await db.updateRailMovement(m);
+        return { result: 'duplicate' as const, m, session };
+      }
+      const merchant = (await db.getUserById(session.merchantId, { forUpdate: true }))!;
+      const amount = toMinor(session.amount);
+      const holdMinor = session.escrow ? amount : Math.round((amount * deps.reserveBps) / 10_000);
+      merchant.balance = fromMinor(toMinor(merchant.balance) + amount - holdMinor);
+      merchant.reservedBalance = fromMinor(toMinor(merchant.reservedBalance) + holdMinor);
+      const at = now();
+      const merchantTx: StoredTransaction = {
+        id: deps.newId('TXN'),
+        userId: merchant.id,
+        type: 'gateway_checkout',
+        status: session.escrow ? 'in_escrow' : 'completed',
+        amount: session.amount,
+        fee: 0,
+        direction: 'credit',
+        channel: m.network as StoredTransaction['channel'],
+        counterpartyName: maskPhone(m.phone),
+        note: session.escrow
+          ? `Gateway checkout · ${session.title} (held by DealGuard until released)`
+          : `Gateway checkout · ${session.title} (15% reserve SLE ${fromMinor(holdMinor).toFixed(2)})`,
+        orderId: session.id,
+        createdAt: at,
+        balanceAfter: merchant.balance,
+      };
+      session.status = 'paid';
+      session.reservedAmount = fromMinor(holdMinor);
+      session.paidVia = 'mobile_money';
+      session.payerPhone = m.phone;
+      session.payerNetwork = m.network;
+      session.transactionId = merchantTx.id;
+      session.paidAt = at;
+      if (session.escrow) session.escrowStatus = 'held';
+      m.status = 'completed';
+      m.transactionId = merchantTx.id;
+      await db.updateUser(merchant);
+      await db.insertTransaction(merchantTx);
+      await db.updateCheckoutSession(session);
+      await db.updateRailMovement(m);
+      return { result: 'succeeded' as const, m, session };
+    });
+
+    if ('m' in outcome && outcome.m) {
+      const m = outcome.m;
+      if (m.kind === 'checkout_collection' && 'session' in outcome && outcome.session) {
+        const s = outcome.session;
+        if (outcome.result === 'succeeded') {
+          await deps.dispatchMerchantWebhookEvent(s.merchantId, 'payment.succeeded', {
+            sessionId: s.id,
+            amount: s.amount,
+            currency: 'SLE',
+            merchantHandle: s.merchantHandle,
+            payerHandle: null,
+            paidVia: 'mobile_money',
+            network: m.network,
+            payerPhone: maskPhone(m.phone),
+            transactionId: s.transactionId,
+            reference: s.reference || null,
+            customerEmail: s.customerEmail || null,
+            metadata: s.metadata || null,
+            escrow: Boolean(s.escrow),
+            escrowStatus: s.escrowStatus ?? null,
+            paidAt: s.paidAt,
+          }, s.id).catch(() => {});
+        } else if (outcome.result === 'duplicate') {
+          await startRefundPayout(s, m.amount, `dup-${m.id}`);
+        }
+      } else if (m.kind === 'checkout_collection' && outcome.result === 'failed') {
+        const s = await db.getCheckoutSessionById(m.sessionId!);
+        if (s) {
+          await deps.dispatchMerchantWebhookEvent(s.merchantId, 'payment.failed', {
+            sessionId: s.id,
+            reference: s.reference || null,
+            reason: m.failureReason,
+          }, s.id).catch(() => {});
+        }
+      } else if (m.kind === 'deposit' && outcome.result === 'succeeded') {
+        await deps.recordSecurityEvent(m.userId!, 'mobile_money_deposit', 'system', 'success',
+          `Top-up ${m.id} of SLE ${m.amount.toFixed(2)} from ${maskPhone(m.phone)}`).catch(() => {});
+      }
+    }
+    return outcome.result;
+  }
+
+  // ---------------- DealGuard release ----------------
+
+  async function releaseEscrow(merchantId: string, sessionId: string) {
+    const res = await db.runInTransaction(async () => {
+      const session = await db.getCheckoutSessionById(sessionId, { forUpdate: true });
+      if (!session || session.merchantId !== merchantId) throw new MobileMoneyError('Checkout session not found.', 404);
+      if (!session.escrow) throw new MobileMoneyError('This checkout is not held by DealGuard.', 409);
+      if (session.escrowStatus === 'released') return { session, changed: false, released: 0 };
+      if (session.status !== 'paid' || session.escrowStatus !== 'held') {
+        throw new MobileMoneyError(`Nothing is held for this checkout (status ${session.status}).`, 409);
+      }
+      const merchant = (await db.getUserById(merchantId, { forUpdate: true }))!;
+      const heldMinor = Math.min(toMinor(session.reservedAmount || 0), toMinor(merchant.reservedBalance));
+      merchant.reservedBalance = fromMinor(toMinor(merchant.reservedBalance) - heldMinor);
+      merchant.balance = fromMinor(toMinor(merchant.balance) + heldMinor);
+      session.reservedAmount = fromMinor(toMinor(session.reservedAmount || 0) - heldMinor);
+      session.escrowStatus = 'released';
+      await db.updateUser(merchant);
+      await db.updateCheckoutSession(session);
+      await db.insertTransaction({
+        id: deps.newId('TXN'),
+        userId: merchant.id,
+        type: 'escrow_release',
+        status: 'completed',
+        amount: fromMinor(heldMinor),
+        fee: 0,
+        direction: 'credit',
+        channel: 'anbarr',
+        counterpartyName: 'DealGuard',
+        note: `Released · ${session.title}`,
+        orderId: session.id,
+        createdAt: now(),
+        balanceAfter: merchant.balance,
+      });
+      return { session, changed: true, released: fromMinor(heldMinor) };
+    });
+    if (res.changed) {
+      await deps.recordSecurityEvent(merchantId, 'escrow_released', 'system', 'success',
+        `Released SLE ${res.released.toFixed(2)} held for ${sessionId}`).catch(() => {});
+      await deps.dispatchMerchantWebhookEvent(merchantId, 'payment.released', {
+        sessionId: res.session.id,
+        reference: res.session.reference || null,
+        amount: res.released,
+        currency: 'SLE',
+      }, res.session.id).catch(() => {});
+    }
+    return res.session;
+  }
+
+  // ---------------- refund payout ----------------
+
+  /** Pays a refund of a mobile-money checkout back to the phone that paid. */
+  async function startRefundPayout(session: StoredCheckoutSession, amount: number, refundRef: string) {
+    if (!session.payerPhone || !session.payerNetwork) return null;
+    const m = movement({
+      id: deps.newId('RPO'),
+      kind: 'refund_payout',
+      userId: session.merchantId,
+      sessionId: session.id,
+      network: session.payerNetwork,
+      phone: session.payerPhone,
+      amount,
+      fee: 0,
+      status: 'processing',
+      idempotencyKey: `refund:${session.id}:${refundRef}`,
+    });
+    if (!(await db.insertRailMovement(m))) return null;
+    await sendPayout(m);
+    return (await db.getRailMovement(m.id))!;
+  }
+
+  /** Resends payouts the rail never answered, with the same idempotency key. */
+  async function sweepUnsentPayouts(olderThanMs = 30_000) {
+    const stuck = await db.listUnsentPayouts(new Date(Date.now() - olderThanMs).toISOString());
+    for (const m of stuck) {
+      await sendPayout(m).catch((err) => console.warn(`[mobile-money] sweep could not resend ${m.id}:`, err));
+    }
+    return stuck.length;
+  }
+
+  return {
+    available: () => Boolean(deps.rail),
+    live: () => Boolean(deps.rail?.live),
+    startDeposit,
+    startWithdrawal,
+    startSessionCollection,
+    resolveCollection,
+    settlePayout,
+    releaseEscrow,
+    startRefundPayout,
+    sweepUnsentPayouts,
+    idempotencyKeyFrom: (raw: unknown) => {
+      const key = String(raw ?? '').trim();
+      if (key.length < 8 || key.length > 128) {
+        throw new MobileMoneyError('An Idempotency-Key header (8–128 characters) is required.', 400);
+      }
+      return key;
+    },
+    hashKey: (s: string) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 16),
+  };
+}
+
+export type MobileMoney = ReturnType<typeof createMobileMoney>;

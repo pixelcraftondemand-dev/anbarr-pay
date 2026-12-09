@@ -9,6 +9,8 @@ import type {
   StoredMeter,
   StoredOrder,
   StoredPaymentRequest,
+  StoredRailMovement,
+  RailMovementKind,
   StoredRecipient,
   StoredSandboxWebhookMessage,
   StoredSecurityEvent,
@@ -77,6 +79,8 @@ export class MemoryAnbarrDatabase {
   private pinResetOtps = new Map<string, MemoryPinResetOtp>();
   private pinResetTokens = new Map<string, MemoryPinResetToken>();
   private idempotency = new Map<string, MemoryIdempotencyRow>();
+  private railMovements = new Map<string, StoredRailMovement>();
+  private railEvents = new Set<string>();
 
   private txQueue: Promise<void> = Promise.resolve();
   private inTransaction = false;
@@ -94,6 +98,7 @@ export class MemoryAnbarrDatabase {
       paymentRequests: clone(Array.from(this.paymentRequests.entries())),
       cards: clone(Array.from(this.cards.entries())),
       checkoutSessions: clone(Array.from(this.checkoutSessions.entries())),
+      railMovements: clone(Array.from(this.railMovements.entries())),
       scaAuths: clone(Array.from(this.scaAuths.entries())),
       pinResetOtps: clone(Array.from(this.pinResetOtps.entries())),
       pinResetTokens: clone(Array.from(this.pinResetTokens.entries())),
@@ -109,10 +114,95 @@ export class MemoryAnbarrDatabase {
     this.paymentRequests = new Map(snap.paymentRequests);
     this.cards = new Map(snap.cards);
     this.checkoutSessions = new Map(snap.checkoutSessions);
+    this.railMovements = new Map(snap.railMovements);
     this.scaAuths = new Map(snap.scaAuths);
     this.pinResetOtps = new Map(snap.pinResetOtps);
     this.pinResetTokens = new Map(snap.pinResetTokens);
     this.securityEvents = snap.securityEvents;
+  }
+
+  public async updateTransactionStatus(id: string, status: StoredTransaction['status']): Promise<void> {
+    const tx = this.transactions.get(id);
+    if (tx) this.transactions.set(id, { ...tx, status });
+  }
+
+  // ---------------- mobile-money rail movements ----------------
+
+  public async insertRailMovement(m: StoredRailMovement): Promise<boolean> {
+    for (const existing of this.railMovements.values()) {
+      if (
+        existing.kind === m.kind &&
+        (existing.userId ?? null) === (m.userId ?? null) &&
+        existing.idempotencyKey === m.idempotencyKey
+      ) {
+        return false;
+      }
+    }
+    this.railMovements.set(m.id, clone(m));
+    return true;
+  }
+
+  public async updateRailMovement(m: StoredRailMovement): Promise<void> {
+    this.railMovements.set(m.id, clone(m));
+  }
+
+  public async getRailMovement(id: string): Promise<StoredRailMovement | null> {
+    const m = this.railMovements.get(id);
+    return m ? clone(m) : null;
+  }
+
+  public async getRailMovementByProviderRef(providerRef: string): Promise<StoredRailMovement | null> {
+    for (const m of this.railMovements.values()) {
+      if (m.providerRef === providerRef) return clone(m);
+    }
+    return null;
+  }
+
+  public async getRailMovementByKey(
+    kind: RailMovementKind,
+    userId: string | null,
+    idempotencyKey: string,
+  ): Promise<StoredRailMovement | null> {
+    for (const m of this.railMovements.values()) {
+      if (m.kind === kind && (m.userId ?? null) === userId && m.idempotencyKey === idempotencyKey) return clone(m);
+    }
+    return null;
+  }
+
+  public async listRailMovementsForSession(sessionId: string): Promise<StoredRailMovement[]> {
+    return Array.from(this.railMovements.values())
+      .filter((m) => m.sessionId === sessionId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .map((m) => clone(m));
+  }
+
+  public async listUnsentPayouts(beforeIso: string, limit = 50): Promise<StoredRailMovement[]> {
+    return Array.from(this.railMovements.values())
+      .filter(
+        (m) =>
+          (m.kind === 'withdrawal' || m.kind === 'refund_payout') &&
+          m.status === 'processing' &&
+          !m.providerRef &&
+          m.updatedAt < beforeIso,
+      )
+      .slice(0, limit)
+      .map((m) => clone(m));
+  }
+
+  public async claimRailWebhookEvent(provider: string, eventId: string): Promise<boolean> {
+    const key = `${provider}:${eventId}`;
+    if (this.railEvents.has(key)) return false;
+    this.railEvents.add(key);
+    return true;
+  }
+
+  public async releaseRailWebhookEvent(provider: string, eventId: string): Promise<void> {
+    this.railEvents.delete(`${provider}:${eventId}`);
+  }
+
+  /** Test helper: every rail movement. */
+  public allRailMovements(): StoredRailMovement[] {
+    return Array.from(this.railMovements.values()).map((m) => clone(m));
   }
 
   public async runInTransaction<T>(fn: () => Promise<T>): Promise<T> {

@@ -26,6 +26,8 @@ import {
   orders,
   paymentRequests,
   pinResetOtps,
+  railMovements,
+  railWebhookEvents,
   pinResetTokens,
   recipients,
   sandboxWebhookInbox,
@@ -97,7 +99,8 @@ export interface StoredTransaction {
     | 'card_unload'
     | 'bill_payment'
     | 'gateway_checkout';
-  status: 'completed' | 'in_escrow' | 'refunded';
+  /** pending: a withdrawal sent to the rail and not yet confirmed; failed: it was reversed. */
+  status: 'completed' | 'in_escrow' | 'refunded' | 'pending' | 'failed';
   amount: number;
   fee: number;
   direction: 'credit' | 'debit';
@@ -209,6 +212,10 @@ export type WebhookEventType =
   | 'payment.succeeded'
   | 'payment.refunded'
   | 'checkout.session.expired'
+  | 'payment.failed'
+  | 'payment.released'
+  | 'refund.payout.completed'
+  | 'refund.payout.failed'
   | 'webhook.test';
 
 export type WebhookEndpointMode = 'https' | 'sandbox_inbox';
@@ -287,6 +294,37 @@ export interface StoredCheckoutSession {
   expiresAt: string;
   paidAt?: string;
   refundedAt?: string;
+  /** DealGuard: the payment is held in the merchant reserve until released. */
+  escrow?: boolean;
+  escrowStatus?: 'held' | 'released' | 'refunded';
+  paidVia?: 'wallet' | 'mobile_money';
+  payerPhone?: string;
+  payerNetwork?: string;
+}
+
+export type RailMovementKind = 'deposit' | 'withdrawal' | 'checkout_collection' | 'refund_payout';
+export type RailMovementStatus = 'pending' | 'processing' | 'completed' | 'failed';
+
+/** Money between Anbarr Pay and a mobile-money phone (see server/mobileMoney.ts). */
+export interface StoredRailMovement {
+  id: string;
+  kind: RailMovementKind;
+  /** Wallet owner for deposits/withdrawals; the merchant for collections and refund payouts. */
+  userId?: string;
+  sessionId?: string;
+  network: string;
+  phone: string;
+  amount: number;
+  fee: number;
+  status: RailMovementStatus;
+  idempotencyKey: string;
+  attempt: number;
+  providerRef?: string;
+  payerInstruction?: string;
+  transactionId?: string;
+  failureReason?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface StoredSecurityEvent {
@@ -312,7 +350,10 @@ export interface StoredSecurityEvent {
     | 'gateway_refund'
     | 'webhook_created'
     | 'webhook_updated'
-    | 'webhook_deleted';
+    | 'webhook_deleted'
+    | 'mobile_money_deposit'
+    | 'mobile_money_withdrawal'
+    | 'escrow_released';
   method: 'pin' | 'biometric' | 'password' | 'gateway' | 'system';
   outcome: 'success' | 'blocked' | 'failure';
   detail: string;
@@ -360,6 +401,185 @@ export class AnbarrDatabase {
     throw new Error('Database service temporarily unavailable. Please try again shortly.', {
       cause: err,
     });
+  }
+
+  // ---------------- mobile-money rail movements ----------------
+
+  private mapRailMovementRow(row: typeof railMovements.$inferSelect): StoredRailMovement {
+    return {
+      id: row.id,
+      kind: row.kind as RailMovementKind,
+      userId: row.userId ?? undefined,
+      sessionId: row.sessionId ?? undefined,
+      network: row.network,
+      phone: row.phone,
+      amount: fromMinor(Number(row.amountMinor)),
+      fee: fromMinor(Number(row.feeMinor || 0)),
+      status: row.status as RailMovementStatus,
+      idempotencyKey: row.idempotencyKey,
+      attempt: Number(row.attempt || 1),
+      providerRef: row.providerRef ?? undefined,
+      payerInstruction: row.payerInstruction ?? undefined,
+      transactionId: row.transactionId ?? undefined,
+      failureReason: row.failureReason ?? undefined,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    };
+  }
+
+  /** Inserts the movement; false when the same (kind, user, idempotency key) already exists. */
+  public async insertRailMovement(m: StoredRailMovement): Promise<boolean> {
+    try {
+      const rows = await this.conn
+        .insert(railMovements)
+        .values({
+          id: m.id,
+          kind: m.kind,
+          userId: m.userId ?? null,
+          sessionId: m.sessionId ?? null,
+          network: m.network,
+          phone: m.phone,
+          amountMinor: toMinor(m.amount),
+          feeMinor: toMinor(m.fee),
+          status: m.status,
+          idempotencyKey: m.idempotencyKey,
+          attempt: m.attempt,
+          providerRef: m.providerRef ?? null,
+          payerInstruction: m.payerInstruction ?? null,
+          transactionId: m.transactionId ?? null,
+          failureReason: m.failureReason ?? null,
+          createdAt: m.createdAt,
+          updatedAt: m.updatedAt,
+        })
+        .onConflictDoNothing()
+        .returning({ id: railMovements.id });
+      return rows.length === 1;
+    } catch (err) {
+      this.wrapDbError('insertRailMovement', err);
+    }
+  }
+
+  public async updateRailMovement(m: StoredRailMovement): Promise<void> {
+    try {
+      await this.conn
+        .update(railMovements)
+        .set({
+          status: m.status,
+          attempt: m.attempt,
+          providerRef: m.providerRef ?? null,
+          payerInstruction: m.payerInstruction ?? null,
+          transactionId: m.transactionId ?? null,
+          failureReason: m.failureReason ?? null,
+          updatedAt: m.updatedAt,
+        })
+        .where(eq(railMovements.id, m.id));
+    } catch (err) {
+      this.wrapDbError('updateRailMovement', err);
+    }
+  }
+
+  public async getRailMovement(id: string, opts: { forUpdate?: boolean } = {}): Promise<StoredRailMovement | null> {
+    try {
+      const base = this.conn.select().from(railMovements).where(eq(railMovements.id, id));
+      const rows = opts.forUpdate && this.txStorage.getStore() ? await base.for('update') : await base;
+      return rows[0] ? this.mapRailMovementRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getRailMovement', err);
+    }
+  }
+
+  public async getRailMovementByProviderRef(
+    providerRef: string,
+    opts: { forUpdate?: boolean } = {},
+  ): Promise<StoredRailMovement | null> {
+    try {
+      const base = this.conn.select().from(railMovements).where(eq(railMovements.providerRef, providerRef));
+      const rows = opts.forUpdate && this.txStorage.getStore() ? await base.for('update') : await base;
+      return rows[0] ? this.mapRailMovementRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getRailMovementByProviderRef', err);
+    }
+  }
+
+  public async getRailMovementByKey(
+    kind: RailMovementKind,
+    userId: string | null,
+    idempotencyKey: string,
+  ): Promise<StoredRailMovement | null> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(railMovements)
+        .where(
+          and(
+            eq(railMovements.kind, kind),
+            userId === null ? isNull(railMovements.userId) : eq(railMovements.userId, userId),
+            eq(railMovements.idempotencyKey, idempotencyKey),
+          ),
+        );
+      return rows[0] ? this.mapRailMovementRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getRailMovementByKey', err);
+    }
+  }
+
+  public async listRailMovementsForSession(sessionId: string): Promise<StoredRailMovement[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(railMovements)
+        .where(eq(railMovements.sessionId, sessionId))
+        .orderBy(asc(railMovements.createdAt));
+      return rows.map((r) => this.mapRailMovementRow(r));
+    } catch (err) {
+      this.wrapDbError('listRailMovementsForSession', err);
+    }
+  }
+
+  /** Payouts (withdrawals and refund payouts) the rail never answered, older than {@code beforeIso}. */
+  public async listUnsentPayouts(beforeIso: string, limit = 50): Promise<StoredRailMovement[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(railMovements)
+        .where(
+          and(
+            inArray(railMovements.kind, ['withdrawal', 'refund_payout']),
+            eq(railMovements.status, 'processing'),
+            isNull(railMovements.providerRef),
+            lt(railMovements.updatedAt, beforeIso),
+          ),
+        )
+        .orderBy(asc(railMovements.createdAt))
+        .limit(limit);
+      return rows.map((r) => this.mapRailMovementRow(r));
+    } catch (err) {
+      this.wrapDbError('listUnsentPayouts', err);
+    }
+  }
+
+  /** True the first time a rail webhook event id is seen. */
+  public async claimRailWebhookEvent(provider: string, eventId: string): Promise<boolean> {
+    try {
+      const rows = await this.conn
+        .insert(railWebhookEvents)
+        .values({ provider, eventId, receivedAt: new Date().toISOString() })
+        .onConflictDoNothing()
+        .returning({ eventId: railWebhookEvents.eventId });
+      return rows.length === 1;
+    } catch (err) {
+      this.wrapDbError('claimRailWebhookEvent', err);
+    }
+  }
+
+  public async releaseRailWebhookEvent(provider: string, eventId: string): Promise<void> {
+    try {
+      await this.conn
+        .delete(railWebhookEvents)
+        .where(and(eq(railWebhookEvents.provider, provider), eq(railWebhookEvents.eventId, eventId)));
+    } catch (err) {
+      this.wrapDbError('releaseRailWebhookEvent', err);
+    }
   }
 
   public async runInTransaction<T>(
@@ -651,6 +871,14 @@ export class AnbarrDatabase {
       return fromMinor(Number(rows[0]?.totalMinor || 0));
     } catch (err) {
       this.wrapDbError('getUserDailyOutflow', err);
+    }
+  }
+
+  public async updateTransactionStatus(id: string, status: StoredTransaction['status']): Promise<void> {
+    try {
+      await this.conn.update(transactions).set({ status }).where(eq(transactions.id, id));
+    } catch (err) {
+      this.wrapDbError('updateTransactionStatus', err);
     }
   }
 
@@ -1414,6 +1642,11 @@ export class AnbarrDatabase {
       expiresAt: row.expiresAt,
       paidAt: row.paidAt ?? undefined,
       refundedAt: row.refundedAt ?? undefined,
+      escrow: Boolean(row.escrow),
+      escrowStatus: (row.escrowStatus ?? undefined) as StoredCheckoutSession['escrowStatus'],
+      paidVia: (row.paidVia ?? undefined) as StoredCheckoutSession['paidVia'],
+      payerPhone: row.payerPhone ?? undefined,
+      payerNetwork: row.payerNetwork ?? undefined,
     };
   }
 
@@ -1445,6 +1678,11 @@ export class AnbarrDatabase {
         expiresAt: s.expiresAt,
         paidAt: s.paidAt ?? null,
         refundedAt: s.refundedAt ?? null,
+        escrow: Boolean(s.escrow),
+        escrowStatus: s.escrowStatus ?? null,
+        paidVia: s.paidVia ?? null,
+        payerPhone: s.payerPhone ?? null,
+        payerNetwork: s.payerNetwork ?? null,
       });
     } catch (err) {
       this.wrapDbError('insertCheckoutSession', err);
@@ -1465,6 +1703,10 @@ export class AnbarrDatabase {
           proofSignature: s.proofSignature ?? null,
           paidAt: s.paidAt ?? null,
           refundedAt: s.refundedAt ?? null,
+          escrowStatus: s.escrowStatus ?? null,
+          paidVia: s.paidVia ?? null,
+          payerPhone: s.payerPhone ?? null,
+          payerNetwork: s.payerNetwork ?? null,
         })
         .where(eq(checkoutSessions.id, s.id));
     } catch (err) {

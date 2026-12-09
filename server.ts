@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import { MonimeRail, monimeConfigFromEnv, verifyMonimeSignature, type MobileMoneyRail } from './server/monime.ts';
+import { createMobileMoney, MobileMoneyError, publicMovement } from './server/mobileMoney.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -85,6 +87,8 @@ const WEBHOOK_RETRY_DELAYS_MS = [5_000, 30_000, 120_000] as const;
 
 export interface AppServerOptions {
   db?: AnbarrDatabase;
+  /** Mobile-money rail. Omitted: Monime from MONIME_* env vars, or none. Null: none. */
+  mobileMoneyRail?: MobileMoneyRail | null;
   isProd?: boolean;
   attachVite?: boolean;
   disableWorker?: boolean;
@@ -304,6 +308,10 @@ function toPublicSession(s: StoredCheckoutSession) {
     payerHandle: s.payerHandle,
     transactionId: s.transactionId,
     proofSignature: s.proofSignature,
+    paidVia: s.paidVia ?? null,
+    escrow: Boolean(s.escrow),
+    escrowStatus: s.escrowStatus ?? null,
+    refundedAmount: s.refundedAmount || 0,
   };
 }
 
@@ -312,11 +320,23 @@ export async function createServerApp(options: AppServerOptions = {}) {
   const SANDBOX_DEPOSITS_ALLOWED = !IS_PROD || process.env.ALLOW_SANDBOX_DEPOSITS === 'true';
 
   const db = options.db ?? new AnbarrDatabase();
+  // The real database gets the additive mobile-money / DealGuard schema before traffic.
+  if (!options.db) {
+    const { pool } = await import('./src/db/index.ts');
+    const { ensureMobileMoneySchema } = await import('./server/migrations.ts');
+    await ensureMobileMoneySchema(pool);
+  }
 
   const app = express();
   // Trust loopback & private reverse-proxy hops (Cloud Run / Nginx) so req.ip uses the rightmost untrusted client IP and cannot be trivially spoofed
   app.set('trust proxy', ['loopback', 'linklocal', 'uniquelocal']);
-  app.use(express.json({ limit: '100kb' }));
+  // Signed webhooks are verified over the exact bytes received, so keep them.
+  app.use(express.json({
+    limit: '100kb',
+    verify: (req, _res, buf) => {
+      (req as unknown as { rawBody?: string }).rawBody = buf.toString('utf8');
+    },
+  }));
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -1062,6 +1082,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     cancelUrl?: string;
     parentOrigin?: string;
     expiresInMinutes?: number;
+    escrow?: boolean;
   }): Promise<StoredCheckoutSession> {
     const now = Date.now();
     const ttlMinutes = Math.min(Math.max(params.expiresInMinutes ?? 15, 5), 1440);
@@ -1083,6 +1104,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       parentOrigin: params.parentOrigin,
       allowedOrigins: params.key.allowedOrigins,
       status: 'open',
+      escrow: Boolean(params.escrow),
       createdAt: new Date(now).toISOString(),
       expiresAt: new Date(now + ttlMinutes * 60 * 1000).toISOString(),
     };
@@ -1139,12 +1161,16 @@ export async function createServerApp(options: AppServerOptions = {}) {
         };
       }
 
-      const lockIds = sessionRecord.payerId ? [merchantId, sessionRecord.payerId] : [merchantId];
+      const paidByPhone = sessionRecord.paidVia === 'mobile_money';
+      const lockIds = sessionRecord.payerId && !paidByPhone ? [merchantId, sessionRecord.payerId] : [merchantId];
       const lockedUsers = await db.getUsersByIdsForUpdate(lockIds);
       const merchant = lockedUsers.get(merchantId);
-      const payer = sessionRecord.payerId ? lockedUsers.get(sessionRecord.payerId) : null;
-      if (!merchant || !payer) {
+      const payer = sessionRecord.payerId && !paidByPhone ? lockedUsers.get(sessionRecord.payerId) : null;
+      if (!merchant || (!payer && !paidByPhone)) {
         return { ok: false as const, status: 404, error: 'Merchant or original payer wallet unavailable.' };
+      }
+      if (paidByPhone && !mobileMoney.available()) {
+        return { ok: false as const, status: 503, error: 'Mobile money is not connected, so this refund cannot be paid out yet.' };
       }
 
       const sessionReserveMinor = toMinor(sessionRecord.reservedAmount || 0);
@@ -1165,7 +1191,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
       const nowIso = new Date().toISOString();
       merchant.reservedBalance = fromMinor(merchantReserveMinor - fromReserveMinor);
       merchant.balance = fromMinor(merchantAvailableMinor - fromAvailableMinor);
-      payer.balance = fromMinor(toMinor(payer.balance) + refundMinor);
+      if (payer) payer.balance = fromMinor(toMinor(payer.balance) + refundMinor);
+      const payerName = payer ? payer.name : 'Mobile-money payer';
+      const payerHandleText = payer ? '@' + payer.handle : (sessionRecord.payerPhone ?? 'mobile money');
 
       const cleanReason = sanitizeText(reason, 80) || 'Merchant refund';
 
@@ -1178,15 +1206,15 @@ export async function createServerApp(options: AppServerOptions = {}) {
         fee: 0,
         direction: 'debit',
         channel: 'anbarr',
-        counterpartyName: payer.name,
-        counterpartyHandle: '@' + payer.handle,
+        counterpartyName: payerName,
+        counterpartyHandle: payer ? '@' + payer.handle : undefined,
         note: `Refund · ${sessionRecord.title} (${cleanReason})`,
         orderId: sessionRecord.id,
         createdAt: nowIso,
         balanceAfter: merchant.balance,
       };
 
-      const payerTx: StoredTransaction = {
+      const payerTx: StoredTransaction | null = payer ? {
         id: newId('TXN'),
         userId: payer.id,
         type: 'gateway_checkout',
@@ -1201,26 +1229,27 @@ export async function createServerApp(options: AppServerOptions = {}) {
         orderId: sessionRecord.id,
         createdAt: nowIso,
         balanceAfter: payer.balance,
-      };
+      } : null;
 
       sessionRecord.reservedAmount = fromMinor(sessionReserveMinor - fromReserveMinor);
       sessionRecord.refundedAmount = fromMinor(alreadyRefundedMinor + refundMinor);
       if (toMinor(sessionRecord.refundedAmount) >= totalMinor) {
         sessionRecord.status = 'refunded';
+        if (sessionRecord.escrow && sessionRecord.escrowStatus === 'held') sessionRecord.escrowStatus = 'refunded';
       }
       sessionRecord.refundedAt = nowIso;
 
       await db.updateUser(merchant);
-      await db.updateUser(payer);
+      if (payer) await db.updateUser(payer);
       await db.updateCheckoutSession(sessionRecord);
       await db.insertTransaction(merchantTx);
-      await db.insertTransaction(payerTx);
+      if (payerTx) await db.insertTransaction(payerTx);
       await recordSecurityEvent(
         merchant.id,
         'gateway_refund',
         'gateway',
         'success',
-        `Refunded SLE ${refundAmount} on ${sessionRecord.id} to @${payer.handle}`,
+        `Refunded SLE ${refundAmount} on ${sessionRecord.id} to ${payerHandleText}`,
       );
 
       return {
@@ -1229,13 +1258,19 @@ export async function createServerApp(options: AppServerOptions = {}) {
         merchantTx,
         session: sessionRecord,
         merchant,
-        payerHandle: '@' + payer.handle,
+        payerHandle: payerHandleText,
         cleanReason,
         nowIso,
+        paidByPhone,
       };
     });
 
     if (res.ok === false) return res;
+
+    // A mobile-money payment is refunded to the phone that paid (Monime payout).
+    if (res.paidByPhone) {
+      await mobileMoney.startRefundPayout(res.session, res.refundAmount, res.merchantTx.id);
+    }
 
     await dispatchMerchantWebhookEvent(
       merchantId,
@@ -2309,7 +2344,134 @@ export async function createServerApp(options: AppServerOptions = {}) {
   }));
 
   // ==================== WALLET DEPOSIT (SANDBOX + VERIFIED INBOUND WEBHOOK) ====================
+  // ==================== MOBILE MONEY (Monime: Orange Money & Afrimoney) ====================
+  const railFromEnv = (): MobileMoneyRail | null => {
+    const config = monimeConfigFromEnv();
+    return config ? new MonimeRail(config) : null;
+  };
+  const mobileMoneyRail = options.mobileMoneyRail === undefined ? railFromEnv() : options.mobileMoneyRail;
+  const monimeWebhookSecret = process.env.MONIME_WEBHOOK_SECRET?.trim() || '';
+  const mobileMoney = createMobileMoney({
+    db,
+    rail: mobileMoneyRail,
+    reserveBps: RESERVE_BPS,
+    newId,
+    recordSecurityEvent,
+    checkOutflowLimits,
+    checkBalanceCap,
+    dispatchMerchantWebhookEvent: (merchantId, eventType, payload, sessionId) =>
+      dispatchMerchantWebhookEvent(merchantId, eventType, payload, sessionId),
+  });
+
+  function sendMobileMoneyError(res: Response, err: unknown) {
+    if (err instanceof MobileMoneyError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    console.error('[mobile-money]', err);
+    res.status(503).json({ error: 'Mobile money is temporarily unavailable. Please try again shortly.' });
+  }
+
+  // The user's own top-ups and withdrawals (status polling after "Dial *715*…").
+  app.get('/api/wallet/movements/:id', requireAuth, asyncHandler(async (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const m = await db.getRailMovement(sanitizeText(req.params.id, 48).toUpperCase());
+    if (!m || m.userId !== user.id || (m.kind !== 'deposit' && m.kind !== 'withdrawal')) {
+      res.status(404).json({ error: 'Not found.' });
+      return;
+    }
+    res.json({ movement: publicMovement(m) });
+  }));
+
+  // Monime webhooks: signature over the raw bytes, each event applied once, 503 to ask for a retry.
+  app.post('/api/webhooks/monime', asyncHandler(async (req, res) => {
+    const rawBody = (req as unknown as { rawBody?: string }).rawBody ?? '';
+    if (!monimeWebhookSecret || !mobileMoney.available()) {
+      res.status(404).json({ error: 'Not found.' });
+      return;
+    }
+    if (!verifyMonimeSignature(req.get('monime-signature'), rawBody, monimeWebhookSecret)) {
+      res.status(401).json({ error: 'invalid_signature' });
+      return;
+    }
+    const event = req.body?.event ?? {};
+    const eventId = String(event.id ?? '');
+    const name = String(event.name ?? '');
+    const data = req.body?.data ?? {};
+    const objectId = String(req.body?.object?.id ?? data.id ?? '');
+    if (!eventId || !name) {
+      res.status(400).json({ error: 'missing_event' });
+      return;
+    }
+    if (!(await db.claimRailWebhookEvent('monime', eventId))) {
+      res.json({ status: 'accepted', resolution: 'duplicate' });
+      return;
+    }
+    try {
+      let resolution = 'ignored';
+      if (name === 'payment_code.completed' || name === 'payment_code.expired' || name === 'payment_code.cancelled') {
+        const amount = data.processedPaymentData?.amount ?? data.amount ?? {};
+        resolution = await mobileMoney.resolveCollection(
+          objectId,
+          name.split('.')[1],
+          Number(amount.value ?? -1),
+          String(amount.currency ?? ''),
+        );
+      } else if (name === 'payout.completed' || name === 'payout.failed') {
+        const ours = await mobileMoney.settlePayout(
+          objectId,
+          name === 'payout.completed' ? 'completed' : 'failed',
+          name === 'payout.failed'
+            ? [data.failureDetail?.code, data.failureDetail?.message].filter(Boolean).join(': ') || undefined
+            : undefined,
+        );
+        resolution = ours ? name.split('.')[1] : 'unknown_payout';
+      }
+      res.json({ status: 'accepted', resolution });
+    } catch (err) {
+      await db.releaseRailWebhookEvent('monime', eventId).catch(() => {});
+      console.error('[monime] webhook could not be applied:', err);
+      res.status(503).json({ error: 'temporarily_unavailable' });
+    }
+  }));
+
+  // Resends payouts the rail never answered. Hosts without a long-running process call this
+  // on a schedule with Authorization: Bearer $CRON_SECRET.
+  app.all('/api/internal/rail-sweep', asyncHandler(async (req, res) => {
+    const secret = process.env.CRON_SECRET?.trim() || '';
+    const given = String(req.get('authorization') || '');
+    const expected = `Bearer ${secret}`;
+    if (secret.length < 16 || given.length !== expected.length
+        || !crypto.timingSafeEqual(Buffer.from(given), Buffer.from(expected))) {
+      res.status(404).json({ error: 'Not found.' });
+      return;
+    }
+    res.json({ resent: await mobileMoney.sweepUnsentPayouts() });
+  }));
+
   app.post('/api/wallet/deposit', walletSensitiveLimiter, requireAuth, idemp('wallet:deposit'), asyncHandler(async (req, res) => {
+    // Real top-up from Orange Money / Afrimoney when the rail is connected.
+    if (mobileMoney.available() && req.body?.channel !== 'bank') {
+      const user = res.locals.user as StoredUser;
+      const amount = parsePositiveAmount(req.body?.amount, 5_000_000);
+      if (amount === null) {
+        res.status(400).json({ error: 'Enter a valid deposit amount (SLE).' });
+        return;
+      }
+      try {
+        const key = mobileMoney.idempotencyKeyFrom(req.headers['idempotency-key'] ?? `${user.id}:${Date.now()}`);
+        const movement = await mobileMoney.startDeposit(user, {
+          channel: req.body?.channel,
+          phone: req.body?.phone ?? user.phone,
+          amount,
+          idempotencyKey: key,
+        });
+        res.status(movement.status === 'failed' ? 502 : 202).json({ movement: publicMovement(movement) });
+      } catch (err) {
+        sendMobileMoneyError(res, err);
+      }
+      return;
+    }
     if (!SANDBOX_DEPOSITS_ALLOWED) {
       res.status(403).json({
         error: 'Self-service deposits are disabled in production. Fund via verified bank/mobile-money settlement.',
@@ -2452,6 +2614,38 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const fee = computeTransferFee(channel, amount);
     const totalDebit = fromMinor(toMinor(amount) + toMinor(fee));
     const txId = newId('TXN');
+
+    if (mobileMoney.available() && (channel === 'orange' || channel === 'africell')) {
+      try {
+        const key = mobileMoney.idempotencyKeyFrom(req.headers['idempotency-key'] ?? `${user.id}:${txId}`);
+        const movement = await mobileMoney.startWithdrawal(user, { channel, phone: destination, amount, fee, idempotencyKey: key });
+        const fresh = (await db.getUserById(user.id))!;
+        res.status(movement.status === 'failed' ? 200 : 202).json({
+          movement: publicMovement(movement),
+          snapshot: await buildSnapshot(fresh),
+        });
+      } catch (err) {
+        sendMobileMoneyError(res, err);
+      }
+      return;
+    }
+    // Without a payout rail nobody would actually be paid: production refuses instead of
+    // reporting a withdrawal that never happened.
+    if (IS_PROD && !process.env.PAYOUT_RAIL_WEBHOOK_URL?.trim()) {
+      res.status(503).json({ error: 'Withdrawals to mobile money are not available yet.' });
+      return;
+    }
+    // Check the balance BEFORE asking any rail to pay out.
+    const preCheck = (await db.getUserById(user.id))!;
+    if (toMinor(preCheck.balance) < toMinor(totalDebit)) {
+      res.status(400).json({ error: `Insufficient balance. Need SLE ${totalDebit.toFixed(2)} including SLE ${fee.toFixed(2)} fee.` });
+      return;
+    }
+    const preLimits = await checkOutflowLimits(preCheck, totalDebit);
+    if (preLimits.ok === false) {
+      res.status(400).json({ error: preLimits.error });
+      return;
+    }
 
     try {
       await dispatchExternalPayoutRail({
@@ -3463,7 +3657,10 @@ export async function createServerApp(options: AppServerOptions = {}) {
           mode: 'https',
           secret: webhookSecret,
           secretPrefix: webhookSecret.slice(0, 16) + '••••',
-          events: ['checkout.session.created', 'payment.succeeded', 'payment.refunded', 'checkout.session.expired'],
+          events: [
+            'checkout.session.created', 'payment.succeeded', 'payment.failed', 'payment.refunded',
+            'payment.released', 'refund.payout.completed', 'refund.payout.failed', 'checkout.session.expired',
+          ],
           active: true,
           createdAt,
         });
@@ -3798,6 +3995,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
       typeof req.body?.expiresInMinutes === 'number' && Number.isFinite(req.body.expiresInMinutes)
         ? Math.round(req.body.expiresInMinutes)
         : 15;
+    // DealGuard: hold the whole payment until the merchant releases it.
+    const escrow = req.body?.escrow === true;
 
     if (amount === null) {
       res.status(400).json({ error: 'Enter a valid positive amount (SLE).' });
@@ -3819,6 +4018,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       returnUrl,
       cancelUrl,
       expiresInMinutes,
+      escrow,
     });
 
     const host = (req.get('x-forwarded-host') || req.get('host') || 'localhost:3000').split(',')[0].trim();
@@ -3861,7 +4061,47 @@ export async function createServerApp(options: AppServerOptions = {}) {
         sessionRecord.id,
       );
     }
-    res.json({ session: toPublicSession(sessionRecord) });
+    const attempts = await db.listRailMovementsForSession(sessionRecord.id);
+    const latest = attempts.filter((m) => m.kind === 'checkout_collection').pop();
+    const refundPayouts = attempts.filter((m) => m.kind === 'refund_payout').map(publicMovement);
+    res.json({
+      session: toPublicSession(sessionRecord),
+      mobileMoney: latest ? publicMovement(latest) : null,
+      refundPayouts,
+    });
+  }));
+
+  // Server-to-server: the merchant asks Anbarr Pay to collect this checkout from a phone.
+  app.post('/api/v1/checkout/sessions/:sessionId/pay-mobile-money', requireSecretApiKey, asyncHandler(async (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
+    try {
+      const key = mobileMoney.idempotencyKeyFrom(req.headers['idempotency-key']);
+      const { movement, session } = await mobileMoney.startSessionCollection(merchant.id, cleanId, {
+        channel: req.body?.network ?? req.body?.channel,
+        phone: req.body?.phone,
+        idempotencyKey: key,
+      });
+      const fresh = (await db.getCheckoutSessionById(session.id)) ?? session;
+      res.status(movement.status === 'failed' ? 502 : 202).json({
+        session: toPublicSession(fresh),
+        mobileMoney: publicMovement(movement),
+      });
+    } catch (err) {
+      sendMobileMoneyError(res, err);
+    }
+  }));
+
+  // DealGuard: the merchant releases the held payment once the buyer has the goods.
+  app.post('/api/v1/checkout/sessions/:sessionId/release', requireSecretApiKey, asyncHandler(async (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
+    try {
+      const session = await mobileMoney.releaseEscrow(merchant.id, cleanId);
+      res.json({ session: toPublicSession(session) });
+    } catch (err) {
+      sendMobileMoneyError(res, err);
+    }
   }));
 
   app.post('/api/v1/checkout/sessions/:sessionId/expire', requireSecretApiKey, idemp('v1:checkout:expire'), asyncHandler(async (req, res) => {
@@ -4314,6 +4554,12 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
   // Persistent PostgreSQL-backed webhook retry worker
   let retryTimer: NodeJS.Timeout | null = null;
+  let railSweepTimer: NodeJS.Timeout | null = null;
+  if (!options.disableWorker && mobileMoney.available()) {
+    railSweepTimer = setInterval(() => {
+      void mobileMoney.sweepUnsentPayouts().catch((err) => console.error('Rail sweep error:', err));
+    }, 60_000);
+  }
   if (!options.disableWorker) {
     retryTimer = setInterval(() => {
       void db
@@ -4360,6 +4606,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     db,
     close: () => {
       if (retryTimer) clearInterval(retryTimer);
+      if (railSweepTimer) clearInterval(railSweepTimer);
     },
   };
 }

@@ -50,6 +50,7 @@ export interface MobileMoneyRail {
   networks(): Network[];
   collect(req: CollectionRequest): Promise<{ providerRef: string; instruction?: string }>;
   payout(req: PayoutRequest): Promise<PayoutResult>;
+  diagnose?(): Promise<Record<string, unknown>>;
 }
 
 export interface MonimeConfig {
@@ -92,7 +93,7 @@ export function monimeConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Monim
   };
 }
 
-/** "+23276123456" → "076123456" (Monime's examples use the national format). */
+/** "+23276123456" → "076123456", for showing people their own number. The API takes E.164. */
 export function localNumber(e164: string): string {
   const digits = e164.replace(/\D/g, '');
   return digits.startsWith('232') && digits.length === 11 ? '0' + digits.slice(3) : digits;
@@ -186,6 +187,37 @@ export class MonimeRail implements MobileMoneyRail {
     }
   }
 
+  /** Read-only connection check: which providers the ids mean, and whether the token may use the Space. */
+  async diagnose() {
+    const get = async (path: string) => {
+      try {
+        const res = await this.fetchImpl(this.config.baseUrl + path, {
+          headers: {
+            Authorization: `Bearer ${this.config.accessToken}`,
+            'Monime-Space-Id': this.config.spaceId,
+            'Monime-Version': this.config.apiVersion,
+          },
+          signal: AbortSignal.timeout(this.config.timeoutMs),
+        });
+        return { status: res.status, body: (await res.json().catch(() => ({}))) as { result?: unknown } };
+      } catch {
+        return { status: 0, body: {} as { result?: unknown } };
+      }
+    };
+    const [momos, codes, payouts] = await Promise.all([
+      get('/v1/momos?country=SL'),
+      get('/v1/payment-codes?limit=1'),
+      get('/v1/payouts?limit=1'),
+    ]);
+    const list = Array.isArray(momos.body.result) ? (momos.body.result as Record<string, unknown>[]) : [];
+    return {
+      mode: this.live ? 'live' : 'test',
+      configuredProviders: this.config.providerIds,
+      providers: list.map((m) => ({ id: m.providerId ?? m.id, name: m.name })),
+      httpStatus: { providers: momos.status, paymentCodes: codes.status, payouts: payouts.status },
+    };
+  }
+
   async collect(req: CollectionRequest): Promise<{ providerRef: string; instruction?: string }> {
     const result = await this.post(
       '/v1/payment-codes',
@@ -195,7 +227,7 @@ export class MonimeRail implements MobileMoneyRail {
         amount: { currency: req.currency, value: req.amountMinor },
         duration: this.config.codeDuration,
         authorizedProviders: [this.config.providerIds[req.network]],
-        authorizedPhoneNumber: localNumber(req.phoneE164),
+        authorizedPhoneNumber: req.phoneE164,
         reference: req.reference,
         metadata: { reference: req.reference },
       },
@@ -216,7 +248,7 @@ export class MonimeRail implements MobileMoneyRail {
       destination: {
         type: 'momo',
         providerId: this.config.providerIds[req.network],
-        phoneNumber: localNumber(req.phoneE164),
+        phoneNumber: req.phoneE164,
       },
       metadata: { reference: req.reference },
     };

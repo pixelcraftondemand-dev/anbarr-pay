@@ -40,12 +40,12 @@ class FakeRail implements MobileMoneyRail {
   }
 }
 
-async function start() {
+async function start(opts: { isProd?: boolean } = {}) {
   const memDb = new MemoryAnbarrDatabase();
   const rail = new FakeRail();
   const { app, close } = await createServerApp({
     db: memDb.asAnbarrDatabase(),
-    isProd: false,
+    isProd: opts.isProd ?? false,
     attachVite: false,
     disableWorker: true,
     mobileMoneyRail: rail,
@@ -303,5 +303,49 @@ test('DealGuard checkout: a phone pays, the whole amount is held, released once;
     assert.equal((await api(`/api/v1/checkout/sessions/${plainId}/release`, {})).status, 409);
   } finally {
     await app.stop();
+  }
+});
+
+test('a payment notice that overtakes our own save is retried, not lost', async () => {
+  const app = await start();
+  try {
+    const early = await monime(app.baseUrl, 'payment_code.completed', 'pmc-1', { amount: { currency: 'SLE', value: 5000 } }, { eventId: 'wke-early' });
+    assert.equal(early.status, 503, 'Monime is asked to send it again');
+    const user = await register(app.baseUrl, 'buyer');
+    await fetch(`${app.baseUrl}/api/wallet/deposit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${user.token}`, 'Idempotency-Key': 'deposit-race-01' },
+      body: JSON.stringify({ amount: 50, channel: 'orange', phone: '076123456' }),
+    });
+    const again = await monime(app.baseUrl, 'payment_code.completed', 'pmc-1', { amount: { currency: 'SLE', value: 5000 } }, { eventId: 'wke-early' });
+    assert.equal(again.status, 200);
+    assert.equal((await balanceOf(app.memDb, user.userId)).balance, 50);
+  } finally {
+    await app.stop();
+  }
+});
+
+test('with a test rail on a production site, only named testers can move simulated money', async () => {
+  const before = process.env.MONIME_TEST_USERS;
+  delete process.env.MONIME_TEST_USERS;
+  const app = await start({ isProd: true });
+  const deposit = async (token: string, key: string) =>
+    (await fetch(`${app.baseUrl}/api/wallet/deposit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, 'Idempotency-Key': key },
+      body: JSON.stringify({ amount: 50, channel: 'orange', phone: '076123456' }),
+    })).status;
+  try {
+    const tester = await register(app.baseUrl, 'buyer');
+    const stranger = await register(app.baseUrl, 'buyer');
+    assert.equal(await deposit(tester.token, 'deposit-prod-01'), 503, 'nobody is named yet');
+    process.env.MONIME_TEST_USERS = (await app.memDb.getUserById(tester.userId))!.email;
+    assert.equal(await deposit(stranger.token, 'deposit-prod-02'), 503);
+    assert.equal(await deposit(tester.token, 'deposit-prod-03'), 202);
+    assert.equal(app.rail.collections.length, 1);
+  } finally {
+    await app.stop();
+    if (before === undefined) delete process.env.MONIME_TEST_USERS;
+    else process.env.MONIME_TEST_USERS = before;
   }
 });

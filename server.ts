@@ -2346,16 +2346,30 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
   // ==================== WALLET DEPOSIT (SANDBOX + VERIFIED INBOUND WEBHOOK) ====================
   // ==================== MOBILE MONEY (Monime: Orange Money & Afrimoney) ====================
+  let railConfigError: string | null = null;
   const railFromEnv = (): MobileMoneyRail | null => {
-    const config = monimeConfigFromEnv();
-    return config ? new MonimeRail(config) : null;
+    try {
+      const config = monimeConfigFromEnv();
+      return config ? new MonimeRail(config) : null;
+    } catch (err) {
+      // A half-finished Monime setup turns mobile money off; it must not take down the whole API.
+      railConfigError = err instanceof Error ? err.message : 'Monime is misconfigured.';
+      console.error('[monime] mobile money is off:', railConfigError);
+      return null;
+    }
   };
   const mobileMoneyRail = options.mobileMoneyRail === undefined ? railFromEnv() : options.mobileMoneyRail;
   const monimeWebhookSecret = process.env.MONIME_WEBHOOK_SECRET?.trim() || '';
+  // With a test token the money is simulated, so in production only these accounts may use it.
+  const monimeTestUsers = () => new Set(
+    (process.env.MONIME_TEST_USERS || '').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean),
+  );
   const mobileMoney = createMobileMoney({
     db,
     rail: mobileMoneyRail,
     reserveBps: RESERVE_BPS,
+    mayUse: (user) =>
+      !IS_PROD || Boolean(mobileMoneyRail?.live) || (Boolean(user?.email) && monimeTestUsers().has(user!.email.toLowerCase())),
     newId,
     recordSecurityEvent,
     checkOutflowLimits,
@@ -2426,7 +2440,15 @@ export async function createServerApp(options: AppServerOptions = {}) {
             ? [data.failureDetail?.code, data.failureDetail?.message].filter(Boolean).join(': ') || undefined
             : undefined,
         );
-        resolution = ours ? name.split('.')[1] : 'unknown_payout';
+        resolution = ours ? name.split('.')[1] : 'unknown_reference';
+      }
+      // The event can overtake our own save of the reference. Ask for a retry while it is fresh;
+      // after that it belongs to something else in the Space (a payment made outside Anbarr Pay).
+      const eventAge = Date.now() / 1000 - Number(event.timestamp);
+      if (resolution === 'unknown_reference' && eventAge < 15 * 60) {
+        await db.releaseRailWebhookEvent('monime', eventId);
+        res.status(503).json({ error: 'not_ready' });
+        return;
       }
       res.json({ status: 'accepted', resolution });
     } catch (err) {
@@ -2438,16 +2460,28 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
   // Resends payouts the rail never answered. Hosts without a long-running process call this
   // on a schedule with Authorization: Bearer $CRON_SECRET.
-  app.all('/api/internal/rail-sweep', asyncHandler(async (req, res) => {
+  const requireCronSecret = (req: Request, res: Response, next: NextFunction) => {
     const secret = process.env.CRON_SECRET?.trim() || '';
-    const given = String(req.get('authorization') || '');
-    const expected = `Bearer ${secret}`;
-    if (secret.length < 16 || given.length !== expected.length
-        || !crypto.timingSafeEqual(Buffer.from(given), Buffer.from(expected))) {
+    const given = Buffer.from(String(req.get('authorization') || ''));
+    const expected = Buffer.from(`Bearer ${secret}`);
+    if (secret.length < 16 || given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
       res.status(404).json({ error: 'Not found.' });
       return;
     }
+    next();
+  };
+  app.all('/api/internal/rail-sweep', requireCronSecret, asyncHandler(async (_req, res) => {
     res.json({ resent: await mobileMoney.sweepUnsentPayouts() });
+  }));
+  // Operator check of the Monime connection. Never returns the token, Space id or secret.
+  app.get('/api/internal/rail-status', requireCronSecret, asyncHandler(async (_req, res) => {
+    res.json({
+      connected: mobileMoney.available(),
+      configError: railConfigError,
+      webhookSecretSet: Boolean(monimeWebhookSecret),
+      testUsers: monimeTestUsers().size,
+      rail: (await mobileMoneyRail?.diagnose?.()) ?? null,
+    });
   }));
 
   app.post('/api/wallet/deposit', walletSensitiveLimiter, requireAuth, idemp('wallet:deposit'), asyncHandler(async (req, res) => {

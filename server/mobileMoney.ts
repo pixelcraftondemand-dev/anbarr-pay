@@ -33,6 +33,8 @@ export interface MobileMoneyDeps {
   db: AnbarrDatabase;
   rail: MobileMoneyRail | null;
   reserveBps: number;
+  /** False while the rail only simulates money and this account is not a named tester. */
+  mayUse?: (user: StoredUser | null | undefined) => boolean;
   newId: (prefix: string) => string;
   recordSecurityEvent: (
     userId: string,
@@ -105,8 +107,8 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
   const { db } = deps;
   const now = () => new Date().toISOString();
 
-  function requireRail(network: Network): MobileMoneyRail {
-    if (!deps.rail) {
+  function requireRail(network: Network, user: StoredUser | null | undefined): MobileMoneyRail {
+    if (!deps.rail || (deps.mayUse && !deps.mayUse(user))) {
       throw new MobileMoneyError('Mobile money is not connected yet. Please try again later.', 503);
     }
     if (!deps.rail.networks().includes(network)) {
@@ -127,7 +129,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
   async function startDeposit(user: StoredUser, input: { channel?: unknown; phone: unknown; amount: number; idempotencyKey: string }) {
     const phone = sierraLeonePhone(input.phone);
     const network = networkFor(input.channel, phone);
-    const rail = requireRail(network);
+    const rail = requireRail(network, user);
     const replay = await db.getRailMovementByKey('deposit', user.id, input.idempotencyKey);
     if (replay) return replay;
     const cap = deps.checkBalanceCap(user, input.amount);
@@ -172,7 +174,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
   }) {
     const phone = sierraLeonePhone(input.phone);
     const network = networkFor(input.channel, phone);
-    requireRail(network);
+    requireRail(network, user);
     const replay = await db.getRailMovementByKey('withdrawal', user.id, input.idempotencyKey);
     if (replay) return replay;
 
@@ -322,7 +324,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
   }) {
     const phone = sierraLeonePhone(input.phone);
     const network = networkFor(input.channel, phone);
-    const rail = requireRail(network);
+    const rail = requireRail(network, await db.getUserById(merchantId));
     const session = await db.getCheckoutSessionById(sessionId);
     if (!session || session.merchantId !== merchantId) throw new MobileMoneyError('Checkout session not found.', 404);
     const key = `${sessionId}:${input.idempotencyKey}`;

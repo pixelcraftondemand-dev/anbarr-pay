@@ -9,13 +9,38 @@ import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from 'jose';
  * whose jwks-rsa dependency require()s an ES module and crashes Vercel functions on load.
  */
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { projectId: PROJECT_ID } = JSON.parse(
+const { projectId: PROJECT_ID, apiKey: API_KEY } = JSON.parse(
   fs.readFileSync(path.resolve(here, '../../firebase-applet-config.json'), 'utf8'),
-) as { projectId: string };
+) as { projectId: string; apiKey: string };
 
 const googleKeys = createRemoteJWKSet(
   new URL('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com'),
 );
+
+let allowedDomains: { list: string[]; checkedAt: number } | null = null;
+
+/**
+ * Google refuses sign-in on sites missing from this Firebase project's "Authorised domains".
+ * The list is public and cached for ten minutes, so adding the domain needs no new deploy.
+ */
+export async function googleSignInAllowedOn(host: string): Promise<boolean> {
+  if (!host) return false;
+  if (!allowedDomains || Date.now() - allowedDomains.checkedAt > 10 * 60 * 1000) {
+    let list = allowedDomains?.list ?? [];
+    try {
+      const res = await fetch(`https://identitytoolkit.googleapis.com/v1/projects?key=${API_KEY}`, {
+        signal: AbortSignal.timeout(2500),
+      });
+      const body = (await res.json()) as { authorizedDomains?: string[] };
+      if (res.ok && Array.isArray(body.authorizedDomains)) list = body.authorizedDomains;
+    } catch {
+      // Keep the last known answer; the button stays hidden until Google can be asked.
+    }
+    allowedDomains = { list, checkedAt: Date.now() };
+  }
+  // Firebase accepts a listed domain and its subdomains.
+  return allowedDomains.list.some((d) => host === d || host.endsWith('.' + d));
+}
 
 export interface FirebaseIdentity {
   uid: string;

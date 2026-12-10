@@ -41,6 +41,8 @@ export const LockScreen: React.FC<LockScreenProps> = ({
 }) => {
   const [fadingOut, setFadingOut] = useState(false);
   const [resetToken, setResetToken] = useState<string | null>(null);
+  const [accountPassword, setAccountPassword] = useState('');
+  const [codeChannels, setCodeChannels] = useState({ email: false, phone: false });
   const [flowModeOverride, setFlowModeOverride] = useState<LockFlowMode | null>(null);
 
   // Preview biometric confirmation overlay (used only if iframe policy blocks native WebAuthn)
@@ -92,7 +94,21 @@ export const LockScreen: React.FC<LockScreenProps> = ({
       }, APP_LOCK_CONFIG.unlockFadeOutMs);
     },
     onRequireFullLogin,
+    accountPassword,
   });
+
+  useEffect(() => {
+    if (!forgotOpen) return;
+    api
+      .authOptions()
+      .then((res) => {
+        setCodeChannels(res.codes);
+        if (!res.codes.email && res.codes.phone) setOtpChannel('phone');
+      })
+      .catch(() => {
+        // Without an answer the password form still works.
+      });
+  }, [forgotOpen]);
 
   // Physical keyboard support (disabled when Forgot PIN dialog or preview prompt is open)
   useEffect(() => {
@@ -155,6 +171,25 @@ export const LockScreen: React.FC<LockScreenProps> = ({
       setSandboxOtpNotice(res.sandboxCode ? `Preview verification code: ${res.sandboxCode}` : null);
     } catch (err) {
       setForgotError(err instanceof Error ? err.message : 'Unable to send verification code.');
+    } finally {
+      setForgotBusy(false);
+    }
+  };
+
+  // No code can be sent here: the account password alone proves the owner.
+  const handlePasswordReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setForgotError(null);
+    setForgotBusy(true);
+    try {
+      const res = await api.login({ identifier: user.handle, password: passwordInput });
+      setAuthToken(res.token);
+      setAccountPassword(passwordInput);
+      setFlowModeOverride('setup-create');
+      setForgotOpen(false);
+      setPasswordInput('');
+    } catch (err) {
+      setForgotError(err instanceof Error ? err.message : 'That password did not work.');
     } finally {
       setForgotBusy(false);
     }
@@ -313,7 +348,9 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                   Verify your identity
                 </h2>
                 <p className="text-[13px] text-[#525E70] dark:text-[#94A3B8] mt-0.5">
-                  Confirm a one-time code and your password to set a new PIN.
+                  {codeChannels.email || codeChannels.phone
+                    ? 'Confirm a one-time code and your password to set a new PIN.'
+                    : 'Enter your account password to set a new PIN.'}
                 </p>
               </div>
               <button
@@ -345,7 +382,41 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               </p>
             )}
 
-            {!otpSent ? (
+            {!codeChannels.email && !codeChannels.phone ? (
+              <form onSubmit={handlePasswordReset} className="space-y-4">
+                <div>
+                  <label
+                    htmlFor="forgot-pin-password"
+                    className="block text-[13px] font-medium text-[#0B0F14] dark:text-[#F8FAFC] mb-1.5"
+                  >
+                    Account password
+                  </label>
+                  <input
+                    id="forgot-pin-password"
+                    type="password"
+                    autoComplete="current-password"
+                    required
+                    value={passwordInput}
+                    onChange={(e) => setPasswordInput(e.target.value)}
+                    className="w-full min-h-[48px] px-4 rounded-xl bg-[#F2F4F7] dark:bg-[#0B0F14] text-[#0B0F14] dark:text-[#F8FAFC] text-[16px] focus:outline-2 focus:outline-[#2B3FE0]"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={forgotBusy}
+                  className="w-full min-h-[48px] rounded-full bg-[#2B3FE0] dark:bg-[#5E7BFF] text-white text-[14px] font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {forgotBusy ? 'Checking...' : 'Set a new PIN'}
+                </button>
+                <button
+                  type="button"
+                  onClick={onRequireFullLogin}
+                  className="w-full min-h-[44px] text-[13px] font-medium text-[#525E70] dark:text-[#94A3B8] cursor-pointer"
+                >
+                  Sign out and use another account
+                </button>
+              </form>
+            ) : !otpSent ? (
               <div className="space-y-4">
                 <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[#F2F4F7] dark:bg-[#0B0F14]">
                   <button
@@ -361,7 +432,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                   </button>
                   <button
                     type="button"
-                    disabled={!user.phone}
+                    disabled={!user.phone || !codeChannels.phone}
                     onClick={() => setOtpChannel('phone')}
                     className={`min-h-[44px] rounded-lg text-[13px] font-medium cursor-pointer disabled:opacity-40 ${
                       otpChannel === 'phone'

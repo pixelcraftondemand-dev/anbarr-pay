@@ -7,6 +7,31 @@ export interface OtpDispatchResult {
   sandboxCode?: string;
 }
 
+/** Which one-time codes this deployment can really deliver. */
+export function otpChannels(isProd: boolean): { email: boolean; phone: boolean } {
+  if (process.env.OTP_DELIVERY_WEBHOOK_URL?.trim()) return { email: true, phone: true };
+  const resend = Boolean(process.env.RESEND_API_KEY?.trim() && process.env.OTP_FROM_EMAIL?.trim());
+  return { email: resend || !isProd, phone: !isProd };
+}
+
+async function sendCodeByResend(destination: string, code: string) {
+  const res = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${process.env.RESEND_API_KEY!.trim()}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      from: process.env.OTP_FROM_EMAIL!.trim(),
+      to: [destination],
+      subject: `${code} is your Anbarr Pay code`,
+      text: `Your Anbarr Pay code is ${code}. It works for 10 minutes.\n\nNobody from Anbarr Pay will ever ask you for it. If you did not request it, ignore this email.`,
+    }),
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) throw new Error(`Resend returned HTTP ${res.status}`);
+}
+
 export async function dispatchPinResetOtp(params: {
   channel: 'email' | 'phone';
   destination: string;
@@ -45,10 +70,23 @@ export async function dispatchPinResetOtp(params: {
     }
   }
 
+  if (params.channel === 'email' && process.env.RESEND_API_KEY?.trim() && process.env.OTP_FROM_EMAIL?.trim()) {
+    try {
+      await sendCodeByResend(params.destination, params.code);
+      return { ok: true, deliveredVia: 'provider' };
+    } catch (err) {
+      console.error('[otp] email delivery failed:', err instanceof Error ? err.message : err);
+      return { ok: false, error: 'We could not send the email. Try again in a minute.' };
+    }
+  }
+
   if (params.isProd) {
     return {
       ok: false,
-      error: 'OTP delivery provider is not configured for production. Contact support.',
+      error:
+        params.channel === 'email'
+          ? 'Email codes are not switched on yet.'
+          : 'Text message codes are not switched on yet.',
     };
   }
 

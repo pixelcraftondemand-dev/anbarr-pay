@@ -62,6 +62,21 @@ export const api = {
     });
   },
 
+  authOptions() {
+    return request<{
+      codes: { email: boolean; phone: boolean };
+      google: boolean;
+      mobileMoney: boolean;
+    }>('/api/auth/options');
+  },
+
+  resetPassword(payload: { contact: string; code: string; password: string }) {
+    return request<{ token: string; snapshot: WorkspaceSnapshot }>('/api/auth/password-reset', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   startAuthOtp(contact: string) {
     return request<{
       ok: boolean;
@@ -158,7 +173,7 @@ export const api = {
   },
 
   setPin(payload: { pin: string; currentPin?: string; password?: string; resetToken?: string }) {
-    return request<{ snapshot: WorkspaceSnapshot }>('/api/auth/pin', {
+    return request<{ snapshot: WorkspaceSnapshot; token?: string }>('/api/auth/pin', {
       method: 'POST',
       body: JSON.stringify(payload),
     });

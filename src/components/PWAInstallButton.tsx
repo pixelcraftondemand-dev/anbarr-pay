@@ -16,7 +16,9 @@ export const PWAInstallButton: React.FC = () => {
         onClick={install}
         className="inline-flex items-center gap-1.5 h-9 px-3 rounded-full bg-primary-soft text-primary hover:opacity-90 text-xs font-semibold transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
       >
-        <span className="material-symbols-outlined text-[16px]">download</span>
+        <svg aria-hidden="true" viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M12 4v11M7 11l5 5 5-5M5 20h14" />
+        </svg>
         <span>Install App</span>
       </button>
     );

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { db } from './index.ts';
-import { users } from './schema.ts';
+import { sessions, users } from './schema.ts';
 
 function deriveHandleCandidate(email: string, name?: string): string {
   const baseSource = (email.split('@')[0] || name || 'anbarr_user').toLowerCase();
@@ -28,9 +28,21 @@ export async function getOrCreateFirebaseUser(params: {
       .limit(1);
 
     if (existingByEmail && !existingByEmail.uid) {
+      // Sign-up does not prove the email, so whoever opened this account may not be its owner.
+      // Google has just proved it: drop every credential and session set before that.
+      const linkSalt = crypto.randomBytes(16).toString('hex');
+      await db.delete(sessions).where(eq(sessions.userId, existingByEmail.id));
       const [linked] = await db
         .update(users)
-        .set({ uid: params.uid })
+        .set({
+          uid: params.uid,
+          passwordHash: crypto.scryptSync(crypto.randomBytes(32).toString('hex'), linkSalt, 64).toString('hex'),
+          passwordSalt: linkSalt,
+          pinHash: null,
+          pinSalt: null,
+          biometricPreviewEnabled: false,
+          biometricCredentialsJson: '[]',
+        })
         .where(eq(users.id, existingByEmail.id))
         .returning();
       return linked;

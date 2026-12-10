@@ -5,7 +5,7 @@ import test from 'node:test';
 import express from 'express';
 import { createServerApp } from '../server';
 import { createIdempotencyMiddleware } from '../server/idempotency';
-import { MemoryAnbarrDatabase } from './helpers/memoryStore';
+import { MemoryAnbarrDatabase, testPhone } from './helpers/memoryStore';
 
 async function startTestServer(memDb = new MemoryAnbarrDatabase()) {
   const { app, close } = await createServerApp({
@@ -48,7 +48,7 @@ async function registerUserWithFunds(
       name: `User ${handle}`,
       handle,
       email: `${handle}@example.com`,
-      phone: '+23276111222',
+      phone: testPhone(handle),
       role: 'merchant',
       password: 'StrongPassword123!',
     }),

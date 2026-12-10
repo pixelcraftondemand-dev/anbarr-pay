@@ -3,7 +3,7 @@ import { Navbar } from './components/Navbar';
 import { BottomNav } from './components/BottomNav';
 import { Footer } from './components/Footer';
 import { OfflineIndicator } from './components/OfflineIndicator';
-import { LockScreen, LockScreenUser } from './components/lock/LockScreen';
+import { LockScreen } from './components/lock/LockScreen';
 import { AuthEntryScreen } from './components/screens/AuthEntryScreen';
 import {
   APP_LOCK_CONFIG,
@@ -12,6 +12,7 @@ import {
 } from './config/appLockConfig';
 import { api, setAuthToken } from './lib/api';
 import {
+  clearLockoutState,
   clearRememberedProfile,
   loadBackgroundLockSetting,
   loadRememberedProfile,
@@ -63,7 +64,6 @@ export default function App() {
   const [rememberedProfile, setRememberedProfile] = useState<RememberedUserProfile | null>(() =>
     loadRememberedProfile(),
   );
-  const [pendingPinUser, setPendingPinUser] = useState<LockScreenUser | null>(null);
   const [isLocked, setIsLocked] = useState(false);
   const [securityOnboardingActive, setSecurityOnboardingActive] = useState(false);
   const [backgroundLockOption, setBackgroundLockOption] = useState<BackgroundLockOption>(() =>
@@ -112,27 +112,6 @@ export default function App() {
       setCurrentScreen('services');
     }
   }, []);
-
-  useEffect(() => {
-    if (snapshot || rememberedProfile) return;
-    try {
-      const legacyId = localStorage.getItem('anbarr_last_identifier')?.trim();
-      if (!legacyId) return;
-      api
-        .getUnlockProfile(legacyId)
-        .then((res) => {
-          if (res.found && res.profile) {
-            setRememberedProfile(res.profile);
-            saveRememberedProfile(res.profile);
-          }
-        })
-        .catch(() => {
-          // ignore network errors on boot
-        });
-    } catch {
-      // ignore storage errors
-    }
-  }, [snapshot, rememberedProfile]);
 
   const syncRememberedUser = (snap: WorkspaceSnapshot) => {
     if (!snap.user.hasPin) return;
@@ -229,8 +208,9 @@ export default function App() {
   };
 
   const handleAuthSuccess = (nextSnapshot: WorkspaceSnapshot) => {
+    // Full sign-in proves the owner, so old wrong-PIN counts must not lock them out again.
+    clearLockoutState(nextSnapshot.user.id);
     setSnapshot(nextSnapshot);
-    setPendingPinUser(null);
     setIsLocked(false);
     if (!nextSnapshot.user.hasPin) {
       setSecurityOnboardingActive(true);
@@ -246,7 +226,6 @@ export default function App() {
       setSnapshot(nextSnapshot);
       syncRememberedUser(nextSnapshot);
     }
-    setPendingPinUser(null);
     setIsLocked(false);
     setIsBackgroundHidden(false);
   };
@@ -254,7 +233,6 @@ export default function App() {
   const handleSecurityComplete = (nextSnapshot: WorkspaceSnapshot) => {
     setSnapshot(nextSnapshot);
     syncRememberedUser(nextSnapshot);
-    setPendingPinUser(null);
     setSecurityOnboardingActive(false);
     setIsLocked(false);
     showToast('PIN saved');
@@ -279,7 +257,6 @@ export default function App() {
     setAuthToken(null);
     clearRememberedProfile();
     setRememberedProfile(null);
-    setPendingPinUser(null);
     setSnapshot(null);
     setIsLocked(false);
     setSecurityOnboardingActive(false);
@@ -319,11 +296,10 @@ export default function App() {
     );
   }
 
-  if (!snapshot && (rememberedProfile || pendingPinUser)) {
-    const lockTarget = rememberedProfile ?? pendingPinUser!;
+  if (!snapshot && rememberedProfile) {
     return (
       <LockScreen
-        user={lockTarget}
+        user={rememberedProfile}
         initialMode="unlock"
         hasActiveSession={false}
         onUnlockSuccess={handleUnlockSuccess}
@@ -341,17 +317,7 @@ export default function App() {
           theme={theme}
           onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
           pendingPayCode={pendingPayCode}
-          lockedUser={null}
-          onboardingUser={null}
           onAuthSuccess={handleAuthSuccess}
-          onUnlockSuccess={handleUnlockSuccess}
-          onSecurityComplete={handleSecurityComplete}
-          onSwitchAccount={handleLogout}
-          onStartPinUnlock={(profile) => {
-            setRememberedProfile(profile);
-            saveRememberedProfile(profile);
-            setPendingPinUser(profile);
-          }}
         />
       </div>
     );

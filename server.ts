@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { MonimeRail, monimeConfigFromEnv, verifyMonimeSignature, type MobileMoneyRail } from './server/monime.ts';
-import { createMobileMoney, MobileMoneyError, publicMovement } from './server/mobileMoney.ts';
+import { accountPhone, createMobileMoney, MobileMoneyError, publicMovement } from './server/mobileMoney.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,6 +37,7 @@ import {
   dispatchPinResetOtp,
   generateUtilityToken,
   generateVirtualCardPanDetails,
+  otpChannels,
 } from './server/rails.ts';
 import {
   createRateLimiter,
@@ -55,7 +56,7 @@ import {
   verifyWebhookSignatureHeader,
 } from './server/security.ts';
 import { getOrCreateFirebaseUser } from './src/db/users.ts';
-import { verifyFirebaseIdToken } from './src/lib/firebaseToken.ts';
+import { googleSignInAllowedOn, verifyFirebaseIdToken } from './src/lib/firebaseToken.ts';
 
 const asyncHandler =
   (fn: (req: Request, res: Response, next: NextFunction) => Promise<void> | void) =>
@@ -1304,11 +1305,27 @@ export async function createServerApp(options: AppServerOptions = {}) {
     res.json({ ok: true });
   });
 
+  // What the login page may offer here, so it never shows a button that cannot work.
+  app.get('/api/auth/options', asyncHandler(async (req, res) => {
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    res.json({
+      codes: otpChannels(IS_PROD),
+      google: await googleSignInAllowedOn(host.replace(/:\d+$/, '')),
+      mobileMoney: Boolean(mobileMoneyRail?.live),
+    });
+  }));
+
   app.post('/api/auth/register', registerLimiter, asyncHandler(async (req, res) => {
+    // Once email codes can be delivered, a live account needs a proven email address.
+    if (IS_PROD && otpChannels(IS_PROD).email) {
+      res.status(403).json({ error: 'Confirm your email with a code to create an account. Refresh the page and try again.' });
+      return;
+    }
     const name = sanitizeText(req.body?.name, 80);
     const handle = normalizeHandle(req.body?.handle);
     const email = sanitizeText(req.body?.email, 120).toLowerCase();
-    const phone = sanitizeText(req.body?.phone, 32);
+    const rawPhone = sanitizeText(req.body?.phone, 32);
+    const phone = rawPhone ? accountPhone(rawPhone) : '';
     const role = req.body?.role === 'merchant' ? 'merchant' : 'buyer';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
@@ -1326,6 +1343,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
     if (password.length < 8) {
       res.status(400).json({ error: 'Password must be at least 8 characters.' });
+      return;
+    }
+    if (phone === null) {
+      res.status(400).json({ error: 'Enter a valid phone number, e.g. 076 123456.' });
+      return;
+    }
+    if (phone && (await db.getUserByPhone(phone))) {
+      res.status(409).json({ error: 'An account with this phone number already exists. Sign in instead.' });
       return;
     }
 
@@ -1384,9 +1409,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
       };
     }
     if (!/^[+\d\s().-]{7,24}$/.test(clean)) return null;
-    const digits = clean.replace(/\D/g, '');
-    if (digits.length < 7 || digits.length > 15) return null;
-    const normalized = `+${digits}`;
+    const normalized = accountPhone(clean);
+    if (!normalized) return null;
     return {
       channel: 'phone',
       normalized,
@@ -1444,12 +1468,13 @@ export async function createServerApp(options: AppServerOptions = {}) {
     });
   }));
 
-  app.post('/api/auth/otp/verify', otpVerifyLimiter, asyncHandler(async (req, res) => {
+  /** Checks the emailed or texted code and uses it up. Answers the request itself when it is wrong. */
+  async function consumeContactCode(req: Request, res: Response) {
     const contact = parseAuthContact(req.body?.contact);
     const code = sanitizeText(req.body?.code, 12);
     if (!contact || !/^\d{6}$/.test(code)) {
       res.status(400).json({ error: 'Enter the 6-digit verification code.' });
-      return;
+      return null;
     }
 
     const otpKey = `ONB:${contact.channel}:${contact.normalized}`;
@@ -1457,20 +1482,51 @@ export async function createServerApp(options: AppServerOptions = {}) {
     if (!record || Date.now() > Number(record.expires_at)) {
       await db.deletePinResetOtp(otpKey);
       res.status(400).json({ error: 'Verification code expired. Request a new code.' });
-      return;
+      return null;
     }
     if (Number(record.attempts) >= 5) {
       await db.deletePinResetOtp(otpKey);
       res.status(429).json({ error: 'Too many invalid codes. Request a new code.' });
-      return;
+      return null;
     }
     if (!verifyPassword(code, record.otp_salt, record.otp_hash)) {
       await db.incrementPinResetOtpAttempts(otpKey);
       res.status(401).json({ error: 'Incorrect verification code. Try again.' });
+      return null;
+    }
+    await db.deletePinResetOtp(otpKey);
+    return contact;
+  }
+
+  app.post('/api/auth/password-reset', otpVerifyLimiter, asyncHandler(async (req, res) => {
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (password.length < 8) {
+      res.status(400).json({ error: 'Password must be at least 8 characters.' });
+      return;
+    }
+    const contact = await consumeContactCode(req, res);
+    if (!contact) return;
+
+    const found =
+      contact.channel === 'email'
+        ? await db.getUserByEmailExact(contact.normalized)
+        : await db.getUserByPhone(contact.normalized);
+    if (!found) {
+      res.status(404).json({ error: `No Anbarr Pay account uses that ${contact.channel}. Create one instead.` });
       return;
     }
 
-    await db.deletePinResetOtp(otpKey);
+    const salt = crypto.randomBytes(16).toString('hex');
+    await db.resetUserCredentials(found.id, hashPassword(password, salt), salt);
+    await db.revokeAllUserSessions(found.id);
+    await recordSecurityEvent(found.id, 'login_success', 'password', 'success', 'Password reset with a one-time code');
+    const token = await createSession(found.id);
+    res.json({ token, snapshot: await buildSnapshot((await db.getUserById(found.id))!) });
+  }));
+
+  app.post('/api/auth/otp/verify', otpVerifyLimiter, asyncHandler(async (req, res) => {
+    const contact = await consumeContactCode(req, res);
+    if (!contact) return;
 
     const existingUser =
       contact.channel === 'email'
@@ -1558,8 +1614,13 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const role = req.body?.role === 'merchant' ? 'merchant' : 'buyer';
     const optionalPassword = typeof req.body?.password === 'string' ? req.body.password : '';
     const rawEmail = sanitizeText(req.body?.email, 120).toLowerCase();
-    const rawPhone = sanitizeText(req.body?.phone, 32);
+    const suppliedPhone = sanitizeText(req.body?.phone, 32);
+    const rawPhone = suppliedPhone ? accountPhone(suppliedPhone) : '';
 
+    if (rawPhone === null) {
+      res.status(400).json({ error: 'Enter a valid phone number, e.g. 076 123456.' });
+      return;
+    }
     if (!signupToken) {
       res.status(401).json({ error: 'Verify your phone or email code before creating your wallet.' });
       return;
@@ -1607,7 +1668,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
           );
         }
 
-        if (verified.channel === 'phone') {
+        if (finalPhone) {
           const existingPhone = await db.getUserByPhone(finalPhone);
           if (existingPhone) {
             throw new Error('CONFLICT:An account with this phone number already exists.');
@@ -1662,16 +1723,18 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     if (!identifier || !password) {
-      res.status(400).json({ error: 'Email or @handle and password are required.' });
+      res.status(400).json({ error: 'Enter your phone, email or @handle, and your password.' });
       return;
     }
 
-    const user = await db.getUserByEmailOrHandle(identifier);
+    const loginPhone = /[a-z@]/.test(identifier) ? null : accountPhone(identifier);
+    const user =
+      (await db.getUserByEmailOrHandle(identifier)) ?? (loginPhone ? await db.getUserByPhone(loginPhone) : null);
     if (!user || !verifyPassword(password, user.passwordSalt, user.passwordHash)) {
       if (user) {
         await recordSecurityEvent(user.id, 'login_failed', 'password', 'failure', 'Invalid password sign-in attempt');
       }
-      res.status(401).json({ error: 'Invalid credentials.' });
+      res.status(401).json({ error: 'Those details do not match an account. Check them and try again.' });
       return;
     }
 
@@ -2306,6 +2369,11 @@ export async function createServerApp(options: AppServerOptions = {}) {
     });
     if (validation.ok === false) {
       res.status(400).json({ error: validation.error });
+      return;
+    }
+    const phoneOwner = await db.getUserByPhone(validation.phone);
+    if (phoneOwner && phoneOwner.id !== user.id) {
+      res.status(409).json({ error: 'That phone number is already on another Anbarr Pay account.' });
       return;
     }
     user.phone = validation.phone;

@@ -35,6 +35,8 @@ interface UseAppLockOptions {
   initialMode: LockFlowMode;
   pinLength?: PinLength;
   resetToken?: string | null;
+  /** Account password, already checked, that authorises replacing a forgotten PIN. */
+  accountPassword?: string;
   onUnlockSuccess: (snapshot?: WorkspaceSnapshot) => void;
   onSetupSuccess: (snapshot: WorkspaceSnapshot) => void;
   onRequireFullLogin: () => void;
@@ -65,6 +67,7 @@ export function useAppLock({
   initialMode,
   pinLength = APP_LOCK_CONFIG.pinLength,
   resetToken = null,
+  accountPassword = '',
   onUnlockSuccess,
   onSetupSuccess,
   onRequireFullLogin,
@@ -95,8 +98,11 @@ export function useAppLock({
     persistedLockout.lockoutUntil && persistedLockout.lockoutUntil > nowMs
       ? Math.ceil((persistedLockout.lockoutUntil - nowMs) / 1000)
       : 0;
-  const isLockedOut = lockoutRemainingSeconds > 0;
-  const requiresFullLogin = persistedLockout.totalFailures >= APP_LOCK_CONFIG.maxTotalFailures;
+  // Wrong-PIN limits guard the old PIN; they must not block choosing a new one after a reset.
+  const checksExistingPin = mode === 'unlock' || mode === 'change-current';
+  const isLockedOut = checksExistingPin && lockoutRemainingSeconds > 0;
+  const requiresFullLogin =
+    checksExistingPin && persistedLockout.totalFailures >= APP_LOCK_CONFIG.maxTotalFailures;
 
   // Sync initialMode when parent switches between unlock and setup-create (e.g., after OTP reset)
   useEffect(() => {
@@ -366,7 +372,10 @@ export function useAppLock({
             pin: completedPin,
             currentPin: mode === 'change-confirm' ? verifiedCurrentPin : undefined,
             resetToken: resetToken || undefined,
+            password: accountPassword || undefined,
           });
+          // A code-based reset ends the old session and answers with a new one.
+          if (res.token) setAuthToken(res.token);
           const digest = await hashPinDigest(completedPin);
           saveUserPinDigest(userId, digest);
           clearLockoutState(userId);
@@ -465,6 +474,7 @@ export function useAppLock({
       firstPinDraft,
       verifiedCurrentPin,
       resetToken,
+      accountPassword,
       userId,
       userHandle,
       hasActiveSession,

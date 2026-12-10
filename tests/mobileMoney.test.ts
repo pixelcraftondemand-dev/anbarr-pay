@@ -70,6 +70,7 @@ let counter = 0;
 async function register(baseUrl: string, role: 'buyer' | 'merchant') {
   counter += 1;
   const handle = `mm${role}${counter}${Date.now() % 10000}`;
+  const phone = `+23276${String(counter).padStart(6, '0')}`;
   const res = await fetch(`${baseUrl}/api/auth/register`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -77,7 +78,7 @@ async function register(baseUrl: string, role: 'buyer' | 'merchant') {
       name: `User ${handle}`,
       handle,
       email: `${handle}@example.com`,
-      phone: '+23276100100',
+      phone,
       role,
       password: 'StrongPassword123!',
     }),
@@ -87,7 +88,7 @@ async function register(baseUrl: string, role: 'buyer' | 'merchant') {
   await fetch(`${baseUrl}/api/me/kyc`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${body.token}` },
-    body: JSON.stringify({ phone: '+23276100100', idReference: `NIN-${handle.toUpperCase().slice(0, 8)}-001` }),
+    body: JSON.stringify({ phone, idReference: `NIN-${handle.toUpperCase().slice(0, 8)}-001` }),
   });
   return { token: body.token, userId: body.snapshot.user.id, handle };
 }

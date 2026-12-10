@@ -322,6 +322,23 @@ export class MemoryAnbarrDatabase {
     this.users.set(user.id, updated);
   }
 
+  public async resetUserCredentials(userId: string, passwordHash: string, passwordSalt: string): Promise<void> {
+    const u = this.users.get(userId);
+    if (!u) return;
+    Object.assign(u, {
+      passwordHash,
+      passwordSalt,
+      pinHash: undefined,
+      pinSalt: undefined,
+      failedPinAttempts: 0,
+      totalFailedPinAttempts: 0,
+      pinLockedUntil: undefined,
+      pinLockoutTier: 0,
+      biometricPreviewEnabled: false,
+      biometricCredentials: [],
+    });
+  }
+
   public async getUserDailyOutflow(userId: string): Promise<number> {
     const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
     let total = 0;
@@ -967,4 +984,9 @@ export class MemoryAnbarrDatabase {
       this.idempotency.delete(cacheKey);
     }
   }
+}
+
+/** A phone number of its own for each test user: one number belongs to one account. */
+export function testPhone(handle: string): string {
+  return `+23276${String(parseInt(hashSha256(handle).slice(0, 8), 16) % 1_000_000).padStart(6, '0')}`;
 }

@@ -10,8 +10,8 @@ interface AuthGateProps {
 
 export const AuthGate: React.FC<AuthGateProps> = ({
   onSuccess,
-  title = 'Access your Anbarr Pay wallet',
-  subtitle = 'Open a personal or business wallet to hold SLE, send instant transfers, issue virtual cards, and pay bills.',
+  title = 'Sign in to Anbarr Pay',
+  subtitle = 'Use your wallet to pay, or create one now.',
 }) => {
   return (
     <div className="max-w-lg mx-auto bg-surface-card border border-border rounded-3xl p-6 sm:p-8 shadow-xs space-y-6">
@@ -20,7 +20,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         <p className="text-sm text-ink-muted mt-1.5 leading-relaxed">{subtitle}</p>
       </div>
 
-      <FintechAuthFlow compact showGoogleButton={false} onSuccess={onSuccess} />
+      <FintechAuthFlow onSuccess={onSuccess} />
     </div>
   );
 };

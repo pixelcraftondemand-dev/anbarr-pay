@@ -852,6 +852,29 @@ export class AnbarrDatabase {
     }
   }
 
+  /** A new password also clears the PIN and biometrics: whoever set them may not be the owner. */
+  public async resetUserCredentials(userId: string, passwordHash: string, passwordSalt: string): Promise<void> {
+    try {
+      await this.conn
+        .update(users)
+        .set({
+          passwordHash,
+          passwordSalt,
+          pinHash: null,
+          pinSalt: null,
+          failedPinAttempts: 0,
+          totalFailedPinAttempts: 0,
+          pinLockedUntil: null,
+          pinLockoutTier: 0,
+          biometricPreviewEnabled: false,
+          biometricCredentialsJson: '[]',
+        })
+        .where(eq(users.id, userId));
+    } catch (err) {
+      this.wrapDbError('resetUserCredentials', err);
+    }
+  }
+
   public async getUserDailyOutflow(userId: string): Promise<number> {
     try {
       const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();

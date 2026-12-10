@@ -3,7 +3,7 @@ import http from 'node:http';
 import test from 'node:test';
 import { createServerApp } from '../server';
 import type { StoredUser } from '../server/db';
-import { MemoryAnbarrDatabase } from './helpers/memoryStore';
+import { MemoryAnbarrDatabase, testPhone } from './helpers/memoryStore';
 
 async function startTestApp() {
   const memDb = new MemoryAnbarrDatabase();
@@ -45,7 +45,7 @@ async function registerVerifiedUser(
       name: `User ${handle}`,
       handle,
       email,
-      phone: '+23276100100',
+      phone: testPhone(handle),
       role: 'buyer',
       password: 'StrongPassword123!',
     }),
@@ -72,7 +72,7 @@ async function registerVerifiedUser(
       Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify({
-      phone: '+23276100100',
+      phone: testPhone(handle),
       idReference: `NIN-${handle.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 8)}-001`,
     }),
   });

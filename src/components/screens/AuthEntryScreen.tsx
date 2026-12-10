@@ -1,21 +1,8 @@
-import React, { useEffect, useState } from 'react';
-import { api } from '../../lib/api';
-import {
-  detectDeviceLabel,
-  enrollDeviceBiometric,
-  isPlatformBiometricsSupported,
-} from '../../lib/webauthn';
-import { UserProfile, WorkspaceSnapshot } from '../../types';
+import React, { useState } from 'react';
+import { useAuthOptions } from '../../hooks/useAuthOptions';
+import { WorkspaceSnapshot } from '../../types';
 import { FintechAuthFlow } from '../FintechAuthFlow';
-import { PinPad } from '../PinPad';
 import { PWAInstallButton } from '../PWAInstallButton';
-import {
-  SecurityChallengeContext,
-  SecurityChallengeModal,
-} from '../SecurityChallengeModal';
-import { APP_LOCK_CONFIG } from '../../config/appLockConfig';
-import { getDailyWisdom, getLocalDateKey } from '../../lib/dailyWisdom';
-import { validatePinStrength } from '../../lib/pinCrypto';
 
 const LAST_HANDLE_STORAGE_KEY = 'anbarr_last_identifier';
 
@@ -23,585 +10,165 @@ interface AuthEntryScreenProps {
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
   pendingPayCode: string | null;
-  lockedUser: UserProfile | null;
-  onboardingUser: UserProfile | null;
   onAuthSuccess: (snapshot: WorkspaceSnapshot) => void;
-  onUnlockSuccess: (snapshot: WorkspaceSnapshot) => void;
-  onSecurityComplete: (snapshot: WorkspaceSnapshot) => void;
-  onSwitchAccount: () => void;
-  onStartPinUnlock?: (profile: {
-    id: string;
-    name: string;
-    handle: string;
-    phone?: string;
-    biometricsEnabled: boolean;
-  }) => void;
 }
 
-function getInitials(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return 'AP';
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
-}
+const leones = (amount: number) =>
+  `Le ${amount.toLocaleString('en-US', {
+    minimumFractionDigits: Number.isInteger(amount) ? 0 : 2,
+    maximumFractionDigits: 2,
+  })}`;
 
-function checkPinStrengthClient(pin: string): string | null {
-  return validatePinStrength(pin, APP_LOCK_CONFIG.pinLength);
-}
+// Must match computeTransferFee() in server.ts.
+const cashOutFee = (amount: number) => Math.min(25, Math.round(amount * 0.5) / 100);
+const SAMPLE_AMOUNTS = [100, 500, 2000, 10000];
+
+/** The wallet's real prices, posted up front like the tariff board at a mobile-money agent. */
+const TariffBoard: React.FC<{ className?: string; mobileMoneyOpen: boolean | undefined }> = ({
+  className = '',
+  mobileMoneyOpen,
+}) => {
+  const [amount, setAmount] = useState(500);
+  const fee = cashOutFee(amount);
+
+  return (
+    <section aria-label="What it costs" className={`bg-[#131c4b] text-white ${className}`}>
+      <dl className="text-base border-b border-white/20">
+        {(
+          [
+            ['Send to anyone on Anbarr Pay', 'Free'],
+            ['Cash out to Orange Money or Afrimoney', '0.5%'],
+            ['The most you pay on one cash-out', 'Le 25'],
+          ] as const
+        ).map(([what, price]) => (
+          <div key={what} className="flex items-baseline justify-between gap-6 py-4 border-t border-white/20">
+            <dt>{what}</dt>
+            <dd className="font-display text-xl font-semibold text-amber-400 tabular-nums whitespace-nowrap">
+              {price}
+            </dd>
+          </div>
+        ))}
+      </dl>
+
+      <div className="pt-6 space-y-3">
+        <p className="text-sm text-white/75">Try an amount to cash out</p>
+        <div role="group" aria-label="Amount to cash out, in Leones" className="grid grid-cols-4 gap-2">
+          {SAMPLE_AMOUNTS.map((value) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={amount === value}
+              onClick={() => setAmount(value)}
+              className={`h-11 rounded-lg border text-sm font-semibold tabular-nums cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400 ${
+                amount === value
+                  ? 'border-amber-400 bg-amber-400 text-[#131c4b]'
+                  : 'border-white/30 text-white hover:border-white/70'
+              }`}
+            >
+              {value.toLocaleString('en-US')}
+            </button>
+          ))}
+        </div>
+        <p aria-live="polite" className="text-base leading-relaxed tabular-nums">
+          The phone gets {leones(amount)}. The fee is{' '}
+          <span className="font-semibold text-amber-400">{leones(fee)}</span>, so {leones(amount + fee)} leaves
+          your wallet.
+        </p>
+      </div>
+
+      {mobileMoneyOpen === false && (
+        <p className="mt-6 text-sm text-white/75 leading-relaxed">
+          Orange Money and Afrimoney are still being connected. You can open your wallet now, and cash in or
+          out once they are on.
+        </p>
+      )}
+    </section>
+  );
+};
 
 export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({
   theme,
   onToggleTheme,
   pendingPayCode,
-  lockedUser,
-  onboardingUser,
   onAuthSuccess,
-  onUnlockSuccess,
-  onSecurityComplete,
-  onSwitchAccount,
-  onStartPinUnlock,
 }) => {
-  const [savedHandle, setSavedHandle] = useState(() => {
+  const options = useAuthOptions();
+  const [lastHandle] = useState(() => {
     try {
       return localStorage.getItem(LAST_HANDLE_STORAGE_KEY) || '';
     } catch {
       return '';
     }
   });
-  const [preferredFlowStep, setPreferredFlowStep] = useState<'contact' | 'password'>('contact');
-  const [flowHint, setFlowHint] = useState(savedHandle);
 
-  // Onboarding PIN setup states
-  const [setupStage, setSetupStage] = useState<'choose' | 'confirm' | 'biometric'>('choose');
-  const [firstPin, setFirstPin] = useState('');
-  const [confirmPin, setConfirmPin] = useState('');
-  const [setupSnapshot, setSetupSnapshot] = useState<WorkspaceSnapshot | null>(null);
-
-  const [biometricsAvailable, setBiometricsAvailable] = useState(false);
-  const [deviceLabel] = useState(() => detectDeviceLabel());
-  const [busy, setBusy] = useState(false);
-  const [biometricBusy, setBiometricBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [infoMsg, setInfoMsg] = useState<string | null>(null);
-  const [dateKey, setDateKey] = useState(() => getLocalDateKey());
-  const [challengeOpen, setChallengeOpen] = useState(false);
-  const [challengeContext, setChallengeContext] = useState<SecurityChallengeContext | null>(null);
-
-  useEffect(() => {
-    isPlatformBiometricsSupported().then(setBiometricsAvailable);
-    const interval = window.setInterval(() => {
-      const nextKey = getLocalDateKey();
-      setDateKey((prev) => (prev === nextKey ? prev : nextKey));
-    }, 60_000);
-    return () => window.clearInterval(interval);
-  }, []);
-
-  useEffect(() => {
-    if (onboardingUser?.id) {
-      setSetupStage('choose');
-      setFirstPin('');
-      setConfirmPin('');
-      setSetupSnapshot(null);
-      setError(null);
-      setInfoMsg(null);
-    }
-  }, [onboardingUser?.id]);
-
-  const dailyWisdom = getDailyWisdom(new Date(`${dateKey}T12:00:00`));
-
-  const rememberIdentifier = (val: string) => {
-    const clean = val.trim();
-    setSavedHandle(clean);
-    setFlowHint(clean);
+  const rememberHandle = (handle: string) => {
     try {
-      if (clean) {
-        localStorage.setItem(LAST_HANDLE_STORAGE_KEY, clean);
-      }
+      localStorage.setItem(LAST_HANDLE_STORAGE_KEY, handle);
     } catch {
       // ignore storage failure
     }
   };
 
-  const openLockedChallenge = () => {
-    if (!lockedUser) return;
-    setError(null);
-    setChallengeContext({
-      mode: 'unlock',
-      identifier: lockedUser.handle,
-      displayName: lockedUser.name,
-      biometricsEnrolled: lockedUser.biometricsEnabled,
-      onVerified: (snap) => {
-        onUnlockSuccess(snap);
-      },
-      onFallbackPassword: () => {
-        setFlowHint(lockedUser.handle);
-        setPreferredFlowStep('password');
-        onSwitchAccount();
-      },
-    });
-    setChallengeOpen(true);
-  };
-
-  const openSignInChallengeFor = async (rawIdentifier: string) => {
-    const cleanId = rawIdentifier.trim();
-    if (!cleanId) {
-      setError('Enter your @handle or email address first.');
-      return;
-    }
-    setError(null);
-    if (onStartPinUnlock) {
-      setBusy(true);
-      try {
-        const res = await api.getUnlockProfile(cleanId);
-        if (!res.found || !res.profile) {
-          setError(
-            `No account found for ${cleanId}. Continue with your phone or email to create a new wallet.`,
-          );
-          return;
-        }
-        rememberIdentifier(res.profile.handle);
-        onStartPinUnlock(res.profile);
-        return;
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Unable to look up account.');
-        return;
-      } finally {
-        setBusy(false);
-      }
-    }
-    setChallengeContext({
-      mode: 'pin-signin',
-      identifier: cleanId,
-      onVerified: (snap) => {
-        rememberIdentifier(snap.user.handle);
-        onAuthSuccess(snap);
-      },
-      onFallbackPassword: () => {
-        setFlowHint(cleanId);
-        setPreferredFlowStep('password');
-        setChallengeOpen(false);
-      },
-    });
-    setChallengeOpen(true);
-  };
-
-  // --- ONBOARDING SECURITY SETUP HANDLERS ---
-  const handleFirstPinComplete = (pin: string) => {
-    const strengthErr = checkPinStrengthClient(pin);
-    if (strengthErr) {
-      setFirstPin('');
-      setError(strengthErr);
-      return;
-    }
-    setError(null);
-    setFirstPin(pin);
-    setConfirmPin('');
-    setSetupStage('confirm');
-  };
-
-  const handleConfirmPinComplete = async (pin: string) => {
-    if (pin !== firstPin) {
-      setConfirmPin('');
-      setError(`PINs did not match. Re-enter your ${APP_LOCK_CONFIG.pinLength}-digit PIN.`);
-      return;
-    }
-    setError(null);
-    setBusy(true);
-    try {
-      const res = await api.setPin({ pin });
-      setSetupSnapshot(res.snapshot);
-      if (biometricsAvailable) {
-        setSetupStage('biometric');
-      } else {
-        onSecurityComplete(res.snapshot);
-      }
-    } catch (err) {
-      setConfirmPin('');
-      setError(
-        err instanceof Error ? err.message : `Unable to save ${APP_LOCK_CONFIG.pinLength}-digit PIN.`,
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleEnrollBiometricDuringSetup = async () => {
-    setError(null);
-    setInfoMsg(null);
-    setBiometricBusy(true);
-    try {
-      const nextSnapshot = await enrollDeviceBiometric();
-      setSetupSnapshot(nextSnapshot);
-      setInfoMsg('Fingerprint passkey linked to your device.');
-      setTimeout(() => {
-        onSecurityComplete(nextSnapshot);
-      }, 650);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to enable biometrics.');
-    } finally {
-      setBiometricBusy(false);
-    }
-  };
-
   return (
-    <div className="min-h-screen flex flex-col bg-surface text-ink antialiased transition-colors">
-      {/* Clean Three-Zone-Compatible Entry Header */}
-      <header className="w-full px-4 sm:px-8 py-4">
-        <div className="mx-auto max-w-6xl flex items-center justify-between gap-4">
-          <div className="inline-flex items-center gap-2.5 shrink-0">
-            <img src="/icon.svg" alt="" className="w-8 h-8 rounded-xl" />
-            <span className="font-display text-lg font-bold tracking-tight text-ink whitespace-nowrap">
-              Anbarr Pay
-            </span>
-          </div>
+    <div className="relative flex-1 flex flex-col lg:grid lg:grid-cols-2">
+      <div className="absolute right-3 top-3 lg:right-6 lg:top-6 flex items-center gap-1">
+        <PWAInstallButton />
+        <button
+          type="button"
+          aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+          onClick={onToggleTheme}
+          className="w-11 h-11 rounded-full flex items-center justify-center text-white lg:text-ink-muted lg:hover:bg-surface-muted cursor-pointer"
+        >
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 24 24"
+            className="w-5 h-5"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            {theme === 'dark' ? (
+              <>
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" />
+              </>
+            ) : (
+              <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z" />
+            )}
+          </svg>
+        </button>
+      </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <PWAInstallButton />
-            <button
-              type="button"
-              aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-              onClick={onToggleTheme}
-              className="w-10 h-10 rounded-full border border-border bg-surface-card hover:bg-surface-muted text-ink-muted flex items-center justify-center transition-colors cursor-pointer"
-            >
-              <span className="material-symbols-outlined text-[19px]">
-                {theme === 'dark' ? 'light_mode' : 'dark_mode'}
-              </span>
-            </button>
-          </div>
+      <div className="bg-[#131c4b] text-white px-5 pt-4 pb-6 sm:px-10 lg:px-14 lg:py-12 xl:px-20 lg:flex lg:flex-col lg:gap-14">
+        <div className="flex items-center gap-2.5 h-9">
+          <img src="/icon.svg" alt="" width="36" height="36" className="w-9 h-9" />
+          <span className="font-display text-lg font-semibold">Anbarr Pay</span>
         </div>
-      </header>
-
-      {/* Fintech Two-Column Security & Identity Architecture */}
-      <main className="flex-1 flex items-center justify-center px-4 sm:px-8 py-4 sm:py-8">
-        <div className="w-full max-w-6xl grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-stretch">
-          {/* Left Trust Anchor Column (desktop only so mobile focuses immediately on auth/PIN action) */}
-          <section className="hidden lg:flex lg:col-span-5 rounded-3xl bg-gradient-to-br from-[#0B102D] via-[#1C2A6E] to-[#2B3FE0] text-white p-7 sm:p-9 flex-col justify-between relative overflow-hidden min-h-[580px]">
-            <div
-              aria-hidden="true"
-              className="absolute -right-14 -top-14 w-56 h-56 rounded-full bg-white/10 pointer-events-none"
-            />
-            <div
-              aria-hidden="true"
-              className="absolute right-6 top-12 w-40 h-40 rounded-full bg-amber-400/20 pointer-events-none"
-            />
-            <div
-              aria-hidden="true"
-              className="absolute left-10 -bottom-20 w-48 h-48 rounded-full bg-amber-400/15 pointer-events-none"
-            />
-            <img
-              src="/assets/extracted_dune_silhouette.png"
-              alt=""
-              aria-hidden="true"
-              referrerPolicy="no-referrer"
-              className="pointer-events-none select-none absolute right-28 sm:right-36 lg:right-44 bottom-3 lg:bottom-44 w-24 sm:w-28 lg:w-28 h-auto opacity-85"
-            />
-            <div
-              aria-hidden="true"
-              className="absolute inset-0 bg-gradient-to-r from-[#0B102D]/80 via-[#0E1538]/35 to-transparent pointer-events-none"
-            />
-
-            <div className="relative z-10 space-y-4 pr-4 sm:pr-8 lg:pr-4">
-              <div className="inline-flex items-center gap-2 text-xs font-semibold text-amber-300 tracking-wide">
-                <span className="material-symbols-outlined text-[16px]">verified_user</span>
-                <span>Protected SLE Wallet</span>
-              </div>
-
-              <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight leading-tight text-balance">
-                {lockedUser
-                  ? 'Your vault is locked.'
-                  : onboardingUser
-                    ? 'Set your vault credentials.'
-                    : 'Your SLE cash-flow vault, protected from the first tap.'}
-              </h1>
-
-              {lockedUser ? (
-                <p className="text-sm text-white/80 leading-relaxed max-w-sm">
-                  Confirm your identity to reveal balances, issue virtual cards, and approve outgoing transfers.
-                </p>
-              ) : onboardingUser ? (
-                <p className="text-sm text-white/80 leading-relaxed max-w-sm">
-                  Protect every sign-in and embedded checkout payment with a {APP_LOCK_CONFIG.pinLength}-digit PIN and optional device passkey.
-                </p>
-              ) : (
-                <blockquote className="space-y-1.5 pt-1 max-w-md">
-                  <p className="text-sm text-white/90 leading-relaxed">
-                    “{dailyWisdom.quote}”
-                  </p>
-                  <footer className="text-xs font-semibold text-amber-300/95 text-right">
-                    — {dailyWisdom.author}
-                  </footer>
-                </blockquote>
-              )}
-            </div>
-
-            {/* Unboxed Architectural Security Perimeter (Zero Pill / Card-in-Card Clutter) */}
-            <dl className="relative z-10 hidden lg:block divide-y divide-white/12 pt-6 mt-8 border-t border-white/15 text-xs">
-              <div className="py-3 flex items-center justify-between gap-4">
-                <dt className="font-semibold text-white">ISO 9564-1 Vault PIN</dt>
-                <dd className="text-white/75 text-right">Scrypt-hashed · Exponential lockout</dd>
-              </div>
-              <div className="py-3 flex items-center justify-between gap-4">
-                <dt className="font-semibold text-white">FIDO2 Passkeys</dt>
-                <dd className="text-white/75 text-right">Biometrics stay inside device enclave</dd>
-              </div>
-              <div className="py-3 flex items-center justify-between gap-4">
-                <dt className="font-semibold text-white">Dynamic-Linked SCA</dt>
-                <dd className="text-white/75 text-right">120s cryptographic proof per payout</dd>
-              </div>
-            </dl>
-          </section>
-
-          {/* Right Action Zone */}
-          <section className="lg:col-span-7 bg-surface-card border border-border rounded-3xl p-6 sm:p-10 flex flex-col justify-between">
-            <div className="space-y-6">
-              {pendingPayCode && !lockedUser && !onboardingUser && (
-                <div className="p-3.5 rounded-2xl bg-primary-soft border border-primary/20 flex items-center gap-3 text-xs">
-                  <span className="material-symbols-outlined text-primary text-[18px] shrink-0">
-                    qr_code_2
-                  </span>
-                  <div>
-                    <span className="font-semibold text-ink">Payment code {pendingPayCode} ready.</span>{' '}
-                    <span className="text-ink-muted">Verify to review and pay.</span>
-                  </div>
-                </div>
-              )}
-
-              {error && (
-                <div
-                  role="alert"
-                  className="p-3.5 rounded-2xl bg-danger-soft border border-danger/25 text-danger text-xs font-medium flex items-center gap-2.5"
-                >
-                  <span className="material-symbols-outlined text-[17px] shrink-0">error</span>
-                  <span>{error}</span>
-                </div>
-              )}
-
-              {infoMsg && (
-                <div
-                  role="status"
-                  className="p-3.5 rounded-2xl bg-success-soft border border-success/25 text-success text-xs font-medium flex items-center gap-2.5"
-                >
-                  <span className="material-symbols-outlined text-[17px] shrink-0">check_circle</span>
-                  <span>{infoMsg}</span>
-                </div>
-              )}
-
-              {/* CASE 1: SESSION LOCKED — RECOGNIZED IDENTITY + TEMPORARY MODAL LAUNCH */}
-              {lockedUser ? (
-                <div className="space-y-7 py-2">
-                  <div className="flex items-center justify-between gap-4 pb-5 border-b border-border">
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      <span className="w-12 h-12 rounded-full bg-gradient-to-br from-[#0E1538] to-[#2B3FE0] text-white font-display text-sm font-bold flex items-center justify-center shrink-0">
-                        {getInitials(lockedUser.name)}
-                      </span>
-                      <div className="min-w-0">
-                        <h2 className="font-display text-lg font-bold text-ink truncate">
-                          {lockedUser.name}
-                        </h2>
-                        <div className="text-xs text-ink-muted flex items-center gap-2 flex-wrap">
-                          <span className="font-mono text-ink">{lockedUser.handle}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>Recognized on {deviceLabel}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setError(null);
-                        setChallengeOpen(false);
-                        setPreferredFlowStep('contact');
-                        onSwitchAccount();
-                      }}
-                      className="text-xs font-semibold text-primary hover:underline cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      Switch account
-                    </button>
-                  </div>
-
-                  <div className="space-y-4">
-                    <div className="space-y-1.5">
-                      <div className="font-display text-xl font-bold text-ink">
-                        Ready to continue
-                      </div>
-                      <p className="text-sm text-ink-muted leading-relaxed">
-                        Verify with your {biometricsAvailable && lockedUser.biometricsEnabled ? `fingerprint sensor or ${APP_LOCK_CONFIG.pinLength}-digit PIN` : `${APP_LOCK_CONFIG.pinLength}-digit PIN`}. Biometric data stays safely on your device.
-                      </p>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={openLockedChallenge}
-                      className="w-full h-13 rounded-2xl bg-primary hover:bg-primary-hover active:scale-[0.99] text-on-primary text-sm font-semibold inline-flex items-center justify-center gap-2.5 transition-all cursor-pointer"
-                    >
-                      <span className="material-symbols-outlined text-[20px]">
-                        {biometricsAvailable && lockedUser.biometricsEnabled ? 'fingerprint' : 'dialpad'}
-                      </span>
-                      <span>
-                        {biometricsAvailable && lockedUser.biometricsEnabled
-                          ? 'Unlock with PIN or Fingerprint'
-                          : `Enter ${APP_LOCK_CONFIG.pinLength}-Digit PIN`}
-                      </span>
-                    </button>
-
-                    <div className="flex items-center justify-between pt-2 text-xs text-ink-muted">
-                      <span>Balances stay hidden until verified</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setFlowHint(lockedUser.handle);
-                          setPreferredFlowStep('password');
-                          onSwitchAccount();
-                        }}
-                        className="font-semibold text-primary hover:underline cursor-pointer whitespace-nowrap"
-                      >
-                        Forgot PIN?
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              ) : onboardingUser ? (
-                /* CASE 2: REQUIRED PIN & OPTIONAL BIOMETRICS SETUP BEFORE HOMEPAGE */
-                <div className="space-y-6">
-                  <div className="pb-4 border-b border-border flex items-center justify-between gap-3">
-                    <div>
-                      <h2 className="font-display text-xl font-bold text-ink">
-                        {setupStage === 'choose'
-                          ? `Create your ${APP_LOCK_CONFIG.pinLength}-digit PIN`
-                          : setupStage === 'confirm'
-                            ? `Confirm your ${APP_LOCK_CONFIG.pinLength}-digit PIN`
-                            : 'Add Fingerprint / Passkey'}
-                      </h2>
-                      <p className="text-xs text-ink-muted mt-1">
-                        {setupStage === 'choose'
-                          ? 'Avoid identical or sequential numbers.'
-                          : setupStage === 'confirm'
-                            ? `Verifying PIN for ${onboardingUser.handle}`
-                            : 'Optional 1-tap unlock for faster sign-ins and checkout approvals'}
-                      </p>
-                    </div>
-                    <span className="text-xs font-semibold text-ink-subtle tabular-nums whitespace-nowrap">
-                      {setupStage === 'biometric' ? 'Step 2 of 2' : 'Step 1 of 2'}
-                    </span>
-                  </div>
-
-                  {setupStage === 'choose' && (
-                    <PinPad
-                      value={firstPin}
-                      onChange={(val) => {
-                        setFirstPin(val);
-                        if (error) setError(null);
-                      }}
-                      onComplete={handleFirstPinComplete}
-                      disabled={busy}
-                      error={Boolean(error)}
-                      label={`Choose ${APP_LOCK_CONFIG.pinLength} digits for your Anbarr vault`}
-                    />
-                  )}
-
-                  {setupStage === 'confirm' && (
-                    <div className="space-y-4">
-                      <PinPad
-                        value={confirmPin}
-                        onChange={(val) => {
-                          setConfirmPin(val);
-                          if (error) setError(null);
-                        }}
-                        onComplete={handleConfirmPinComplete}
-                        disabled={busy}
-                        error={Boolean(error)}
-                        label={busy ? 'Securing vault PIN...' : `Re-enter your ${APP_LOCK_CONFIG.pinLength}-digit PIN to confirm`}
-                      />
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => {
-                          setFirstPin('');
-                          setConfirmPin('');
-                          setError(null);
-                          setSetupStage('choose');
-                        }}
-                        className="w-full text-center text-xs font-semibold text-primary hover:underline cursor-pointer"
-                      >
-                        Choose a different PIN
-                      </button>
-                    </div>
-                  )}
-
-                  {setupStage === 'biometric' && (
-                    <div className="space-y-5">
-                      <div className="py-4 text-center space-y-3">
-                        <div className="w-16 h-16 mx-auto rounded-full bg-primary-soft text-primary flex items-center justify-center">
-                          <span className="material-symbols-outlined text-[32px]">fingerprint</span>
-                        </div>
-                        <div className="space-y-1.5">
-                          <div className="font-display text-lg font-bold text-ink">
-                            Unlock with {deviceLabel}
-                          </div>
-                          <p className="text-xs text-ink-muted max-w-sm mx-auto leading-relaxed">
-                            Your fingerprint or face data stays encrypted on your device. Anbarr Pay only receives a cryptographic proof.
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="space-y-2.5">
-                        <button
-                          type="button"
-                          disabled={biometricBusy}
-                          onClick={handleEnrollBiometricDuringSetup}
-                          className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
-                        >
-                          <span className="material-symbols-outlined text-[20px]">fingerprint</span>
-                          <span>{biometricBusy ? 'Confirm on your device...' : 'Enable Biometric Unlock'}</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          disabled={biometricBusy}
-                          onClick={() => {
-                            if (setupSnapshot) onSecurityComplete(setupSnapshot);
-                          }}
-                          className="w-full h-11 rounded-2xl border border-border hover:bg-surface-muted text-sm font-semibold text-ink transition-colors cursor-pointer"
-                        >
-                          Skip for now · Continue with PIN
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <FintechAuthFlow
-                  key={`${preferredFlowStep}:${flowHint}`}
-                  initialStep={preferredFlowStep}
-                  defaultHandleHint={flowHint}
-                  onRememberIdentifier={rememberIdentifier}
-                  onStartPinUnlock={openSignInChallengeFor}
-                  onSuccess={(snap) => {
-                    setPreferredFlowStep('contact');
-                    setSetupStage('choose');
-                    setFirstPin('');
-                    setConfirmPin('');
-                    onAuthSuccess(snap);
-                  }}
-                />
-              )}
-            </div>
-
-            {/* Minimal Copyright Footer */}
-            <div className="pt-5 mt-6 border-t border-border flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-subtle">
-              <span>© {new Date().getFullYear()} Anbarr Pay. All rights reserved.</span>
-              <span>Privacy · Terms</span>
-            </div>
-          </section>
+        <div className="mt-5 lg:my-auto max-w-lg">
+          <h1 className="font-display text-[1.75rem] leading-[1.15] sm:text-4xl lg:text-5xl lg:leading-[1.08] font-semibold">
+            See the fee before you send your Leones.
+          </h1>
+          <TariffBoard className="hidden lg:block mt-10" mobileMoneyOpen={options?.mobileMoney} />
         </div>
+      </div>
+
+      <main className="flex-1 w-full max-w-lg mx-auto px-5 pt-4 pb-10 sm:px-10 lg:flex lg:flex-col lg:justify-center lg:py-20">
+        {pendingPayCode && (
+          <p className="mb-5 px-4 py-3 rounded-xl bg-primary-soft text-ink text-sm leading-relaxed">
+            Sign in to pay request <span className="font-semibold">{pendingPayCode}</span>. You will see the
+            amount before you pay.
+          </p>
+        )}
+        <FintechAuthFlow
+          defaultIdentifier={lastHandle}
+          onRememberIdentifier={rememberHandle}
+          onSuccess={onAuthSuccess}
+        />
       </main>
 
-      <SecurityChallengeModal
-        open={challengeOpen}
-        context={challengeContext}
-        onClose={() => setChallengeOpen(false)}
-      />
+      <TariffBoard className="lg:hidden px-5 pt-5 pb-10 sm:px-10" mobileMoneyOpen={options?.mobileMoney} />
     </div>
   );
 };

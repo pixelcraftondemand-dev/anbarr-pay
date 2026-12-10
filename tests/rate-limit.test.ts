@@ -120,7 +120,7 @@ test('IP rate limiter protects /api/auth/register from rapid creation & enumerat
           name: `Test User ${i}`,
           handle: `user_${i}_test`,
           email: `user_${i}_test@example.com`,
-          phone: '+23276000000',
+          phone: `+2327600000${i}`,
           role: 'buyer',
           password: 'StrongPassword123!',
         }),

@@ -71,6 +71,19 @@ export function sierraLeonePhone(raw: unknown): string {
   throw new MobileMoneyError('Enter a Sierra Leone mobile number, e.g. 076 123456.', 400);
 }
 
+/** The phone number on an account: a local number in any spelling, or a foreign one written with "+". */
+export function accountPhone(raw: unknown): string | null {
+  try {
+    return sierraLeonePhone(raw);
+  } catch {
+    const text = String(raw ?? '').trim();
+    const digits = text.replace(/\D/g, '');
+    return text.startsWith('+') && !digits.startsWith('232') && digits.length >= 8 && digits.length <= 15
+      ? '+' + digits
+      : null;
+  }
+}
+
 /** The app's channel ids ('orange', 'africell'), or none: then the network is read from the number. */
 export function networkFor(channel: unknown, phoneE164: string): Network {
   const c = String(channel ?? '').trim().toLowerCase().replace('_money', '').replace('afrimoney', 'africell');

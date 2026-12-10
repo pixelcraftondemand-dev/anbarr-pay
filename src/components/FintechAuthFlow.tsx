@@ -1,978 +1,716 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { signInWithPopup } from 'firebase/auth';
-import { APP_LOCK_CONFIG } from '../config/appLockConfig';
+import { loadAuthOptions, useAuthOptions } from '../hooks/useAuthOptions';
 import { api, setAuthToken } from '../lib/api';
-import { auth, googleAuthProvider } from '../lib/firebase';
 import { AccountRole, WorkspaceSnapshot } from '../types';
 
-type FlowStep = 'contact' | 'otp' | 'profile' | 'handle' | 'password';
+type Tab = 'signin' | 'signup';
+type Step = 'form' | 'confirm-email' | 'forgot' | 'new-password';
+type FieldName = 'identifier' | 'name' | 'handle' | 'phone' | 'email' | 'password' | 'code';
+type FieldErrors = Partial<Record<FieldName, string>>;
 
 interface FintechAuthFlowProps {
-  compact?: boolean;
-  initialStep?: 'contact' | 'password';
-  defaultHandleHint?: string;
+  initialTab?: Tab;
+  defaultIdentifier?: string;
   onSuccess: (snapshot: WorkspaceSnapshot) => void;
-  onRememberIdentifier?: (handleOrId: string) => void;
-  onStartPinUnlock?: (identifier: string) => Promise<void> | void;
-  showGoogleButton?: boolean;
+  onRememberIdentifier?: (handle: string) => void;
 }
 
-function suggestHandleFromName(name: string): string {
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const inputClass = (invalid: boolean) =>
+  `w-full h-13 px-4 rounded-xl border bg-surface-card text-base text-ink placeholder:text-ink-subtle focus:outline-2 focus:outline-offset-0 focus:outline-primary ${
+    invalid ? 'border-danger' : 'border-border-strong'
+  }`;
+
+const primaryButton =
+  'w-full h-13 rounded-xl bg-[#2b3fe0] hover:bg-[#1f30b8] disabled:opacity-60 text-white text-base font-semibold transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary';
+
+const linkButton =
+  'min-h-11 text-sm font-semibold text-primary hover:underline cursor-pointer disabled:opacity-60 disabled:no-underline';
+
+function handleFromName(name: string): string {
   const clean = name
-    .trim()
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '')
     .slice(0, 20);
   if (clean.length >= 3) return clean;
-  if (clean.length > 0) return `${clean}_sl`;
-  return '';
+  return clean ? `${clean}_sl` : '';
 }
 
+/** Same numbers the server accepts: a local one in any spelling, or a foreign one starting with "+". */
+function isPhone(raw: string): boolean {
+  const digits = raw.replace(/\D/g, '');
+  if (digits.startsWith('232')) return digits.length === 11;
+  if (raw.trim().startsWith('+')) return digits.length >= 8 && digits.length <= 15;
+  return (digits.startsWith('0') && digits.length === 9) || digits.length === 8;
+}
+
+function friendlyError(err: unknown): string {
+  if (err instanceof TypeError) {
+    return 'We could not reach Anbarr Pay. Check your data or Wi-Fi, then try again.';
+  }
+  const message = err instanceof Error ? err.message : '';
+  if (!message || message.startsWith('Request failed')) {
+    return 'Something went wrong on our side. Please try again in a minute.';
+  }
+  return message;
+}
+
+const Field: React.FC<{
+  id: string;
+  label: string;
+  hint?: string;
+  error?: string;
+  children: React.ReactNode;
+}> = ({ id, label, hint, error, children }) => (
+  <div>
+    <label htmlFor={id} className="block text-sm font-semibold text-ink mb-1.5">
+      {label}
+    </label>
+    {children}
+    {error ? (
+      <p id={`${id}-note`} className="mt-1.5 text-sm text-danger">
+        {error}
+      </p>
+    ) : hint ? (
+      <p id={`${id}-note`} className="mt-1.5 text-sm text-ink-muted">
+        {hint}
+      </p>
+    ) : null}
+  </div>
+);
+
 export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
-  compact = false,
-  initialStep = 'contact',
-  defaultHandleHint = '',
+  initialTab = 'signin',
+  defaultIdentifier = '',
   onSuccess,
   onRememberIdentifier,
-  onStartPinUnlock,
-  showGoogleButton = true,
 }) => {
-  const [step, setStep] = useState<FlowStep>(initialStep);
+  const options = useAuthOptions();
+  const [tab, setTab] = useState<Tab>(initialTab);
+  const [step, setStep] = useState<Step>('form');
 
-  // Step 1: Contact (Phone or Email)
-  const [contactInput, setContactInput] = useState(defaultHandleHint);
-  const [verifiedChannel, setVerifiedChannel] = useState<'email' | 'phone'>('email');
-  const [verifiedContact, setVerifiedContact] = useState('');
-  const [destinationMasked, setDestinationMasked] = useState('');
-  const [sandboxCode, setSandboxCode] = useState<string | null>(null);
-  const [resendCooldown, setResendCooldown] = useState(0);
-
-  // Step 2: 6-digit OTP
-  const [otpDigits, setOtpDigits] = useState<string[]>(['', '', '', '', '', '']);
-  const otpRefs = useRef<Array<HTMLInputElement | null>>([]);
-  const [signupToken, setSignupToken] = useState('');
-
-  // Step 3: Profile
-  const [role, setRole] = useState<AccountRole>('buyer');
+  const [identifier, setIdentifier] = useState(defaultIdentifier);
   const [name, setName] = useState('');
-  const [recoveryEmail, setRecoveryEmail] = useState('');
-
-  // Step 4: @handle claim
   const [handle, setHandle] = useState('');
-  const [handleStatus, setHandleStatus] = useState<
-    'idle' | 'checking' | 'available' | 'taken' | 'invalid'
-  >('idle');
-  const [handleMessage, setHandleMessage] = useState<string | null>(null);
-  const [handleSuggestions, setHandleSuggestions] = useState<string[]>([]);
-
-  // Password fallback (Sign In / Password Create)
-  const [passwordMode, setPasswordMode] = useState<'login' | 'register'>('login');
-  const [identifier, setIdentifier] = useState(defaultHandleHint);
+  const [editingHandle, setEditingHandle] = useState(false);
+  const [handleNote, setHandleNote] = useState<string | null>(null);
+  const [phone, setPhone] = useState('');
+  const [email, setEmail] = useState('');
+  const [role, setRole] = useState<AccountRole>('buyer');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
+  const [code, setCode] = useState('');
+  const [codeSentTo, setCodeSentTo] = useState('');
+  const [testCode, setTestCode] = useState<string | null>(null);
+  const [resendIn, setResendIn] = useState(0);
+  // Kept so that fixing a taken @name does not need a second code.
+  const [confirmed, setConfirmed] = useState<{ email: string; signupToken: string } | null>(null);
+
   const [busy, setBusy] = useState(false);
-  const [googleBusy, setGoogleBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [infoMsg, setInfoMsg] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
+  const formRef = useRef<HTMLDivElement>(null);
+
+  // Google's library is heavy, so it only loads where Google sign-in really works, and early
+  // enough that the pop-up opens straight from the tap.
+  const googleRef = useRef<(() => Promise<string>) | null>(null);
+  useEffect(() => {
+    if (!options?.google || googleRef.current) return;
+    Promise.all([import('firebase/auth'), import('../lib/firebase')])
+      .then(([{ signInWithPopup }, { auth, googleAuthProvider }]) => {
+        googleRef.current = async () => {
+          const cred = await signInWithPopup(auth, googleAuthProvider);
+          return cred.user.getIdToken();
+        };
+      })
+      .catch(() => {
+        // The button reports the missing connection when it is tapped.
+      });
+  }, [options?.google]);
 
   useEffect(() => {
-    if (resendCooldown <= 0) return;
-    const timer = window.setInterval(() => {
-      setResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [resendCooldown]);
+    if (resendIn <= 0) return;
+    const timer = window.setTimeout(() => setResendIn((s) => s - 1), 1000);
+    return () => window.clearTimeout(timer);
+  }, [resendIn]);
 
-  // Debounced live @handle availability check (Cash App $Cashtag style)
-  useEffect(() => {
-    if (step !== 'handle') return;
-    const clean = handle.trim().toLowerCase().replace(/^@+/, '');
-    if (!clean) {
-      setHandleStatus('idle');
-      setHandleMessage(null);
-      setHandleSuggestions([]);
-      return;
+  const finish = (res: { token: string; snapshot: WorkspaceSnapshot }) => {
+    setAuthToken(res.token);
+    onRememberIdentifier?.(res.snapshot.user.handle);
+    onSuccess(res.snapshot);
+  };
+
+  const run = async (work: () => Promise<void>) => {
+    if (busy) return;
+    setError(null);
+    setBusy(true);
+    try {
+      await work();
+    } catch (err) {
+      setError(friendlyError(err));
+    } finally {
+      setBusy(false);
     }
-    if (clean.length < 3 || clean.length > 24) {
-      setHandleStatus('invalid');
-      setHandleMessage('Use 3–24 lowercase letters, numbers, or underscores.');
-      setHandleSuggestions([]);
-      return;
-    }
+  };
 
-    setHandleStatus('checking');
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      api
-        .checkHandleAvailable(clean)
-        .then((res) => {
-          if (cancelled) return;
-          if (res.available) {
-            setHandleStatus('available');
-            setHandleMessage(`@${res.handle} is available`);
-            setHandleSuggestions([]);
-          } else {
-            setHandleStatus('taken');
-            setHandleMessage(res.reason || `@${res.handle} is already taken.`);
-            setHandleSuggestions(res.suggestions || []);
-          }
-        })
-        .catch(() => {
-          if (!cancelled) {
-            setHandleStatus('idle');
-            setHandleMessage(null);
-          }
-        });
-    }, 240);
+  /** Shows the messages and puts the cursor in the first field that needs fixing. */
+  const reject = (errors: FieldErrors): boolean => {
+    setError(null);
+    setFieldErrors(errors);
+    const first = (Object.keys(errors) as FieldName[])[0];
+    if (!first) return false;
+    window.setTimeout(() => formRef.current?.querySelector<HTMLElement>(`#auth-${first}`)?.focus(), 0);
+    return true;
+  };
 
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
+  const edit =
+    (field: FieldName, set: (v: string) => void) => (e: React.ChangeEvent<HTMLInputElement>) => {
+      set(e.target.value);
+      if (fieldErrors[field]) setFieldErrors((prev) => ({ ...prev, [field]: undefined }));
     };
-  }, [handle, step]);
 
-  const sendOtpChallenge = async (rawContact: string) => {
+  const goTo = (nextStep: Step, nextTab: Tab = tab) => {
+    setTab(nextTab);
+    setStep(nextStep);
     setError(null);
-    setInfoMsg(null);
-    setBusy(true);
+    setFieldErrors({});
+    setCode('');
+    setTestCode(null);
+  };
+
+  const noteProps = (field: FieldName, hasHint = false) => ({
+    id: `auth-${field}`,
+    'aria-invalid': Boolean(fieldErrors[field]),
+    'aria-describedby': fieldErrors[field] || hasHint ? `auth-${field}-note` : undefined,
+  });
+
+  const settleHandle = async (wanted: string, chosenByUser: boolean) => {
+    if (wanted.length < 3) return;
     try {
-      const res = await api.startAuthOtp(rawContact);
-      if (!res.otpAvailable && res.fallbackToPassword) {
-        setIdentifier(res.contact || rawContact.trim());
-        setPasswordMode('register');
-        if (res.channel === 'email') setRecoveryEmail(res.contact);
-        setInfoMsg(
-          res.message ||
-            'Verification codes are offline right now. Continue with password or Google.',
+      const res = await api.checkHandleAvailable(wanted);
+      if (res.available) {
+        setHandleNote(null);
+      } else if (!chosenByUser && res.suggestions[0]) {
+        setHandle(res.suggestions[0]);
+      } else {
+        setHandleNote(
+          res.suggestions.length
+            ? `@${wanted} is taken. @${res.suggestions[0]} is free.`
+            : res.reason || `@${wanted} is taken.`,
         );
-        setStep('password');
-        return;
       }
-
-      setVerifiedChannel(res.channel);
-      setVerifiedContact(res.contact);
-      setDestinationMasked(res.destinationMasked);
-      setSandboxCode(res.sandboxCode || null);
-      setOtpDigits(['', '', '', '', '', '']);
-      setResendCooldown(30);
-      setStep('otp');
-      window.setTimeout(() => otpRefs.current[0]?.focus(), 50);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to send confirmation code.');
-    } finally {
-      setBusy(false);
+    } catch {
+      // The server checks again when the account is created.
     }
   };
 
-  const handleContactSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = contactInput.trim();
-    if (!trimmed) {
-      setError('Enter your phone number or email address.');
-      return;
-    }
-
-    // If user typed a @handle directly, route to PIN unlock when handler is provided
-    if (trimmed.startsWith('@') && onStartPinUnlock) {
-      setError(null);
-      setBusy(true);
-      try {
-        await onStartPinUnlock(trimmed);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Unable to check account.');
-      } finally {
-        setBusy(false);
-      }
-      return;
-    }
-
-    await sendOtpChallenge(trimmed);
+  const handleNameBlur = () => {
+    if (editingHandle) return;
+    const suggested = handleFromName(name);
+    setHandle(suggested);
+    if (suggested) void settleHandle(suggested, false);
   };
 
-  const submitOtpCode = async (code: string) => {
-    if (busy || !/^\d{6}$/.test(code)) return;
-    setError(null);
-    setInfoMsg(null);
-    setBusy(true);
+  const sendCode = async (contact: string) => {
+    const res = await api.startAuthOtp(contact);
+    if (!res.ok) throw new Error(res.message || 'We could not send the code. Try again in a minute.');
+    setCodeSentTo(res.contact);
+    setTestCode(res.sandboxCode || null);
+    setCode('');
+    setResendIn(30);
+  };
+
+  const accountDetails = () => ({
+    name: name.trim(),
+    handle: handle || handleFromName(name),
+    phone: phone.trim(),
+    role,
+    password,
+  });
+
+  const openHandleEditorFor = (err: unknown) => {
+    if (err instanceof Error && err.message.includes('@handle')) setEditingHandle(true);
+  };
+
+  const completeSignup = async (signupToken: string) => {
     try {
-      const res = await api.verifyAuthOtp({ contact: verifiedContact, code });
-      if (res.status === 'existing_user') {
-        setAuthToken(res.token);
-        onRememberIdentifier?.(res.snapshot.user.handle);
-        onSuccess(res.snapshot);
-        return;
-      }
-      setSignupToken(res.signupToken);
-      setVerifiedChannel(res.channel);
-      setVerifiedContact(res.contact);
-      setStep('profile');
+      finish(await api.completeOnboarding({ signupToken, ...accountDetails() }));
     } catch (err) {
-      setOtpDigits(['', '', '', '', '', '']);
-      setError(err instanceof Error ? err.message : 'Incorrect verification code.');
-      window.setTimeout(() => otpRefs.current[0]?.focus(), 50);
-    } finally {
-      setBusy(false);
+      goTo('form', 'signup');
+      openHandleEditorFor(err);
+      throw err;
     }
   };
 
-  const handleOtpDigitChange = (index: number, raw: string) => {
-    const cleaned = raw.replace(/\D/g, '');
-    if (cleaned.length > 1) {
-      const pasted = cleaned.slice(0, 6).split('');
-      const next = ['', '', '', '', '', ''];
-      pasted.forEach((d, idx) => {
-        next[idx] = d;
-      });
-      setOtpDigits(next);
-      if (error) setError(null);
-      if (pasted.length === 6) {
-        void submitOtpCode(next.join(''));
-      } else {
-        otpRefs.current[Math.min(pasted.length, 5)]?.focus();
-      }
-      return;
-    }
-
-    const next = [...otpDigits];
-    next[index] = cleaned;
-    setOtpDigits(next);
-    if (error) setError(null);
-
-    if (cleaned && index < 5) {
-      otpRefs.current[index + 1]?.focus();
-    }
-    const combined = next.join('');
-    if (combined.length === 6) {
-      void submitOtpCode(combined);
-    }
-  };
-
-  const handleOtpKeyDown = (index: number, e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Backspace' && !otpDigits[index] && index > 0) {
-      otpRefs.current[index - 1]?.focus();
-    }
-  };
-
-  const handleProfileNext = (e: React.FormEvent) => {
+  const submitSignIn = (e: React.FormEvent) => {
     e.preventDefault();
-    setError(null);
+    const errors: FieldErrors = {};
+    if (!identifier.trim()) errors.identifier = 'Enter your phone number, email or @name.';
+    if (!password) errors.password = 'Enter your password.';
+    if (reject(errors)) return;
+    void run(async () => finish(await api.login({ identifier: identifier.trim(), password })));
+  };
+
+  const submitSignUp = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanEmail = email.trim().toLowerCase();
+    const errors: FieldErrors = {};
     if (name.trim().length < 2) {
-      setError('Enter your full or business name.');
-      return;
+      errors.name = 'Enter your name.';
+    } else if ((handle || handleFromName(name)).length < 3) {
+      setEditingHandle(true);
+      errors.handle = 'Choose a name of at least 3 letters or numbers.';
     }
-    if (
-      verifiedChannel === 'phone' &&
-      (!recoveryEmail.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recoveryEmail.trim()))
-    ) {
-      setError('Enter a valid email address for receipts and recovery.');
-      return;
-    }
-    if (!handle) {
-      setHandle(suggestHandleFromName(name));
-    }
-    setStep('handle');
-  };
+    if (!isPhone(phone)) errors.phone = 'Enter a full number, like 076 123 456.';
+    if (!EMAIL.test(cleanEmail)) errors.email = 'Enter a full email address, like you@gmail.com.';
+    if (password.length < 8) errors.password = 'Use at least 8 characters.';
+    if (reject(errors)) return;
 
-  const handleCreateWallet = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    const cleanHandle = handle.trim().toLowerCase().replace(/^@+/, '');
-    if (cleanHandle.length < 3 || cleanHandle.length > 24) {
-      setError('Choose a @handle between 3 and 24 characters.');
-      return;
-    }
-    setBusy(true);
-    try {
-      const res = await api.completeOnboarding({
-        signupToken,
-        name: name.trim(),
-        handle: cleanHandle,
-        role,
-        ...(verifiedChannel === 'phone' ? { email: recoveryEmail.trim().toLowerCase() } : {}),
-      });
-      setAuthToken(res.token);
-      onRememberIdentifier?.(res.snapshot.user.handle);
-      onSuccess(res.snapshot);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to create wallet.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handlePasswordSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setBusy(true);
-    try {
-      if (passwordMode === 'register') {
-        const res = await api.register({
-          name: name.trim(),
-          handle: handle.trim().toLowerCase().replace(/^@+/, ''),
-          email: (recoveryEmail || identifier).trim().toLowerCase(),
-          phone: verifiedChannel === 'phone' ? verifiedContact : '',
-          role,
-          password,
-        });
-        setAuthToken(res.token);
-        onRememberIdentifier?.(res.snapshot.user.handle);
-        onSuccess(res.snapshot);
-      } else {
-        const res = await api.login({ identifier: identifier.trim(), password });
-        setAuthToken(res.token);
-        onRememberIdentifier?.(res.snapshot.user.handle);
-        onSuccess(res.snapshot);
+    void run(async () => {
+      const { codes } = await loadAuthOptions();
+      if (codes.email) {
+        if (confirmed?.email === cleanEmail) {
+          await completeSignup(confirmed.signupToken);
+          return;
+        }
+        await sendCode(cleanEmail);
+        setStep('confirm-email');
+        return;
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleGoogleSignIn = async () => {
-    setError(null);
-    setInfoMsg(null);
-    setGoogleBusy(true);
-    try {
-      const cred = await signInWithPopup(auth, googleAuthProvider);
-      const idToken = await cred.user.getIdToken();
-      const res = await api.firebaseLogin(idToken);
-      setAuthToken(res.token);
-      onRememberIdentifier?.(res.snapshot.user.handle);
-      onSuccess(res.snapshot);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Google sign-in failed.';
-      if (msg.includes('popup-closed-by-user')) {
-        setError('Google sign-in was cancelled.');
-      } else if (msg.includes('popup-blocked')) {
-        setError('Pop-up was blocked by your browser. Allow pop-ups to sign in with Google.');
-      } else {
-        setError(msg);
+      try {
+        finish(await api.register({ ...accountDetails(), email: cleanEmail }));
+      } catch (err) {
+        openHandleEditorFor(err);
+        throw err;
       }
-    } finally {
-      setGoogleBusy(false);
-    }
+    });
   };
 
-  const headingClass = compact
-    ? 'font-display text-lg font-bold text-ink tracking-tight'
-    : 'font-display text-xl sm:text-2xl font-bold text-ink tracking-tight';
+  const submitEmailCode = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (reject(code.length === 6 ? {} : { code: 'Enter all 6 digits.' })) return;
+    void run(async () => {
+      const res = await api.verifyAuthOtp({ contact: codeSentTo, code });
+      if (res.status === 'existing_user') {
+        // This email already has a wallet, and the code proved it is theirs.
+        finish(res);
+        return;
+      }
+      setConfirmed({ email: codeSentTo, signupToken: res.signupToken });
+      await completeSignup(res.signupToken);
+    });
+  };
+
+  const submitForgot = (e: React.FormEvent) => {
+    e.preventDefault();
+    const target = identifier.trim();
+    const byPhone = !target.includes('@') && isPhone(target);
+    if (byPhone && !options?.codes.phone) {
+      reject({ identifier: 'Use your email address. Codes by text message are not on yet.' });
+      return;
+    }
+    if (!byPhone && !EMAIL.test(target)) {
+      reject({ identifier: 'Enter the email address on your account.' });
+      return;
+    }
+    reject({});
+    void run(async () => {
+      await sendCode(target);
+      setPassword('');
+      setStep('new-password');
+    });
+  };
+
+  const submitNewPassword = (e: React.FormEvent) => {
+    e.preventDefault();
+    const errors: FieldErrors = {};
+    if (code.length !== 6) errors.code = 'Enter all 6 digits.';
+    if (password.length < 8) errors.password = 'Use at least 8 characters.';
+    if (reject(errors)) return;
+    void run(async () => finish(await api.resetPassword({ contact: codeSentTo, code, password })));
+  };
+
+  const signInWithGoogle = () =>
+    run(async () => {
+      try {
+        if (!googleRef.current) throw new TypeError('Google library has not loaded');
+        finish(await api.firebaseLogin(await googleRef.current()));
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : '';
+        if (reason.includes('popup-closed-by-user') || reason.includes('cancelled-popup')) return;
+        if (reason.includes('popup-blocked')) {
+          throw new Error(
+            'Your browser blocked the Google window. Allow pop-ups for this site, or use your password.',
+          );
+        }
+        if (reason.includes('network-request-failed')) throw new TypeError(reason);
+        if (reason.includes('auth/')) {
+          throw new Error('Google sign-in did not work. Use your password instead.');
+        }
+        throw err;
+      }
+    });
+
+  const passwordField = (label: string, autoComplete: string, hint?: string) => (
+    <Field id="auth-password" label={label} hint={hint} error={fieldErrors.password}>
+      <div className="relative">
+        <input
+          {...noteProps('password', Boolean(hint))}
+          type={showPassword ? 'text' : 'password'}
+          autoComplete={autoComplete}
+          value={password}
+          onChange={edit('password', setPassword)}
+          className={`${inputClass(Boolean(fieldErrors.password))} pr-18`}
+        />
+        <button
+          type="button"
+          aria-label={showPassword ? 'Hide password' : 'Show password'}
+          onClick={() => setShowPassword((v) => !v)}
+          className="absolute right-1 top-1/2 -translate-y-1/2 h-11 px-3 text-sm font-semibold text-ink-muted hover:text-ink cursor-pointer"
+        >
+          {showPassword ? 'Hide' : 'Show'}
+        </button>
+      </div>
+    </Field>
+  );
+
+  const codeField = (
+    <div className="space-y-2">
+      <Field id="auth-code" label="6-digit code" error={fieldErrors.code}>
+        <input
+          {...noteProps('code')}
+          type="text"
+          inputMode="numeric"
+          autoComplete="one-time-code"
+          autoFocus
+          maxLength={6}
+          value={code}
+          onChange={(e) => {
+            setCode(e.target.value.replace(/\D/g, ''));
+            if (fieldErrors.code) setFieldErrors((prev) => ({ ...prev, code: undefined }));
+          }}
+          className={`${inputClass(Boolean(fieldErrors.code))} tabular-nums tracking-[0.4em] font-semibold`}
+        />
+      </Field>
+      {testCode && (
+        <p className="text-sm text-ink-muted">
+          Test mode, no email sent. Code:{' '}
+          <span className="font-semibold text-ink tabular-nums">{testCode}</span>
+        </p>
+      )}
+      <button
+        type="button"
+        disabled={busy || resendIn > 0}
+        onClick={() => void run(() => sendCode(codeSentTo))}
+        className={`${linkButton} tabular-nums`}
+      >
+        {resendIn > 0 ? `Send a new code in ${resendIn}s` : 'Send a new code'}
+      </button>
+    </div>
+  );
+
+  const heading = (title: string, text?: React.ReactNode) => (
+    <div className="space-y-1.5">
+      <h2 className="font-display text-2xl font-semibold text-ink">{title}</h2>
+      {text && <p className="text-base text-ink-muted leading-relaxed">{text}</p>}
+    </div>
+  );
 
   return (
-    <div className="space-y-5">
+    <div ref={formRef} className="space-y-6">
+      {step === 'form' && (
+        <div role="tablist" aria-label="Sign in or create an account" className="flex border-b border-border">
+          {(
+            [
+              ['signin', 'Sign in'],
+              ['signup', 'Create account'],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              id={`auth-tab-${id}`}
+              aria-selected={tab === id}
+              aria-controls="auth-panel"
+              onClick={() => goTo('form', id)}
+              className={`flex-1 h-13 -mb-px border-b-2 font-display text-lg font-semibold transition-colors cursor-pointer ${
+                tab === id
+                  ? 'border-primary text-ink'
+                  : 'border-transparent text-ink-muted hover:text-ink'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+
       {error && (
-        <div
+        <p
           role="alert"
-          className="p-3.5 rounded-2xl bg-danger-soft border border-danger/25 text-danger text-xs font-medium flex items-center gap-2.5"
+          className="px-4 py-3 rounded-xl bg-danger-soft text-danger text-sm font-medium leading-relaxed"
         >
-          <span className="material-symbols-outlined text-[17px] shrink-0">error</span>
-          <span>{error}</span>
-        </div>
+          {error}
+        </p>
       )}
 
-      {infoMsg && (
-        <div
-          role="status"
-          className="p-3.5 rounded-2xl bg-primary-soft border border-primary/20 text-ink text-xs font-medium flex items-center gap-2.5"
-        >
-          <span className="material-symbols-outlined text-primary text-[17px] shrink-0">info</span>
-          <span>{infoMsg}</span>
-        </div>
-      )}
-
-      {/* STEP 1: CASH APP UNIFIED PHONE OR EMAIL ENTRY */}
-      {step === 'contact' && (
-        <div className="space-y-5">
-          <div className="pb-4 border-b border-border">
-            <h2 className={headingClass}>Enter your phone or email</h2>
-            <p className="text-xs text-ink-muted mt-1 leading-relaxed">
-              Sign in or open a personal or business wallet with a one-time code.
-            </p>
-          </div>
-
-          <form onSubmit={handleContactSubmit} className="space-y-4">
-            <div>
-              <label htmlFor="onb-contact" className="block text-xs font-semibold text-ink mb-1.5">
-                Phone number or email address
-              </label>
+      <div
+        id="auth-panel"
+        role={step === 'form' ? 'tabpanel' : undefined}
+        aria-labelledby={step === 'form' ? `auth-tab-${tab}` : undefined}
+      >
+        {step === 'form' && tab === 'signin' && (
+          <form onSubmit={submitSignIn} noValidate className="space-y-5">
+            <Field id="auth-identifier" label="Phone, email or @name" error={fieldErrors.identifier}>
               <input
-                id="onb-contact"
+                {...noteProps('identifier')}
                 type="text"
                 autoComplete="username"
-                required
-                value={contactInput}
-                onChange={(e) => {
-                  setContactInput(e.target.value);
-                  if (error) setError(null);
-                }}
-                placeholder="+232 76 000 000 or you@example.com"
-                className="w-full h-12 px-4 rounded-2xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
+                autoCapitalize="none"
+                spellCheck={false}
+                value={identifier}
+                onChange={edit('identifier', setIdentifier)}
+                placeholder="076 123 456"
+                className={inputClass(Boolean(fieldErrors.identifier))}
               />
+            </Field>
+            <div>
+              {passwordField('Password', 'current-password')}
+              <button type="button" onClick={() => goTo('forgot')} className={linkButton}>
+                Forgot password?
+              </button>
             </div>
-
-            <button
-              type="submit"
-              disabled={busy || googleBusy}
-              className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover active:scale-[0.99] disabled:opacity-60 text-on-primary text-sm font-semibold transition-all cursor-pointer"
-            >
-              {busy ? 'Sending code...' : 'Continue'}
+            <button type="submit" disabled={busy} className={primaryButton}>
+              {busy ? 'Signing in…' : 'Sign in'}
             </button>
           </form>
+        )}
 
-          <div className="flex items-center justify-between gap-3 text-xs pt-1">
-            {onStartPinUnlock ? (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => {
-                  const id = contactInput.trim();
-                  if (!id) {
-                    setError('Enter your @handle or email first to unlock with your PIN.');
-                    return;
-                  }
-                  void onStartPinUnlock(id);
-                }}
-                className="font-semibold text-primary hover:underline cursor-pointer whitespace-nowrap"
-              >
-                Unlock with {APP_LOCK_CONFIG.pinLength}-digit PIN
-              </button>
-            ) : (
-              <span className="text-ink-muted">Instant verification · No password required</span>
-            )}
-
-            <button
-              type="button"
-              onClick={() => {
-                setError(null);
-                setInfoMsg(null);
-                setIdentifier(contactInput.trim());
-                setPasswordMode('login');
-                setStep('password');
-              }}
-              className="font-semibold text-ink-muted hover:text-ink hover:underline cursor-pointer whitespace-nowrap"
-            >
-              Use password
-            </button>
-          </div>
-
-          {showGoogleButton && (
-            <div className="space-y-3 pt-1">
-              <div className="relative flex items-center">
-                <div className="flex-1 border-t border-border" />
-                <span className="px-3 text-[11px] font-medium text-ink-subtle uppercase tracking-wider">
-                  Or
-                </span>
-                <div className="flex-1 border-t border-border" />
-              </div>
-
-              <button
-                type="button"
-                disabled={busy || googleBusy}
-                onClick={() => void handleGoogleSignIn()}
-                className="w-full h-12 rounded-2xl border border-border bg-surface hover:bg-surface-muted disabled:opacity-60 text-sm font-semibold text-ink inline-flex items-center justify-center gap-2.5 transition-colors cursor-pointer"
-              >
-                <svg aria-hidden="true" viewBox="0 0 24 24" className="w-4 h-4 shrink-0">
-                  <path
-                    fill="#4285F4"
-                    d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
-                  />
-                  <path
-                    fill="#34A853"
-                    d="M12 24c3.3 0 6.08-1.09 8.11-2.96l-3.88-3.05c-1.09.73-2.49 1.16-4.23 1.16-3.25 0-6.01-2.19-7-5.14H1.01v3.14C3.05 21.2 7.25 24 12 24Z"
-                  />
-                  <path
-                    fill="#FBBC05"
-                    d="M5 14.01c-.25-.73-.39-1.51-.39-2.31s.14-1.58.39-2.31V6.25H1.01A11.99 11.99 0 0 0 0 11.7c0 1.93.46 3.75 1.01 5.45l3.99-3.14Z"
-                  />
-                  <path
-                    fill="#EA4335"
-                    d="M12 4.75c1.8 0 3.41.62 4.68 1.83l3.51-3.51C18.08 1.19 15.3 0 12 0 7.25 0 3.05 2.8 1.01 6.25L5 9.39c.99-2.95 3.75-4.64 7-4.64Z"
-                  />
-                </svg>
-                <span>{googleBusy ? 'Connecting Google...' : 'Continue with Google'}</span>
-              </button>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* STEP 2: 6-DIGIT CONFIRMATION CODE */}
-      {step === 'otp' && (
-        <div className="space-y-5">
-          <div className="pb-4 border-b border-border flex items-start justify-between gap-3">
-            <div>
-              <h2 className={headingClass}>Enter confirmation code</h2>
-              <p className="text-xs text-ink-muted mt-1">
-                Sent to <span className="font-medium text-ink">{destinationMasked}</span>
-              </p>
-            </div>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                setError(null);
-                setSandboxCode(null);
-                setStep('contact');
-              }}
-              className="text-xs font-semibold text-primary hover:underline cursor-pointer whitespace-nowrap shrink-0 min-h-[36px] inline-flex items-center"
-            >
-              Change
-            </button>
-          </div>
-
-          {sandboxCode && (
-            <div className="p-3.5 rounded-2xl bg-primary-soft border border-primary/20 flex items-center justify-between gap-3 text-xs">
-              <div>
-                <span className="text-ink-muted">Preview verification code: </span>
-                <span className="font-mono font-bold text-ink tracking-wider tabular-nums">
-                  {sandboxCode}
-                </span>
-              </div>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => {
-                  const digits = sandboxCode.slice(0, 6).split('');
-                  setOtpDigits(digits);
-                  void submitOtpCode(sandboxCode);
-                }}
-                className="px-3 py-1.5 rounded-xl bg-surface-card border border-border text-xs font-semibold text-primary hover:bg-surface-muted transition-colors cursor-pointer whitespace-nowrap"
-              >
-                Fill &amp; verify
-              </button>
-            </div>
-          )}
-
-          <div className="space-y-3">
-            <div className="grid grid-cols-6 gap-2 sm:gap-3">
-              {otpDigits.map((digit, idx) => (
-                <input
-                  key={idx}
-                  ref={(el) => {
-                    otpRefs.current[idx] = el;
-                  }}
-                  type="text"
-                  inputMode="numeric"
-                  autoComplete={idx === 0 ? 'one-time-code' : 'off'}
-                  maxLength={6}
-                  aria-label={`Verification digit ${idx + 1}`}
-                  disabled={busy}
-                  value={digit}
-                  onChange={(e) => handleOtpDigitChange(idx, e.target.value)}
-                  onKeyDown={(e) => handleOtpKeyDown(idx, e)}
-                  className="h-13 sm:h-14 w-full text-center font-mono text-xl font-bold tabular-nums rounded-2xl border border-border bg-surface text-ink focus:outline-none focus:border-primary disabled:opacity-60"
-                />
-              ))}
-            </div>
-          </div>
-
-          <button
-            type="button"
-            disabled={busy || otpDigits.join('').length !== 6}
-            onClick={() => void submitOtpCode(otpDigits.join(''))}
-            className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-50 text-on-primary text-sm font-semibold transition-colors cursor-pointer"
-          >
-            {busy ? 'Verifying code...' : 'Verify & Continue'}
-          </button>
-
-          <div className="flex items-center justify-between text-xs text-ink-muted pt-1">
-            <span>Didn&apos;t receive a code?</span>
-            <button
-              type="button"
-              disabled={busy || resendCooldown > 0}
-              onClick={() => void sendOtpChallenge(verifiedContact)}
-              className="font-semibold text-primary hover:underline disabled:text-ink-subtle disabled:no-underline cursor-pointer tabular-nums whitespace-nowrap"
-            >
-              {resendCooldown > 0 ? `Resend in ${resendCooldown}s` : 'Resend code'}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* STEP 3: ACCOUNT TYPE & LEGAL / BUSINESS NAME */}
-      {step === 'profile' && (
-        <form onSubmit={handleProfileNext} className="space-y-5">
-          <div className="pb-4 border-b border-border flex items-start justify-between gap-3">
-            <div>
-              <h2 className={headingClass}>What&apos;s your name?</h2>
-              <p className="text-xs text-ink-muted mt-1">
-                Used on transfers, payment receipts, and your wallet profile.
-              </p>
-            </div>
-            <span className="text-xs font-semibold text-ink-subtle tabular-nums whitespace-nowrap">
-              Step 1 of 2
-            </span>
-          </div>
-
-          <div>
-            <span className="block text-xs font-semibold text-ink mb-1.5">Account type</span>
-            <div className="grid grid-cols-2 gap-3">
-              <button
-                type="button"
-                onClick={() => setRole('buyer')}
-                className={`p-3.5 rounded-2xl border text-left transition-colors cursor-pointer ${
-                  role === 'buyer'
-                    ? 'border-primary bg-primary-soft/60 text-ink'
-                    : 'border-border bg-surface text-ink-muted hover:border-border-strong'
-                }`}
-              >
-                <div className="text-xs font-semibold text-ink">Personal Wallet</div>
-                <div className="text-[11px] text-ink-muted mt-0.5">
-                  Send money, pay bills, virtual cards
-                </div>
-              </button>
-              <button
-                type="button"
-                onClick={() => setRole('merchant')}
-                className={`p-3.5 rounded-2xl border text-left transition-colors cursor-pointer ${
-                  role === 'merchant'
-                    ? 'border-primary bg-primary-soft/60 text-ink'
-                    : 'border-border bg-surface text-ink-muted hover:border-border-strong'
-                }`}
-              >
-                <div className="text-xs font-semibold text-ink">Business / Merchant</div>
-                <div className="text-[11px] text-ink-muted mt-0.5">
-                  Checkout API, payouts, webhooks
-                </div>
-              </button>
-            </div>
-          </div>
-
-          <div>
-            <label htmlFor="onb-name" className="block text-xs font-semibold text-ink mb-1.5">
-              {role === 'merchant' ? 'Business or full name' : 'Full name'}
-            </label>
-            <input
-              id="onb-name"
-              type="text"
-              required
-              autoFocus
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder={role === 'merchant' ? 'e.g. Salone Roasters' : 'e.g. Mariama Kamara'}
-              className="w-full h-12 px-4 rounded-2xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
-            />
-          </div>
-
-          {verifiedChannel === 'phone' && (
-            <div>
-              <label htmlFor="onb-rec-email" className="block text-xs font-semibold text-ink mb-1.5">
-                Email address (for receipts &amp; recovery)
-              </label>
-              <input
-                id="onb-rec-email"
-                type="email"
-                required
-                value={recoveryEmail}
-                onChange={(e) => setRecoveryEmail(e.target.value)}
-                placeholder="you@example.com"
-                className="w-full h-12 px-4 rounded-2xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
-              />
-            </div>
-          )}
-
-          <button
-            type="submit"
-            className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover text-on-primary text-sm font-semibold transition-colors cursor-pointer"
-          >
-            Next
-          </button>
-        </form>
-      )}
-
-      {/* STEP 4: CLAIM YOUR @HANDLE (CASHTAG STYLE) */}
-      {step === 'handle' && (
-        <form onSubmit={handleCreateWallet} className="space-y-5">
-          <div className="pb-4 border-b border-border flex items-start justify-between gap-3">
-            <div>
-              <h2 className={headingClass}>Choose your @handle</h2>
-              <p className="text-xs text-ink-muted mt-1">
-                Your unique tag for instant P2P transfers and payment links.
-              </p>
-            </div>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                setError(null);
-                setStep('profile');
-              }}
-              className="text-xs font-semibold text-primary hover:underline cursor-pointer whitespace-nowrap shrink-0"
-            >
-              Back
-            </button>
-          </div>
-
-          <div className="space-y-2.5">
-            <label htmlFor="onb-handle" className="block text-xs font-semibold text-ink">
-              Anbarr @handle
-            </label>
-            <div className="flex items-center h-13 px-4 rounded-2xl border border-border bg-surface focus-within:border-primary">
-              <span className="text-base text-ink-subtle font-mono font-semibold mr-1">@</span>
-              <input
-                id="onb-handle"
-                type="text"
-                required
-                autoFocus
-                value={handle}
-                onChange={(e) =>
-                  setHandle(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 24))
-                }
-                placeholder="yourname"
-                className="w-full bg-transparent text-base text-ink font-mono font-semibold placeholder:text-ink-subtle focus:outline-none"
-              />
-            </div>
-
-            {handleMessage && (
-              <div
-                className={`text-xs font-medium flex items-center gap-1.5 ${
-                  handleStatus === 'available'
-                    ? 'text-success'
-                    : handleStatus === 'taken' || handleStatus === 'invalid'
-                      ? 'text-danger'
-                      : 'text-ink-muted'
-                }`}
-              >
-                <span className="material-symbols-outlined text-[15px]">
-                  {handleStatus === 'available'
-                    ? 'check_circle'
-                    : handleStatus === 'checking'
-                      ? 'hourglass_top'
-                      : 'error'}
-                </span>
-                <span>{handleMessage}</span>
-              </div>
-            )}
-
-            {handleSuggestions.length > 0 && (
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                <span className="text-[11px] text-ink-muted">Try:</span>
-                {handleSuggestions.map((sug) => (
-                  <button
-                    key={sug}
-                    type="button"
-                    onClick={() => setHandle(sug)}
-                    className="px-2.5 py-1 rounded-lg border border-border bg-surface-muted hover:bg-surface-card text-xs font-mono text-ink transition-colors cursor-pointer"
+        {step === 'form' && tab === 'signup' && (
+          <form onSubmit={submitSignUp} noValidate className="space-y-5">
+            <fieldset>
+              <legend className="text-sm font-semibold text-ink mb-1.5">Who is this wallet for?</legend>
+              <div className="grid grid-cols-2 gap-2">
+                {(
+                  [
+                    ['buyer', 'Myself'],
+                    ['merchant', 'My business'],
+                  ] as const
+                ).map(([value, label]) => (
+                  <label
+                    key={value}
+                    className="h-12 px-4 rounded-xl border border-border-strong bg-surface-card flex items-center gap-2.5 text-base text-ink cursor-pointer has-checked:border-primary has-checked:bg-primary-soft has-checked:font-semibold has-focus-visible:outline-2 has-focus-visible:outline-primary"
                   >
-                    @{sug}
-                  </button>
+                    <input
+                      type="radio"
+                      name="auth-role"
+                      value={value}
+                      checked={role === value}
+                      onChange={() => setRole(value)}
+                      className="w-4 h-4 accent-primary"
+                    />
+                    {label}
+                  </label>
                 ))}
               </div>
-            )}
-          </div>
+            </fieldset>
 
-          <button
-            type="submit"
-            disabled={busy || handleStatus === 'taken' || handleStatus === 'invalid'}
-            className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold transition-colors cursor-pointer"
-          >
-            {busy ? 'Creating wallet...' : `Continue to ${APP_LOCK_CONFIG.pinLength}-digit PIN`}
-          </button>
-        </form>
-      )}
-
-      {/* PASSWORD FALLBACK (SIGN IN OR PASSWORD REGISTER) */}
-      {step === 'password' && (
-        <div className="space-y-5">
-          <div className="pb-4 border-b border-border flex items-start justify-between gap-3">
             <div>
-              <h2 className={headingClass}>
-                {passwordMode === 'login' ? 'Sign in with password' : 'Create account with password'}
-              </h2>
-              <p className="text-xs text-ink-muted mt-1">
-                {passwordMode === 'login'
-                  ? 'Enter your email or @handle and account password.'
-                  : 'Set up your wallet details and a strong password.'}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                setError(null);
-                setInfoMsg(null);
-                setStep('contact');
-              }}
-              className="text-xs font-semibold text-primary hover:underline cursor-pointer whitespace-nowrap shrink-0"
-            >
-              Use code instead
-            </button>
-          </div>
-
-          <div className="grid grid-cols-2 gap-1 p-1 bg-surface-muted rounded-xl">
-            <button
-              type="button"
-              onClick={() => {
-                setPasswordMode('login');
-                setError(null);
-              }}
-              className={`h-9 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
-                passwordMode === 'login'
-                  ? 'bg-surface-card text-ink shadow-xs'
-                  : 'text-ink-muted hover:text-ink'
-              }`}
-            >
-              Sign In
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setPasswordMode('register');
-                setError(null);
-              }}
-              className={`h-9 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
-                passwordMode === 'register'
-                  ? 'bg-surface-card text-ink shadow-xs'
-                  : 'text-ink-muted hover:text-ink'
-              }`}
-            >
-              Create Account
-            </button>
-          </div>
-
-          <form onSubmit={handlePasswordSubmit} className="space-y-4">
-            {passwordMode === 'login' ? (
-              <div>
-                <label htmlFor="pw-id" className="block text-xs font-semibold text-ink mb-1.5">
-                  Email or @handle
-                </label>
+              <Field
+                id="auth-name"
+                label={role === 'merchant' ? 'Business name' : 'Full name'}
+                error={fieldErrors.name}
+              >
                 <input
-                  id="pw-id"
+                  {...noteProps('name')}
                   type="text"
-                  required
-                  value={identifier}
-                  onChange={(e) => setIdentifier(e.target.value)}
-                  placeholder="@handle or email@example.com"
-                  className="w-full h-11 px-3.5 rounded-xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
+                  autoComplete={role === 'merchant' ? 'organization' : 'name'}
+                  value={name}
+                  onChange={edit('name', setName)}
+                  onBlur={handleNameBlur}
+                  className={inputClass(Boolean(fieldErrors.name))}
                 />
-              </div>
-            ) : (
-              <>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label htmlFor="pw-name" className="block text-xs font-semibold text-ink mb-1.5">
-                      Full or business name
-                    </label>
-                    <input
-                      id="pw-name"
-                      type="text"
-                      required
-                      value={name}
-                      onChange={(e) => setName(e.target.value)}
-                      placeholder="e.g. Salone Roasters"
-                      className="w-full h-11 px-3.5 rounded-xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="pw-handle" className="block text-xs font-semibold text-ink mb-1.5">
-                      Anbarr @handle
-                    </label>
-                    <div className="flex items-center h-11 px-3.5 rounded-xl border border-border bg-surface focus-within:border-primary">
-                      <span className="text-sm text-ink-subtle font-mono mr-1">@</span>
-                      <input
-                        id="pw-handle"
-                        type="text"
-                        required
-                        value={handle}
-                        onChange={(e) =>
-                          setHandle(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 24))
-                        }
-                        placeholder="yourname"
-                        className="w-full bg-transparent text-sm text-ink font-mono placeholder:text-ink-subtle focus:outline-none"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                <div>
-                  <label htmlFor="pw-email" className="block text-xs font-semibold text-ink mb-1.5">
-                    Email address
-                  </label>
-                  <input
-                    id="pw-email"
-                    type="email"
-                    required
-                    value={recoveryEmail || identifier}
-                    onChange={(e) => {
-                      setRecoveryEmail(e.target.value);
-                      setIdentifier(e.target.value);
-                    }}
-                    placeholder="you@example.com"
-                    className="w-full h-11 px-3.5 rounded-xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
-                  />
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setRole('buyer')}
-                    className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
-                      role === 'buyer'
-                        ? 'border-primary bg-primary-soft/60 text-ink'
-                        : 'border-border bg-surface text-ink-muted'
-                    }`}
-                  >
-                    <div className="text-xs font-semibold text-ink">Personal Wallet</div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setRole('merchant')}
-                    className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
-                      role === 'merchant'
-                        ? 'border-primary bg-primary-soft/60 text-ink'
-                        : 'border-border bg-surface text-ink-muted'
-                    }`}
-                  >
-                    <div className="text-xs font-semibold text-ink">Business / Merchant</div>
-                  </button>
-                </div>
-              </>
-            )}
-
-            <div>
-              <label htmlFor="pw-secret" className="block text-xs font-semibold text-ink mb-1.5">
-                Password
-              </label>
-              <div className="relative">
-                <input
-                  id="pw-secret"
-                  type={showPassword ? 'text' : 'password'}
-                  required
-                  minLength={8}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Minimum 8 characters"
-                  className="w-full h-11 pl-3.5 pr-11 rounded-xl border border-border bg-surface text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
-                />
-                <button
-                  type="button"
-                  aria-label={showPassword ? 'Hide password' : 'Show password'}
-                  onClick={() => setShowPassword(!showPassword)}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 flex items-center justify-center text-ink-subtle hover:text-ink cursor-pointer"
-                >
-                  <span className="material-symbols-outlined text-[18px]">
-                    {showPassword ? 'visibility_off' : 'visibility'}
+              </Field>
+              {handle && !editingHandle && (
+                <p className="mt-1 text-sm text-ink-muted flex items-center flex-wrap gap-x-2">
+                  <span>
+                    People will pay you at{' '}
+                    <span className="font-semibold text-ink break-all">@{handle}</span>
                   </span>
-                </button>
-              </div>
+                  <button type="button" onClick={() => setEditingHandle(true)} className={linkButton}>
+                    Change
+                  </button>
+                </p>
+              )}
             </div>
 
-            <button
-              type="submit"
-              disabled={busy}
-              className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold transition-colors cursor-pointer"
-            >
-              {busy
-                ? 'Please wait...'
-                : passwordMode === 'register'
-                  ? 'Create Account'
-                  : 'Sign In'}
+            {editingHandle && (
+              <Field
+                id="auth-handle"
+                label="Your @name"
+                hint={handleNote || 'Small letters, numbers and _ only.'}
+                error={fieldErrors.handle}
+              >
+                <input
+                  {...noteProps('handle', true)}
+                  type="text"
+                  autoFocus
+                  autoCapitalize="none"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={handle}
+                  onChange={(e) => {
+                    setHandle(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 24));
+                    setHandleNote(null);
+                    if (fieldErrors.handle) setFieldErrors((prev) => ({ ...prev, handle: undefined }));
+                  }}
+                  onBlur={() => void settleHandle(handle, true)}
+                  className={inputClass(Boolean(fieldErrors.handle))}
+                />
+              </Field>
+            )}
+
+            <Field id="auth-phone" label="Mobile number" error={fieldErrors.phone}>
+              <input
+                {...noteProps('phone')}
+                type="tel"
+                autoComplete="tel"
+                value={phone}
+                onChange={edit('phone', setPhone)}
+                placeholder="076 123 456"
+                className={inputClass(Boolean(fieldErrors.phone))}
+              />
+            </Field>
+
+            <Field id="auth-email" label="Email" error={fieldErrors.email}>
+              <input
+                {...noteProps('email')}
+                type="email"
+                autoComplete="email"
+                value={email}
+                onChange={edit('email', setEmail)}
+                className={inputClass(Boolean(fieldErrors.email))}
+              />
+            </Field>
+
+            {passwordField('Password', 'new-password', 'At least 8 characters. You will choose a PIN next.')}
+
+            <button type="submit" disabled={busy} className={primaryButton}>
+              {busy ? 'One moment…' : 'Create account'}
             </button>
           </form>
-        </div>
-      )}
+        )}
+
+        {step === 'form' && options?.google && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void signInWithGoogle()}
+            className="mt-3 w-full h-13 rounded-xl border border-border-strong bg-surface-card hover:bg-surface-muted disabled:opacity-60 text-base font-semibold text-ink inline-flex items-center justify-center gap-3 transition-colors cursor-pointer"
+          >
+            <svg aria-hidden="true" viewBox="0 0 24 24" className="w-5 h-5 shrink-0">
+              <path
+                fill="#4285F4"
+                d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+              />
+              <path
+                fill="#34A853"
+                d="M12 24c3.3 0 6.08-1.09 8.11-2.96l-3.88-3.05c-1.09.73-2.49 1.16-4.23 1.16-3.25 0-6.01-2.19-7-5.14H1.01v3.14C3.05 21.2 7.25 24 12 24Z"
+              />
+              <path
+                fill="#FBBC05"
+                d="M5 14.01c-.25-.73-.39-1.51-.39-2.31s.14-1.58.39-2.31V6.25H1.01A11.99 11.99 0 0 0 0 11.7c0 1.93.46 3.75 1.01 5.45l3.99-3.14Z"
+              />
+              <path
+                fill="#EA4335"
+                d="M12 4.75c1.8 0 3.41.62 4.68 1.83l3.51-3.51C18.08 1.19 15.3 0 12 0 7.25 0 3.05 2.8 1.01 6.25L5 9.39c.99-2.95 3.75-4.64 7-4.64Z"
+              />
+            </svg>
+            Continue with Google
+          </button>
+        )}
+
+        {step === 'confirm-email' && (
+          <form onSubmit={submitEmailCode} noValidate className="space-y-5">
+            {heading(
+              'Check your email',
+              <>
+                We sent a code to <span className="font-semibold text-ink break-all">{codeSentTo}</span>.
+                Look in spam if it is not there.
+              </>,
+            )}
+            {codeField}
+            <button type="submit" disabled={busy} className={primaryButton}>
+              {busy ? 'Checking…' : 'Confirm and create account'}
+            </button>
+            <button type="button" onClick={() => goTo('form', 'signup')} className={linkButton}>
+              Back to my details
+            </button>
+          </form>
+        )}
+
+        {step === 'forgot' &&
+          (options && !options.codes.email && !options.codes.phone ? (
+            <div className="space-y-5">
+              {heading(
+                'We cannot reset passwords yet',
+                'A reset needs a code sent to your email, and those emails are not switched on yet. Your account and money are not affected.',
+              )}
+              <button type="button" onClick={() => goTo('form', 'signin')} className={primaryButton}>
+                Back to sign in
+              </button>
+            </div>
+          ) : (
+            <form onSubmit={submitForgot} noValidate className="space-y-5">
+              {heading('Reset your password', 'We will send a code to the email on your account.')}
+              <Field id="auth-identifier" label="Email" error={fieldErrors.identifier}>
+                <input
+                  {...noteProps('identifier')}
+                  type="text"
+                  inputMode="email"
+                  autoComplete="email"
+                  autoCapitalize="none"
+                  autoFocus
+                  value={identifier}
+                  onChange={edit('identifier', setIdentifier)}
+                  className={inputClass(Boolean(fieldErrors.identifier))}
+                />
+              </Field>
+              <button type="submit" disabled={busy} className={primaryButton}>
+                {busy ? 'Sending…' : 'Send code'}
+              </button>
+              <button type="button" onClick={() => goTo('form', 'signin')} className={linkButton}>
+                Back to sign in
+              </button>
+            </form>
+          ))}
+
+        {step === 'new-password' && (
+          <form onSubmit={submitNewPassword} noValidate className="space-y-5">
+            {heading(
+              'Choose a new password',
+              <>
+                If <span className="font-semibold text-ink break-all">{codeSentTo}</span> has an account, a
+                code is on its way.
+              </>,
+            )}
+            {codeField}
+            {passwordField('New password', 'new-password', 'At least 8 characters. You will choose a new PIN next.')}
+            <button type="submit" disabled={busy} className={primaryButton}>
+              {busy ? 'Saving…' : 'Save and sign in'}
+            </button>
+            <button type="button" onClick={() => goTo('form', 'signin')} className={linkButton}>
+              Back to sign in
+            </button>
+          </form>
+        )}
+      </div>
     </div>
   );
 };

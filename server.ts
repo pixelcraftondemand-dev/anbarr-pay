@@ -55,7 +55,7 @@ import {
   verifyWebhookSignatureHeader,
 } from './server/security.ts';
 import { getOrCreateFirebaseUser } from './src/db/users.ts';
-import { adminAuth } from './src/lib/firebase-admin.ts';
+import { verifyFirebaseIdToken } from './src/lib/firebaseToken.ts';
 
 const asyncHandler =
   (fn: (req: Request, res: Response, next: NextFunction) => Promise<void> | void) =>
@@ -565,7 +565,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     // Fallback: verify Firebase ID token JWT if provided directly
     if (token.split('.').length === 3) {
       try {
-        const decoded = await adminAuth.verifyIdToken(token);
+        const decoded = await verifyFirebaseIdToken(token);
         if (decoded?.uid) {
           return await db.getUserByUid(decoded.uid);
         }
@@ -1698,13 +1698,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
     let decoded;
     try {
-      decoded = await adminAuth.verifyIdToken(rawIdToken);
+      decoded = await verifyFirebaseIdToken(rawIdToken);
     } catch {
       res.status(401).json({ error: 'Invalid or expired Google sign-in token. Please try again.' });
       return;
     }
 
-    if (!decoded.email) {
+    // An unverified email must never link to the wallet registered under that address.
+    if (!decoded.email || !decoded.emailVerified) {
       res.status(400).json({ error: 'Google account must include a verified email address.' });
       return;
     }
@@ -1712,7 +1713,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const syncedRow = await getOrCreateFirebaseUser({
       uid: decoded.uid,
       email: decoded.email,
-      name: typeof decoded.name === 'string' ? decoded.name : undefined,
+      name: decoded.name,
     });
     const user = await db.getUserById(syncedRow.id);
     if (!user) {

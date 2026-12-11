@@ -103,6 +103,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
   const [role, setRole] = useState<AccountRole>('buyer');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [acceptedTerms, setAcceptedTerms] = useState(false);
 
   const [code, setCode] = useState('');
   const [codeSentTo, setCodeSentTo] = useState('');
@@ -115,23 +116,6 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const formRef = useRef<HTMLDivElement>(null);
-
-  // Google's library is heavy, so it only loads where Google sign-in really works, and early
-  // enough that the pop-up opens straight from the tap.
-  const googleRef = useRef<(() => Promise<string>) | null>(null);
-  useEffect(() => {
-    if (!options?.google || googleRef.current) return;
-    Promise.all([import('firebase/auth'), import('../lib/firebase')])
-      .then(([{ signInWithPopup }, { auth, googleAuthProvider }]) => {
-        googleRef.current = async () => {
-          const cred = await signInWithPopup(auth, googleAuthProvider);
-          return cred.user.getIdToken();
-        };
-      })
-      .catch(() => {
-        // The button reports the missing connection when it is tapped.
-      });
-  }, [options?.google]);
 
   useEffect(() => {
     if (resendIn <= 0) return;
@@ -270,6 +254,10 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
     if (!EMAIL.test(cleanEmail)) errors.email = 'Enter a full email address, like you@gmail.com.';
     if (password.length < 8) errors.password = 'Use at least 8 characters.';
     if (reject(errors)) return;
+    if (!acceptedTerms) {
+      setError('Accept the Terms and Conditions to create your account.');
+      return;
+    }
 
     void run(async () => {
       const { codes } = await loadAuthOptions();
@@ -334,27 +322,6 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
     if (reject(errors)) return;
     void run(async () => finish(await api.resetPassword({ contact: codeSentTo, code, password })));
   };
-
-  const signInWithGoogle = () =>
-    run(async () => {
-      try {
-        if (!googleRef.current) throw new TypeError('Google library has not loaded');
-        finish(await api.firebaseLogin(await googleRef.current()));
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : '';
-        if (reason.includes('popup-closed-by-user') || reason.includes('cancelled-popup')) return;
-        if (reason.includes('popup-blocked')) {
-          throw new Error(
-            'Your browser blocked the Google window. Allow pop-ups for this site, or use your password.',
-          );
-        }
-        if (reason.includes('network-request-failed')) throw new TypeError(reason);
-        if (reason.includes('auth/')) {
-          throw new Error('Google sign-in did not work. Use your password instead.');
-        }
-        throw err;
-      }
-    });
 
   const passwordField = (label: string, autoComplete: string, hint?: string) => (
     <Field id="auth-password" label={label} hint={hint} error={fieldErrors.password}>
@@ -424,7 +391,11 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
   return (
     <div ref={formRef} className="space-y-6">
       {step === 'form' && (
-        <div role="tablist" aria-label="Sign in or create an account" className="flex border-b border-border">
+        <div
+          role="tablist"
+          aria-label="Sign in or create an account"
+          className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-surface-muted"
+        >
           {(
             [
               ['signin', 'Sign in'],
@@ -439,10 +410,8 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
               aria-selected={tab === id}
               aria-controls="auth-panel"
               onClick={() => goTo('form', id)}
-              className={`flex-1 h-13 -mb-px border-b-2 font-display text-lg font-semibold transition-colors cursor-pointer ${
-                tab === id
-                  ? 'border-primary text-ink'
-                  : 'border-transparent text-ink-muted hover:text-ink'
+              className={`h-11 rounded-lg text-sm font-semibold transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${
+                tab === id ? 'bg-surface-card text-ink shadow-xs' : 'text-ink-muted hover:text-ink'
               }`}
             >
               {label}
@@ -467,6 +436,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
       >
         {step === 'form' && tab === 'signin' && (
           <form onSubmit={submitSignIn} noValidate className="space-y-5">
+            {heading('Welcome back', 'Sign in to your Anbarr Pay wallet.')}
             <Field id="auth-identifier" label="Phone, email or @name" error={fieldErrors.identifier}>
               <input
                 {...noteProps('identifier')}
@@ -494,6 +464,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
 
         {step === 'form' && tab === 'signup' && (
           <form onSubmit={submitSignUp} noValidate className="space-y-5">
+            {heading('Open your wallet', 'Free to open. You will set a PIN after this step.')}
             <fieldset>
               <legend className="text-sm font-semibold text-ink mb-1.5">Who is this wallet for?</legend>
               <div className="grid grid-cols-2 gap-2">
@@ -601,39 +572,40 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
 
             {passwordField('Password', 'new-password', 'At least 8 characters. You will choose a PIN next.')}
 
-            <button type="submit" disabled={busy} className={primaryButton}>
+            <div className="flex items-start gap-3">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={acceptedTerms}
+                aria-labelledby="auth-terms-label"
+                onClick={() => {
+                  setAcceptedTerms((v) => !v);
+                  setError(null);
+                }}
+                className={`relative mt-0.5 h-7 w-12 shrink-0 rounded-full border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${
+                  acceptedTerms ? 'bg-[#2b3fe0] border-[#2b3fe0]' : 'bg-surface-muted border-border-strong'
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`absolute top-0.5 left-0.5 h-5.5 w-5.5 rounded-full bg-white shadow-xs transition-transform ${
+                    acceptedTerms ? 'translate-x-5' : ''
+                  }`}
+                />
+              </button>
+              <span
+                id="auth-terms-label"
+                onClick={() => setAcceptedTerms((v) => !v)}
+                className="text-sm text-ink-muted leading-relaxed cursor-pointer select-none"
+              >
+                I accept the Anbarr Pay Terms and Conditions and Privacy Policy.
+              </span>
+            </div>
+
+            <button type="submit" disabled={busy || !acceptedTerms} className={primaryButton}>
               {busy ? 'One moment…' : 'Create account'}
             </button>
           </form>
-        )}
-
-        {step === 'form' && options?.google && (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void signInWithGoogle()}
-            className="mt-3 w-full h-13 rounded-xl border border-border-strong bg-surface-card hover:bg-surface-muted disabled:opacity-60 text-base font-semibold text-ink inline-flex items-center justify-center gap-3 transition-colors cursor-pointer"
-          >
-            <svg aria-hidden="true" viewBox="0 0 24 24" className="w-5 h-5 shrink-0">
-              <path
-                fill="#4285F4"
-                d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
-              />
-              <path
-                fill="#34A853"
-                d="M12 24c3.3 0 6.08-1.09 8.11-2.96l-3.88-3.05c-1.09.73-2.49 1.16-4.23 1.16-3.25 0-6.01-2.19-7-5.14H1.01v3.14C3.05 21.2 7.25 24 12 24Z"
-              />
-              <path
-                fill="#FBBC05"
-                d="M5 14.01c-.25-.73-.39-1.51-.39-2.31s.14-1.58.39-2.31V6.25H1.01A11.99 11.99 0 0 0 0 11.7c0 1.93.46 3.75 1.01 5.45l3.99-3.14Z"
-              />
-              <path
-                fill="#EA4335"
-                d="M12 4.75c1.8 0 3.41.62 4.68 1.83l3.51-3.51C18.08 1.19 15.3 0 12 0 7.25 0 3.05 2.8 1.01 6.25L5 9.39c.99-2.95 3.75-4.64 7-4.64Z"
-              />
-            </svg>
-            Continue with Google
-          </button>
         )}
 
         {step === 'confirm-email' && (

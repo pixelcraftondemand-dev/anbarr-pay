@@ -89,7 +89,8 @@ CREATE TABLE IF NOT EXISTS transactions (
       'card_load',
       'card_unload',
       'bill_payment',
-      'gateway_checkout'
+      'gateway_checkout',
+      'fundraiser_contribution'
     )
   ),
   status               TEXT NOT NULL CHECK (status IN ('completed', 'in_escrow', 'refunded')),
@@ -221,3 +222,134 @@ CREATE INDEX IF NOT EXISTS idx_idempotency_expires_at
 CREATE INDEX IF NOT EXISTS idx_idempotency_processing_locks
   ON idempotency_keys (locked_until)
   WHERE state = 'processing';
+
+-- ----------------------------------------------------------------------------
+-- 6. KYC Submissions: Identity verification dossiers & review audit trail
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS kyc_submissions (
+  id               TEXT PRIMARY KEY,
+  user_id          TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  tier_requested   TEXT NOT NULL DEFAULT 'verified' CHECK (tier_requested IN ('verified')),
+  status           TEXT NOT NULL DEFAULT 'verified' CHECK (status IN ('pending', 'verified', 'rejected')),
+  full_legal_name  TEXT NOT NULL,
+  date_of_birth    TEXT NOT NULL,
+  nationality      TEXT NOT NULL DEFAULT 'Sierra Leone',
+  address_line     TEXT NOT NULL,
+  city             TEXT NOT NULL,
+  document_type    TEXT NOT NULL CHECK (document_type IN ('nin', 'passport', 'drivers_license', 'business_reg')),
+  id_number_masked TEXT NOT NULL,
+  id_number_hash   TEXT NOT NULL,
+  phone            TEXT NOT NULL,
+  review_notes     TEXT,
+  submitted_at     TEXT NOT NULL,
+  reviewed_at      TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_kyc_user_submitted
+  ON kyc_submissions (user_id, submitted_at DESC);
+
+-- ----------------------------------------------------------------------------
+-- 7. Linked Bank Accounts: Encrypted bank funding & payout rails
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS linked_bank_accounts (
+  id                     TEXT PRIMARY KEY,
+  user_id                TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  bank_code              TEXT NOT NULL,
+  bank_name              TEXT NOT NULL,
+  account_holder_name    TEXT NOT NULL,
+  account_number_enc     TEXT NOT NULL,
+  account_hash           TEXT NOT NULL,
+  last4                  TEXT NOT NULL,
+  masked_account_number  TEXT NOT NULL,
+  account_type           TEXT NOT NULL DEFAULT 'checking' CHECK (account_type IN ('checking', 'savings', 'business')),
+  currency               CHAR(3) NOT NULL DEFAULT 'SLE',
+  routing_or_swift       TEXT,
+  status                 TEXT NOT NULL DEFAULT 'pending_verification' CHECK (status IN ('pending_verification', 'verified')),
+  is_primary             BOOLEAN NOT NULL DEFAULT FALSE,
+  verification_code_hash TEXT,
+  verification_attempts  INTEGER NOT NULL DEFAULT 0 CHECK (verification_attempts >= 0),
+  created_at             TEXT NOT NULL,
+  verified_at            TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_bank_user_created
+  ON linked_bank_accounts (user_id, created_at DESC);
+
+-- ----------------------------------------------------------------------------
+-- 8. Fundraiser Campaigns & Contributions: Crowdfunding campaigns (GoFundMe-style)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS fundraiser_campaigns (
+  id                TEXT PRIMARY KEY,
+  creator_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  creator_name      TEXT NOT NULL,
+  creator_handle    TEXT NOT NULL,
+  title             TEXT NOT NULL,
+  beneficiary_name  TEXT NOT NULL,
+  location          TEXT NOT NULL,
+  category          TEXT NOT NULL CHECK (category IN ('Medical', 'Education', 'Emergency', 'Community', 'Business')),
+  story             TEXT NOT NULL,
+  goal_minor        BIGINT NOT NULL CHECK (goal_minor > 0),
+  raised_minor      BIGINT NOT NULL DEFAULT 0 CHECK (raised_minor >= 0),
+  contributor_count INTEGER NOT NULL DEFAULT 0 CHECK (contributor_count >= 0),
+  status            TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'completed')),
+  deadline_at       TEXT,
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_fundraiser_status_created
+  ON fundraiser_campaigns (status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_fundraiser_creator
+  ON fundraiser_campaigns (creator_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS fundraiser_contributions (
+  id              TEXT PRIMARY KEY,
+  campaign_id     TEXT NOT NULL REFERENCES fundraiser_campaigns(id) ON DELETE CASCADE,
+  donor_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  donor_name      TEXT NOT NULL,
+  donor_handle    TEXT NOT NULL,
+  is_anonymous    BOOLEAN NOT NULL DEFAULT FALSE,
+  amount_minor    BIGINT NOT NULL CHECK (amount_minor > 0),
+  message         TEXT NOT NULL DEFAULT '',
+  transaction_id  TEXT NOT NULL,
+  created_at      TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_fundraiser_contrib_campaign
+  ON fundraiser_contributions (campaign_id, created_at DESC);
+
+-- ----------------------------------------------------------------------------
+-- 9. Cards: Virtual (SLE/USD) & Tiered Physical / Linked Bank Cards
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS cards (
+  id                  TEXT PRIMARY KEY,
+  user_id             TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  label               TEXT NOT NULL,
+  card_kind           TEXT NOT NULL DEFAULT 'virtual' CHECK (card_kind IN ('virtual', 'physical')),
+  currency            CHAR(3) NOT NULL DEFAULT 'SLE' CHECK (currency IN ('SLE', 'USD')),
+  tier                TEXT NOT NULL DEFAULT 'virtual_sle' CHECK (tier IN ('virtual_sle', 'virtual_usd', 'basic', 'platinum', 'black', 'linked_bank')),
+  network             TEXT NOT NULL DEFAULT 'VISA' CHECK (network IN ('VISA', 'MASTERCARD')),
+  delivery_status     TEXT NOT NULL DEFAULT 'active' CHECK (delivery_status IN ('active', 'ordered', 'shipped')),
+  delivery_method     TEXT,
+  delivery_address    TEXT,
+  issuing_bank        TEXT,
+  last4               TEXT NOT NULL,
+  masked_number       TEXT NOT NULL,
+  full_number_enc     TEXT NOT NULL,
+  expiry              TEXT NOT NULL,
+  cvv_enc             TEXT NOT NULL,
+  balance_minor       BIGINT NOT NULL DEFAULT 0 CHECK (balance_minor >= 0),
+  monthly_limit_minor BIGINT NOT NULL CHECK (monthly_limit_minor > 0),
+  max_balance_minor   BIGINT,
+  allow_online        BOOLEAN NOT NULL DEFAULT TRUE,
+  allow_atm           BOOLEAN NOT NULL DEFAULT FALSE,
+  allow_pos           BOOLEAN NOT NULL DEFAULT FALSE,
+  allow_international BOOLEAN NOT NULL DEFAULT TRUE,
+  frozen              BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at          TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_cards_user_created
+  ON cards (user_id, created_at DESC);
+

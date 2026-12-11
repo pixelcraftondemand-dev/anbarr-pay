@@ -16,7 +16,7 @@ export const Footer: React.FC<FooterProps> = ({ onNavigate }) => {
             onClick={() => onNavigate('overview')}
             className="hover:text-ink transition-colors cursor-pointer whitespace-nowrap"
           >
-            Wallet
+            Accounts
           </button>
           <button
             type="button"

@@ -11,6 +11,43 @@ export type PaymentChannel = 'anbarr' | 'orange' | 'africell' | 'qmoney' | 'bank
 
 export type KycTier = 'standard' | 'verified';
 
+export type KycDocumentType = 'nin' | 'passport' | 'drivers_license' | 'business_reg';
+
+export type BankAccountType = 'checking' | 'savings' | 'business';
+
+export interface KycSubmissionSummary {
+  id: string;
+  tierRequested: KycTier;
+  status: 'pending' | 'verified' | 'rejected';
+  fullLegalName: string;
+  dateOfBirth: string;
+  nationality: string;
+  addressLine: string;
+  city: string;
+  documentType: KycDocumentType;
+  idNumberMasked: string;
+  phone: string;
+  reviewNotes?: string;
+  submittedAt: string;
+  reviewedAt?: string;
+}
+
+export interface LinkedBankAccount {
+  id: string;
+  bankCode: string;
+  bankName: string;
+  accountHolderName: string;
+  last4: string;
+  maskedAccountNumber: string;
+  accountType: BankAccountType;
+  currency: string;
+  routingOrSwift?: string;
+  status: 'pending_verification' | 'verified';
+  isPrimary: boolean;
+  createdAt: string;
+  verifiedAt?: string;
+}
+
 export type TransactionType =
   | 'deposit'
   | 'withdrawal'
@@ -22,6 +59,7 @@ export type TransactionType =
   | 'card_load'
   | 'card_unload'
   | 'bill_payment'
+  | 'fundraiser_contribution'
   | 'gateway_checkout';
 
 export type TransactionStatus = 'completed' | 'in_escrow' | 'refunded';
@@ -147,7 +185,12 @@ export interface SecurityAuditEvent {
     | 'gateway_refund'
     | 'webhook_created'
     | 'webhook_updated'
-    | 'webhook_deleted';
+    | 'webhook_deleted'
+    | 'bank_linked'
+    | 'bank_verified'
+    | 'bank_removed'
+    | 'fundraiser_created'
+    | 'fundraiser_updated';
   method: 'pin' | 'biometric' | 'password' | 'gateway' | 'system';
   outcome: 'success' | 'blocked' | 'failure';
   detail: string;
@@ -261,10 +304,31 @@ export interface PaymentRequest {
   paidAt?: string;
 }
 
+export type CardKind = 'virtual' | 'physical';
+export type CardCurrency = 'SLE' | 'USD';
+export type CardTier =
+  | 'virtual_sle'
+  | 'virtual_usd'
+  | 'basic'
+  | 'platinum'
+  | 'black'
+  | 'linked_bank';
+export type CardNetwork = 'VISA' | 'MASTERCARD';
+export type CardDeliveryStatus = 'active' | 'ordered' | 'shipped';
+export type CardDeliveryMethod = 'delivery' | 'branch_pickup' | 'linked';
+
 export interface VirtualCard {
   id: string;
   userId: string;
   label: string;
+  cardKind: CardKind;
+  currency: CardCurrency;
+  tier: CardTier;
+  network: CardNetwork;
+  deliveryStatus: CardDeliveryStatus;
+  deliveryMethod?: CardDeliveryMethod;
+  deliveryAddress?: string;
+  issuingBank?: string;
   last4: string;
   maskedNumber: string;
   fullNumber?: string;
@@ -272,8 +336,53 @@ export interface VirtualCard {
   cvv?: string;
   balance: number;
   monthlyLimit: number;
+  maxBalance?: number | null;
+  allowOnline: boolean;
+  allowAtm: boolean;
+  allowPos: boolean;
+  allowInternational: boolean;
   frozen: boolean;
   createdAt: string;
+}
+
+export interface PhysicalCardTierInfo {
+  tier: 'basic' | 'platinum' | 'black';
+  name: string;
+  issuanceFeeSle: number;
+  currency: 'USD';
+  network: CardNetwork;
+  monthlyLimitUsd: number;
+  maxBalanceUsd: number | null;
+  invitationOnly: boolean;
+  perks: string[];
+  badgeLabel: string;
+  owned: boolean;
+}
+
+export interface BlackCardInvitationStatus {
+  invited: boolean;
+  kycVerified: boolean;
+  currentBalanceSle: number;
+  requiredBalanceSle: number;
+  settledVolumeSle: number;
+  requiredVolumeSle: number;
+  financialStandingMet: boolean;
+  summary: string;
+}
+
+export interface CardCatalogResponse {
+  slePerUsd: number;
+  virtual: {
+    maxTotal: number;
+    ownedCount: number;
+    hasSle: boolean;
+    hasUsd: boolean;
+    issuanceFeeSle: number;
+    minWalletBalanceSle: number;
+    minInitialLoadSle: number;
+  };
+  physicalTiers: PhysicalCardTierInfo[];
+  blackInvitation: BlackCardInvitationStatus;
 }
 
 export interface SavedRecipient {
@@ -285,6 +394,8 @@ export interface SavedRecipient {
   createdAt: string;
 }
 
+export type MobileTopUpCarrier = 'Orange' | 'Airtel' | 'Tigo' | 'Africell' | 'QCell';
+
 export interface SavedMeter {
   id: string;
   ownerId: string;
@@ -294,8 +405,49 @@ export interface SavedMeter {
   createdAt: string;
 }
 
+export type FundraiserCategory =
+  | 'Medical'
+  | 'Education'
+  | 'Emergency'
+  | 'Community'
+  | 'Business';
+
+export type FundraiserStatus = 'active' | 'paused' | 'completed';
+
+export interface FundraiserCampaign {
+  id: string;
+  creatorId: string;
+  creatorName: string;
+  creatorHandle: string;
+  title: string;
+  beneficiaryName: string;
+  location: string;
+  category: FundraiserCategory;
+  story: string;
+  goalAmount: number;
+  raisedAmount: number;
+  contributorCount: number;
+  status: FundraiserStatus;
+  deadlineAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface FundraiserContribution {
+  id: string;
+  campaignId: string;
+  donorName: string;
+  donorHandle?: string;
+  isAnonymous: boolean;
+  amount: number;
+  message: string;
+  createdAt: string;
+}
+
 export interface WorkspaceSnapshot {
   user: UserProfile;
+  kycSubmission: KycSubmissionSummary | null;
+  linkedBankAccounts: LinkedBankAccount[];
   transactions: LedgerTransaction[];
   totalTransactions: number;
   orders: MarketplaceOrder[];

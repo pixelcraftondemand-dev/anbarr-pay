@@ -4,13 +4,19 @@ import test from 'node:test';
 import { createServerApp } from '../server';
 import { MemoryAnbarrDatabase } from './helpers/memoryStore';
 
-async function startTestServer(options?: { isProd?: boolean }) {
+import type { VerifiedSupabaseIdentity } from '../src/lib/supabase-admin';
+
+async function startTestServer(options?: {
+  isProd?: boolean;
+  verifySupabaseToken?: (accessToken: string) => Promise<VerifiedSupabaseIdentity | null>;
+}) {
   const memDb = new MemoryAnbarrDatabase();
   const { app, close } = await createServerApp({
     db: memDb.asAnbarrDatabase(),
     isProd: options?.isProd ?? false,
     attachVite: false,
     disableWorker: true,
+    verifySupabaseToken: options?.verifySupabaseToken,
   });
 
   const server = http.createServer(app);
@@ -218,6 +224,44 @@ test('Phone OTP onboarding requires recovery email and signs returning phone use
       }),
     });
     assert.equal(completeRes.status, 201);
+    const completeBody = (await completeRes.json()) as { token: string };
+
+    // Set a 4-digit PIN, then verify phone-based unlock-profile and login-pin (used on Shared App URL when OTP webhook is inactive)
+    const setPinRes = await fetch(`${srv.baseUrl}/api/auth/pin`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${completeBody.token}`,
+        'X-Forwarded-For': '203.0.113.21',
+      },
+      body: JSON.stringify({ pin: '4829' }),
+    });
+    assert.equal(setPinRes.status, 200);
+
+    const unlockByPhone = await fetch(
+      `${srv.baseUrl}/api/auth/unlock-profile?identifier=${encodeURIComponent('+232 76 555 888')}`,
+      { headers: { 'X-Forwarded-For': '203.0.113.21' } },
+    );
+    assert.equal(unlockByPhone.status, 200);
+    const unlockBody = (await unlockByPhone.json()) as {
+      found: boolean;
+      profile?: { handle: string };
+    };
+    assert.equal(unlockBody.found, true);
+    assert.equal(unlockBody.profile?.handle, '@freetown_fresh');
+
+    const pinLoginByPhone = await fetch(`${srv.baseUrl}/api/auth/login-pin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.21' },
+      body: JSON.stringify({ identifier: '+232 76 555 888', pin: '4829' }),
+    });
+    assert.equal(pinLoginByPhone.status, 200);
+    const pinLoginBody = (await pinLoginByPhone.json()) as {
+      token: string;
+      snapshot: { user: { handle: string } };
+    };
+    assert.ok(pinLoginBody.token);
+    assert.equal(pinLoginBody.snapshot.user.handle, '@freetown_fresh');
 
     // 2. Returning phone user signs back in directly via OTP verify
     const start2 = await fetch(`${srv.baseUrl}/api/auth/otp/start`, {
@@ -304,5 +348,93 @@ test('OTP verify locks out after 5 wrong guesses and production fallback never e
     if (prevWebhook !== undefined) {
       process.env.OTP_DELIVERY_WEBHOOK_URL = prevWebhook;
     }
+  }
+});
+
+test('Supabase auth verifies access token, creates/links wallet user, and rejects invalid tokens', async () => {
+  const unconfiguredSrv = await startTestServer();
+  try {
+    const cfgRes = await fetch(`${unconfiguredSrv.baseUrl}/api/auth/supabase-config`);
+    assert.equal(cfgRes.status, 200);
+    const cfgBody = (await cfgRes.json()) as { enabled: boolean; url: string; anonKey: string };
+    assert.equal(cfgBody.enabled, false);
+
+    const noCfgLogin = await fetch(`${unconfiguredSrv.baseUrl}/api/auth/supabase`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.40' },
+      body: JSON.stringify({ accessToken: 'fake-token' }),
+    });
+    assert.equal(noCfgLogin.status, 503);
+  } finally {
+    await unconfiguredSrv.stop();
+  }
+
+  const srv = await startTestServer({
+    verifySupabaseToken: async (token) => {
+      if (token === 'valid-supa-token-1') {
+        return {
+          uid: 'supa-uuid-1234',
+          email: 'aminata@example.com',
+          name: 'Aminata Sesay',
+        };
+      }
+      return null;
+    },
+  });
+
+  try {
+    const missing = await fetch(`${srv.baseUrl}/api/auth/supabase`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.41' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(missing.status, 401);
+
+    const bad = await fetch(`${srv.baseUrl}/api/auth/supabase`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer invalid-token',
+        'X-Forwarded-For': '203.0.113.41',
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(bad.status, 401);
+
+    const first = await fetch(`${srv.baseUrl}/api/auth/supabase`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-supa-token-1',
+        'X-Forwarded-For': '203.0.113.41',
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(first.status, 200);
+    const firstBody = (await first.json()) as {
+      token: string;
+      snapshot: { user: { id: string; email: string; name: string } };
+    };
+    assert.ok(firstBody.token);
+    assert.equal(firstBody.snapshot.user.email, 'aminata@example.com');
+    assert.equal(firstBody.snapshot.user.name, 'Aminata Sesay');
+
+    // Subsequent sign-in with the same Supabase user reuses the exact same wallet ID
+    const second = await fetch(`${srv.baseUrl}/api/auth/supabase`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-supa-token-1',
+        'X-Forwarded-For': '203.0.113.41',
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(second.status, 200);
+    const secondBody = (await second.json()) as {
+      snapshot: { user: { id: string } };
+    };
+    assert.equal(secondBody.snapshot.user.id, firstBody.snapshot.user.id);
+  } finally {
+    await srv.stop();
   }
 });

@@ -1,12 +1,24 @@
 import type {
   AccountRole,
+  BankAccountType,
+  CardCatalogResponse,
+  CardCurrency,
   DirectoryUser,
+  FundraiserCampaign,
+  FundraiserCategory,
+  FundraiserContribution,
+  FundraiserStatus,
   GatewayCheckoutSession,
   IntegrationOverview,
+  KycDocumentType,
+  KycSubmissionSummary,
+  KycTierLimits,
   LedgerTransaction,
+  LinkedBankAccount,
   MarketplaceListing,
   MarketplaceOrder,
   MerchantGatewayKey,
+  MobileTopUpCarrier,
   PaymentChannel,
   PaymentRequest,
   SavedMeter,
@@ -143,13 +155,17 @@ export const api = {
     });
   },
 
-  firebaseLogin(idToken: string) {
-    return request<{ token: string; snapshot: WorkspaceSnapshot }>('/api/auth/firebase', {
+  getSupabaseConfig() {
+    return request<{ enabled: boolean; url: string; anonKey: string }>('/api/auth/supabase-config');
+  },
+
+  supabaseLogin(accessToken: string) {
+    return request<{ token: string; snapshot: WorkspaceSnapshot }>('/api/auth/supabase', {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${idToken}`,
+        Authorization: `Bearer ${accessToken}`,
       },
-      body: JSON.stringify({ idToken }),
+      body: JSON.stringify({ accessToken }),
     });
   },
 
@@ -285,11 +301,77 @@ export const api = {
     return request<WorkspaceSnapshot>('/api/me');
   },
 
-  submitKyc(payload: { phone: string; idReference: string }) {
-    return request<{ snapshot: WorkspaceSnapshot }>('/api/me/kyc', {
-      method: 'PATCH',
+  getKycStatus() {
+    return request<{
+      limits: KycTierLimits;
+      kycSubmission: KycSubmissionSummary | null;
+    }>('/api/me/kyc');
+  },
+
+  submitKyc(payload: {
+    phone: string;
+    idReference: string;
+    fullLegalName?: string;
+    dateOfBirth?: string;
+    nationality?: string;
+    addressLine?: string;
+    city?: string;
+    documentType?: KycDocumentType;
+  }) {
+    return request<{ kycSubmission: KycSubmissionSummary; snapshot: WorkspaceSnapshot }>(
+      '/api/me/kyc',
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  getLinkedBankAccounts() {
+    return request<{ bankAccounts: LinkedBankAccount[] }>('/api/bank-accounts');
+  },
+
+  linkBankAccount(payload: {
+    bankCode: string;
+    bankName: string;
+    accountHolderName: string;
+    accountNumber: string;
+    accountType: BankAccountType;
+    routingOrSwift?: string;
+    verificationMode?: 'instant' | 'micro_deposit';
+  }) {
+    return request<{
+      bankAccount: LinkedBankAccount;
+      sandboxVerificationCode?: string;
+      snapshot: WorkspaceSnapshot;
+    }>('/api/bank-accounts', {
+      method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  verifyLinkedBankAccount(id: string, code: string) {
+    return request<{ bankAccount: LinkedBankAccount; snapshot: WorkspaceSnapshot }>(
+      `/api/bank-accounts/${encodeURIComponent(id)}/verify`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ code }),
+      },
+    );
+  },
+
+  setPrimaryBankAccount(id: string) {
+    return request<{ bankAccount: LinkedBankAccount | null; snapshot: WorkspaceSnapshot }>(
+      `/api/bank-accounts/${encodeURIComponent(id)}/primary`,
+      { method: 'PATCH' },
+    );
+  },
+
+  unlinkBankAccount(id: string) {
+    return request<{ snapshot: WorkspaceSnapshot }>(
+      `/api/bank-accounts/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    );
   },
 
   getTransactions(params: { limit?: number; offset?: number; q?: string; filter?: string } = {}) {
@@ -325,7 +407,12 @@ export const api = {
     });
   },
 
-  deposit(payload: { amount: number; channel: PaymentChannel; note: string }) {
+  deposit(payload: {
+    amount: number;
+    channel: PaymentChannel;
+    note: string;
+    linkedBankAccountId?: string;
+  }) {
     return request<{ transaction: LedgerTransaction; snapshot: WorkspaceSnapshot }>(
       '/api/wallet/deposit',
       { method: 'POST', body: JSON.stringify(payload) },
@@ -336,6 +423,7 @@ export const api = {
     amount: number;
     channel: PaymentChannel;
     destination: string;
+    linkedBankAccountId?: string;
     scaToken: string;
     idempotencyKey?: string;
   }) {
@@ -469,7 +557,112 @@ export const api = {
     );
   },
 
-  createCard(payload: { label: string; monthlyLimit: number; initialBalance: number }) {
+  buyTopUp(payload: {
+    carrier: MobileTopUpCarrier;
+    phoneNumber: string;
+    amount: number;
+    topupType?: 'airtime' | 'data';
+  }) {
+    return request<{ transaction: LedgerTransaction; snapshot: WorkspaceSnapshot }>(
+      '/api/topup',
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+  },
+
+  listFundraisers() {
+    return request<{
+      campaigns: FundraiserCampaign[];
+      myCampaigns: FundraiserCampaign[];
+    }>('/api/fundraisers');
+  },
+
+  getFundraiser(id: string) {
+    return request<{
+      campaign: FundraiserCampaign;
+      contributions: FundraiserContribution[];
+    }>(`/api/fundraisers/${encodeURIComponent(id)}`);
+  },
+
+  createFundraiser(payload: {
+    title: string;
+    beneficiaryName: string;
+    location: string;
+    category: FundraiserCategory;
+    goalAmount: number;
+    story: string;
+    deadlineAt?: string;
+  }) {
+    return request<{ campaign: FundraiserCampaign; snapshot: WorkspaceSnapshot }>(
+      '/api/fundraisers',
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+  },
+
+  updateFundraiser(
+    id: string,
+    payload: {
+      status?: FundraiserStatus;
+      goalAmount?: number;
+      title?: string;
+      story?: string;
+    },
+  ) {
+    return request<{ campaign: FundraiserCampaign; snapshot: WorkspaceSnapshot }>(
+      `/api/fundraisers/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+    );
+  },
+
+  contributeToFundraiser(
+    id: string,
+    payload: {
+      amount: number;
+      message?: string;
+      isAnonymous?: boolean;
+      scaToken: string;
+      idempotencyKey?: string;
+    },
+  ) {
+    const { idempotencyKey, ...body } = payload;
+    return request<{
+      transaction: LedgerTransaction;
+      campaign: FundraiserCampaign;
+      contribution: FundraiserContribution;
+      snapshot: WorkspaceSnapshot;
+    }>(`/api/fundraisers/${encodeURIComponent(id)}/contribute`, {
+      method: 'POST',
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
+      body: JSON.stringify(body),
+    });
+  },
+
+  getCardCatalog() {
+    return request<CardCatalogResponse>('/api/cards/catalog');
+  },
+
+  createCard(
+    payload:
+      | {
+          requestType: 'virtual';
+          currency: CardCurrency;
+          initialLoadSle: number;
+        }
+      | {
+          requestType: 'physical_tier';
+          tier: 'basic' | 'platinum' | 'black';
+          deliveryMethod: 'delivery' | 'branch_pickup';
+          deliveryAddress: string;
+          initialLoadSle?: number;
+        }
+      | {
+          requestType: 'physical_linked';
+          issuingBank: string;
+          cardNumber: string;
+          expiry: string;
+          cvv: string;
+          currency: CardCurrency;
+        },
+  ) {
     return request<{ card: VirtualCard; snapshot: WorkspaceSnapshot }>('/api/cards', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -497,7 +690,18 @@ export const api = {
     );
   },
 
-  updateCard(id: string, payload: { frozen?: boolean; monthlyLimit?: number }) {
+  updateCard(
+    id: string,
+    payload: {
+      frozen?: boolean;
+      monthlyLimit?: number;
+      activate?: boolean;
+      allowOnline?: boolean;
+      allowAtm?: boolean;
+      allowPos?: boolean;
+      allowInternational?: boolean;
+    },
+  ) {
     return request<{ card: VirtualCard; snapshot: WorkspaceSnapshot }>(
       `/api/cards/${encodeURIComponent(id)}`,
       { method: 'PATCH', body: JSON.stringify(payload) },
@@ -697,7 +901,8 @@ export const api = {
 
 export function computeTransferFee(channel: PaymentChannel, amount: number): number {
   if (channel === 'anbarr' || channel === 'bank') return 0;
-  return Math.min(25, Math.round(amount * 0.005 * 100) / 100);
+  // Must match computeTransferFee() in server.ts: 1%, matching Orange Money's cash-out tariff.
+  return Math.round(amount * 0.01 * 100) / 100;
 }
 
 export function formatSLE(amount: number): string {
@@ -705,6 +910,16 @@ export function formatSLE(amount: number): string {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
+}
+
+export function formatCardMoney(amount: number, currency: CardCurrency): string {
+  if (currency === 'USD') {
+    return `$${amount.toLocaleString('en-US', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
+  }
+  return formatSLE(amount);
 }
 
 export function formatShortDate(iso: string): string {
@@ -753,7 +968,9 @@ export function txTypeLabel(type: TransactionType): string {
     case 'card_unload':
       return 'Card Returned';
     case 'bill_payment':
-      return 'Utility / Tax Payment';
+      return 'Bills & Top-Up';
+    case 'fundraiser_contribution':
+      return 'Fundraiser';
     case 'gateway_checkout':
       return 'Gateway Checkout';
   }

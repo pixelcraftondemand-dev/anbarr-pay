@@ -159,9 +159,21 @@ export function generateUtilityToken(): string {
   return groups.join('-');
 }
 
-export function generateVirtualCardPanDetails() {
-  const digits = Array.from({ length: 12 }, () => crypto.randomInt(0, 10)).join('');
-  const fullRaw = '4520' + digits;
+export function generateVirtualCardPanDetails(network: 'VISA' | 'MASTERCARD' = 'VISA') {
+  const prefix = network === 'MASTERCARD' ? '5399' : '4520';
+  const body = Array.from({ length: 11 }, () => crypto.randomInt(0, 10)).join('');
+  const partial = prefix + body;
+  let sum = 0;
+  for (let i = partial.length - 1; i >= 0; i -= 1) {
+    let d = Number(partial[i]);
+    if ((partial.length - 1 - i) % 2 === 0) {
+      d *= 2;
+      if (d > 9) d -= 9;
+    }
+    sum += d;
+  }
+  const checkDigit = (10 - (sum % 10)) % 10;
+  const fullRaw = partial + String(checkDigit);
   const fullNumber = fullRaw.replace(/(.{4})/g, '$1 ').trim();
   const last4 = fullRaw.slice(-4);
   const maskedNumber = `•••• •••• •••• ${last4}`;

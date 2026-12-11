@@ -28,12 +28,29 @@ export const KYC_TIER_LIMITS: Readonly<Record<KycTier, KycTierPolicy>> = {
     perTransactionMax: 250_000,
     dailyOutflowMax: 1_000_000,
     maxWalletBalance: 5_000_000,
-    maxVirtualCards: 10,
+    maxVirtualCards: 2,
     requiresIdVerification: true,
   },
 };
 
+export type KycDocumentType = 'nin' | 'passport' | 'drivers_license' | 'business_reg';
+
 const VALID_ID_REFERENCE_RE = /^[A-Z0-9-]{6,32}$/;
+const VALID_DOC_TYPES = new Set<KycDocumentType>([
+  'nin',
+  'passport',
+  'drivers_license',
+  'business_reg',
+]);
+
+export function maskIdReference(idReference: string): string {
+  const clean = idReference.trim().toUpperCase();
+  if (clean.length <= 4) return '••••';
+  if (clean.length <= 7) {
+    return `••••${clean.slice(-3)}`;
+  }
+  return `${clean.slice(0, 3)}••••${clean.slice(-3)}`;
+}
 
 export type KycStatusValidationResult =
   | {
@@ -156,6 +173,104 @@ export function validateKycUpgradeSubmission(input: {
   }
 
   return { ok: true, phone, idReference };
+}
+
+/**
+ * Validates a full structured KYC dossier (legal name, 18+ date of birth, residential address,
+ * document type, phone, and ID reference) prior to verification.
+ */
+export function validateStructuredKycSubmission(input: {
+  fullLegalName: string;
+  dateOfBirth: string;
+  nationality?: string;
+  addressLine: string;
+  city: string;
+  documentType: string;
+  phone: string;
+  idReference: string;
+}):
+  | {
+      ok: true;
+      fullLegalName: string;
+      dateOfBirth: string;
+      nationality: string;
+      addressLine: string;
+      city: string;
+      documentType: KycDocumentType;
+      phone: string;
+      idReference: string;
+      idNumberMasked: string;
+    }
+  | { ok: false; error: string } {
+  const base = validateKycUpgradeSubmission({
+    phone: input.phone,
+    idReference: input.idReference,
+  });
+  if (base.ok === false) return base;
+
+  const fullLegalName = input.fullLegalName.trim();
+  if (fullLegalName.length < 2 || fullLegalName.length > 100) {
+    return { ok: false, error: 'Enter your full legal name (2–100 characters).' };
+  }
+
+  const dob = input.dateOfBirth.trim();
+  const dobMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dob);
+  if (!dobMatch) {
+    return { ok: false, error: 'Enter your date of birth in YYYY-MM-DD format.' };
+  }
+  const year = Number(dobMatch[1]);
+  const month = Number(dobMatch[2]);
+  const day = Number(dobMatch[3]);
+  const parsedDob = new Date(Date.UTC(year, month - 1, day));
+  if (
+    parsedDob.getUTCFullYear() !== year ||
+    parsedDob.getUTCMonth() !== month - 1 ||
+    parsedDob.getUTCDate() !== day
+  ) {
+    return { ok: false, error: 'Enter a valid calendar date of birth.' };
+  }
+  const now = new Date();
+  let age = now.getUTCFullYear() - year;
+  const monthDiff = now.getUTCMonth() + 1 - month;
+  if (monthDiff < 0 || (monthDiff === 0 && now.getUTCDate() < day)) {
+    age -= 1;
+  }
+  if (age < 18) {
+    return { ok: false, error: 'You must be at least 18 years old to verify your account.' };
+  }
+  if (age > 115) {
+    return { ok: false, error: 'Enter a valid date of birth.' };
+  }
+
+  const addressLine = input.addressLine.trim();
+  if (addressLine.length < 4 || addressLine.length > 160) {
+    return { ok: false, error: 'Enter your residential or business street address.' };
+  }
+
+  const city = input.city.trim();
+  if (city.length < 2 || city.length > 80) {
+    return { ok: false, error: 'Enter your city or district (e.g. Freetown, Bo, Kenema).' };
+  }
+
+  const rawDocType = input.documentType.trim() as KycDocumentType;
+  if (!VALID_DOC_TYPES.has(rawDocType)) {
+    return { ok: false, error: 'Select a valid government ID or registration document type.' };
+  }
+
+  const nationality = (input.nationality || 'Sierra Leone').trim().slice(0, 60) || 'Sierra Leone';
+
+  return {
+    ok: true,
+    fullLegalName,
+    dateOfBirth: dob,
+    nationality,
+    addressLine,
+    city,
+    documentType: rawDocType,
+    phone: base.phone,
+    idReference: base.idReference,
+    idNumberMasked: maskIdReference(base.idReference),
+  };
 }
 
 /**

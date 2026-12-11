@@ -246,7 +246,7 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
             </div>
             <div className="py-3 flex justify-between gap-4">
               <dt className="text-ink-muted">Network Switching Fee</dt>
-              <dd className="font-mono text-ink tabular-nums">
+              <dd className="font-mono tabular-nums text-ink">
                 {fee === 0 ? 'SLE 0.00 (Free)' : formatSLE(fee)}
               </dd>
             </div>
@@ -370,6 +370,31 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
                   ))}
                 </div>
               )}
+
+              {channel === 'bank' && snapshot.linkedBankAccounts.filter((b) => b.status === 'verified').length > 0 && (
+                <div className="mt-2.5 space-y-1.5">
+                  <div className="text-[11px] font-semibold text-ink-subtle">
+                    Your Verified Linked Banks
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {snapshot.linkedBankAccounts
+                      .filter((b) => b.status === 'verified')
+                      .map((bank) => (
+                        <button
+                          key={bank.id}
+                          type="button"
+                          onClick={() => {
+                            setRecipientInput(`${bank.bankName} ${bank.maskedAccountNumber}`);
+                            setRecipientName(bank.accountHolderName);
+                          }}
+                          className="h-9 px-3 rounded-xl border border-border bg-surface hover:bg-surface-muted text-xs font-medium text-ink cursor-pointer"
+                        >
+                          {bank.bankName} · <span className="font-mono">{bank.maskedAccountNumber}</span>
+                        </button>
+                      ))}
+                  </div>
+                </div>
+              )}
             </div>
 
             <div>
@@ -417,9 +442,9 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
               <span className="text-ink-muted">
                 {channel === 'anbarr' || channel === 'bank'
                   ? 'Zero transfer fee on this channel'
-                  : 'Cross-network payout fee (0.5%, max SLE 25)'}
+                  : 'Cross-network payout fee (1%)'}
               </span>
-              <span className="font-mono font-semibold text-ink tabular-nums">
+              <span className="font-mono font-semibold tabular-nums text-ink">
                 {fee === 0 ? 'SLE 0.00' : formatSLE(fee)}
               </span>
             </div>

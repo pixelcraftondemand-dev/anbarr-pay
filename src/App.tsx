@@ -414,6 +414,8 @@ export default function App() {
                 snapshot={snapshot}
                 onAuthSuccess={handleAuthSuccess}
                 onSnapshotUpdate={handleSnapshotUpdate}
+                onNavigate={handleNavigate}
+                onSelectTransaction={(tx) => setSelectedTx(tx)}
               />
             )}
 

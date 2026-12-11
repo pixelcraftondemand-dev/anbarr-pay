@@ -35,6 +35,7 @@ interface OverviewScreenProps {
   onSnapshotUpdate: (snapshot: WorkspaceSnapshot, toast?: string) => void;
   onLockWallet: () => void;
   onLogout: () => void;
+  onOpenAdmin: () => void;
   onNavigate: (screen: ScreenId) => void;
   onSelectTransaction: (tx: LedgerTransaction) => void;
 }
@@ -83,6 +84,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
   onSnapshotUpdate,
   onLockWallet,
   onLogout,
+  onOpenAdmin,
   onNavigate,
   onSelectTransaction,
 }) => {
@@ -902,7 +904,21 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                   {formatSLE(user.escrowHeldBalance)}
                 </dd>
               </div>
+              <div className="py-2.5 flex justify-between gap-4">
+                <dt className="text-ink-muted">Account ID</dt>
+                <dd className="font-mono text-ink select-all break-all text-right">{user.id}</dd>
+              </div>
             </dl>
+
+            {user.admin && (
+              <button
+                type="button"
+                onClick={onOpenAdmin}
+                className="w-full h-11 rounded-xl border border-border-strong text-sm font-semibold text-ink hover:bg-surface-muted cursor-pointer"
+              >
+                Open admin console
+              </button>
+            )}
 
             {/* App Security Section */}
             <div className="pt-4 border-t border-border space-y-4">

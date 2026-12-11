@@ -14,7 +14,7 @@ export function otpChannels(isProd: boolean): { email: boolean; phone: boolean }
   return { email: resend || !isProd, phone: !isProd };
 }
 
-async function sendCodeByResend(destination: string, code: string) {
+async function sendEmail(to: string, subject: string, text: string) {
   const res = await fetch('https://api.resend.com/emails', {
     method: 'POST',
     headers: {
@@ -23,13 +23,24 @@ async function sendCodeByResend(destination: string, code: string) {
     },
     body: JSON.stringify({
       from: process.env.OTP_FROM_EMAIL!.trim(),
-      to: [destination],
-      subject: `${code} is your Anbarr Pay code`,
-      text: `Your Anbarr Pay code is ${code}. It works for 10 minutes.\n\nNobody from Anbarr Pay will ever ask you for it. If you did not request it, ignore this email.`,
+      to: [to],
+      subject,
+      text,
     }),
     signal: AbortSignal.timeout(8000),
   });
   if (!res.ok) throw new Error(`Resend returned HTTP ${res.status}`);
+}
+
+/** Emails a high or critical security alert to SECURITY_ALERT_EMAIL, when email sending is set up. */
+export async function sendSecurityAlert(alert: { title: string; detail: string; advice: string; severity: string }) {
+  const to = process.env.SECURITY_ALERT_EMAIL?.trim();
+  if (!to || !process.env.RESEND_API_KEY?.trim() || !process.env.OTP_FROM_EMAIL?.trim()) return;
+  await sendEmail(
+    to,
+    `${alert.severity === 'critical' ? 'Urgent' : 'Security alert'}: ${alert.title}`,
+    `${alert.detail}\n\nWhat to do: ${alert.advice}\n\nOpen your Anbarr Pay admin console for the details.`,
+  );
 }
 
 export async function dispatchPinResetOtp(params: {
@@ -72,7 +83,11 @@ export async function dispatchPinResetOtp(params: {
 
   if (params.channel === 'email' && process.env.RESEND_API_KEY?.trim() && process.env.OTP_FROM_EMAIL?.trim()) {
     try {
-      await sendCodeByResend(params.destination, params.code);
+      await sendEmail(
+        params.destination,
+        `${params.code} is your Anbarr Pay code`,
+        `Your Anbarr Pay code is ${params.code}. It works for 10 minutes.\n\nNobody from Anbarr Pay will ever ask you for it. If you did not request it, ignore this email.`,
+      );
       return { ok: true, deliveredVia: 'provider' };
     } catch (err) {
       console.error('[otp] email delivery failed:', err instanceof Error ? err.message : err);

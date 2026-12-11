@@ -175,7 +175,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
         <div className="p-5 sm:p-6 space-y-5">
           {loading ? (
             <div className="py-12 text-center space-y-2">
-              <div className="text-sm font-semibold text-ink">Preparing encrypted checkout...</div>
+              <div className="text-sm font-semibold text-ink">Opening your checkout…</div>
               <div className="text-xs text-ink-muted">Validating merchant session</div>
             </div>
           ) : loadError || !session ? (
@@ -231,12 +231,6 @@ export const GatewayCheckoutScreen: React.FC = () => {
                       <dt className="text-ink-muted">Transaction ID</dt>
                       <dd className="font-mono font-semibold text-ink">{paidTx.id}</dd>
                     </div>
-                    {proofSig && (
-                      <div className="py-2 flex justify-between gap-3">
-                        <dt className="text-ink-muted">HMAC Proof</dt>
-                        <dd className="font-mono text-ink truncate max-w-[190px]">{proofSig}</dd>
-                      </div>
-                    )}
                   </dl>
 
                   <button

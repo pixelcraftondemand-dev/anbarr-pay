@@ -1,0 +1,332 @@
+import crypto from 'node:crypto';
+import { Router, type NextFunction, type Request, type Response } from 'express';
+import type { StoredUser } from './db.ts';
+import { guardId, UNITS, type Guard, type Queryable } from './guard.ts';
+
+/**
+ * The owner's console. Who may enter is decided only here: the signed-in account's id must be in
+ * ADMIN_ACCOUNT_IDS (Vercel), and the person must type their PIN, which opens the console for
+ * 30 minutes. Everyone else gets the same 404 as any page that does not exist.
+ */
+
+const CONSOLE_TTL_MS = 30 * 60_000;
+const PAGE = 25;
+const DAY = 24 * 60 * 60_000;
+
+export const ACCOUNT_HELD_MESSAGE = 'This account is on hold. Please contact Anbarr Pay support.';
+
+export function adminAccountIds(): Set<string> {
+  return new Set(
+    (process.env.ADMIN_ACCOUNT_IDS || '').split(',').map((s) => s.trim().toUpperCase()).filter(Boolean),
+  );
+}
+
+interface AdminDeps {
+  store: Queryable;
+  guard: Guard;
+  requireAuth: (req: Request, res: Response, next: NextFunction) => void;
+  unlockLimiter: (req: Request, res: Response, next: NextFunction) => void;
+  checkPin: (user: StoredUser, pin: string) => Promise<{ ok: true } | { ok: false; status: number; error: string }>;
+  endSessions: (userId: string) => Promise<void>;
+  clientIp: (req: Request) => string;
+}
+
+export async function accountIsHeld(store: Queryable, userId: string): Promise<boolean> {
+  return (await store.query(`SELECT user_id FROM account_holds WHERE user_id = $1`, [userId])).rows.length > 0;
+}
+
+export function createAdminRouter(deps: AdminDeps): Router {
+  const { store, guard } = deps;
+  const router = Router();
+  // Console passes are only valid on this deployment and die with the master key.
+  const passKey = crypto
+    .createHash('sha256')
+    .update(`admin-console:${process.env.ANBARR_MASTER_KEY?.trim() || crypto.randomBytes(32).toString('hex')}`)
+    .digest();
+
+  const bearer = (req: Request) => String(req.headers.authorization || '');
+  const signPass = (userId: string, expires: number, session: string) =>
+    crypto.createHmac('sha256', passKey).update(`${userId}.${expires}.${session}`).digest('base64url');
+  const passIsValid = (req: Request, userId: string) => {
+    const [expires, mac] = String(req.get('x-console-pass') || '').split('.');
+    if (!expires || !mac || !(Number(expires) > Date.now())) return false;
+    const expected = Buffer.from(signPass(userId, Number(expires), bearer(req)));
+    const given = Buffer.from(mac);
+    return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+  };
+
+  const notFound = (res: Response) => res.status(404).json({ error: 'API endpoint not found.' });
+  const run =
+    (fn: (req: Request, res: Response) => Promise<unknown>) => (req: Request, res: Response, next: NextFunction) => {
+      fn(req, res).catch(next);
+    };
+  const text = (value: unknown, max: number) =>
+    (typeof value === 'string' ? value : '').replace(/[\u0000-\u001f<>]/g, ' ').trim().slice(0, max);
+  const offsetOf = (req: Request) => Math.min(100_000, Math.max(0, Math.trunc(Number(req.query.offset) || 0)));
+  const rows = async (sql: string, params: unknown[] = []) => (await store.query(sql, params)).rows;
+  const num = (value: unknown) => Number(value ?? 0);
+  const money = (minor: unknown) => num(minor) / 100;
+
+  async function log(req: Request, res: Response, action: string, target: string | null, detail: string) {
+    await store.query(
+      `INSERT INTO admin_log (id, admin_id, action, target, detail, ip, at) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [guardId('ADM'), (res.locals.user as StoredUser).id, action, target, detail, deps.clientIp(req), Date.now()],
+    );
+  }
+
+  router.use((_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+  // Signed-out visitors also see "not found", so the console's existence is not confirmed.
+  router.use((req, res, next) => (bearer(req).startsWith('Bearer ') ? next() : void notFound(res)));
+  router.use(deps.requireAuth);
+  router.use((_req, res, next) => {
+    const user = res.locals.user as StoredUser;
+    if (!adminAccountIds().has(user.id.toUpperCase())) return void notFound(res);
+    next();
+  });
+
+  router.post('/unlock', deps.unlockLimiter, run(async (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const check = await deps.checkPin(user, text(req.body?.pin, 12));
+    if (check.ok === false) return res.status(check.status).json({ error: check.error });
+    const expires = Date.now() + CONSOLE_TTL_MS;
+    await log(req, res, 'console_opened', null, 'Opened the admin console');
+    return res.json({ pass: `${expires}.${signPass(user.id, expires, bearer(req))}`, expires });
+  }));
+
+  router.use((req, res, next) => {
+    if (!passIsValid(req, (res.locals.user as StoredUser).id)) {
+      res.status(403).json({ error: 'Enter your PIN to open the console.', locked: true });
+      return;
+    }
+    res.locals.consoleOpen = true;
+    next();
+  });
+
+  router.get('/overview', run(async (_req, res) => {
+    const now = Date.now();
+    const twoWeeks = new Date(now - 13 * DAY).toISOString().slice(0, 10);
+    const dayAgo = new Date(now - DAY).toISOString();
+    const [users, signups, flows, pending, held, alerts, sweep, units] = await Promise.all([
+      rows(
+        `SELECT COUNT(*) AS total, SUM(CASE WHEN created_at >= $1 THEN 1 ELSE 0 END) AS today,
+                SUM(CASE WHEN role = 'merchant' THEN 1 ELSE 0 END) AS merchants,
+                COALESCE(SUM(balance_minor + reserved_balance_minor), 0) AS held_money FROM users`,
+        [dayAgo],
+      ),
+      rows(
+        `SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS n FROM users WHERE created_at >= $1 GROUP BY substr(created_at, 1, 10)`,
+        [twoWeeks],
+      ),
+      rows(
+        `SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS n,
+                SUM(CASE WHEN direction = 'debit' THEN amount_minor ELSE 0 END) AS paid,
+                SUM(CASE WHEN type = 'deposit' THEN amount_minor ELSE 0 END) AS topped_up,
+                SUM(CASE WHEN type = 'withdrawal' AND direction = 'debit' THEN amount_minor ELSE 0 END) AS cashed_out,
+                SUM(fee_minor) AS fees
+           FROM transactions WHERE created_at >= $1 AND status NOT IN ('failed', 'refunded')
+          GROUP BY substr(created_at, 1, 10)`,
+        [twoWeeks],
+      ),
+      rows(`SELECT COUNT(*) AS n FROM rail_movements WHERE status IN ('pending', 'processing')`),
+      rows(`SELECT COUNT(*) AS n FROM account_holds`),
+      rows(`SELECT severity, COUNT(*) AS n FROM guard_alerts WHERE status <> 'closed' GROUP BY severity`),
+      rows(`SELECT at FROM guard_state WHERE key = 'sweep'`),
+      rows(`SELECT unit, COUNT(*) AS n FROM guard_alerts WHERE status <> 'closed' GROUP BY unit`),
+    ]);
+    const days = Array.from({ length: 14 }, (_, i) => new Date(now - (13 - i) * DAY).toISOString().slice(0, 10));
+    const open = Object.fromEntries(alerts.map((a) => [a.severity, num(a.n)]));
+    res.json({
+      accounts: { total: num(users[0]?.total), today: num(users[0]?.today), merchants: num(users[0]?.merchants), onHold: num(held[0]?.n) },
+      customerMoney: money(users[0]?.held_money),
+      pendingMovements: num(pending[0]?.n),
+      alerts: { critical: open.critical ?? 0, high: open.high ?? 0, medium: open.medium ?? 0, low: open.low ?? 0 },
+      days: days.map((day) => {
+        const f = flows.find((r) => r.day === day);
+        return {
+          day,
+          signups: num(signups.find((r) => r.day === day)?.n),
+          payments: num(f?.n),
+          paid: money(f?.paid),
+          toppedUp: money(f?.topped_up),
+          cashedOut: money(f?.cashed_out),
+          fees: money(f?.fees),
+        };
+      }),
+      team: Object.entries(UNITS).map(([id, unit]) => ({
+        id, ...unit, open: num(units.find((u) => u.unit === id)?.n),
+      })),
+      lastMoneyCheck: sweep[0] ? num(sweep[0].at) : null,
+    });
+  }));
+
+  const ACCOUNT_COLUMNS = `u.id, u.name, u.handle, u.email, u.phone, u.role, u.kyc_tier, u.id_reference, u.balance_minor,
+    u.reserved_balance_minor, u.created_at, h.reason AS hold_reason, h.at AS held_at`;
+  const toAccount = (r: any) => ({
+    id: r.id,
+    name: r.name,
+    handle: `@${r.handle}`,
+    email: r.email,
+    phone: r.phone,
+    role: r.role,
+    tier: r.kyc_tier,
+    idReference: r.id_reference ?? null,
+    balance: money(r.balance_minor),
+    reserved: money(r.reserved_balance_minor),
+    createdAt: r.created_at,
+    hold: r.held_at ? { reason: r.hold_reason, at: num(r.held_at) } : null,
+  });
+
+  router.get('/accounts', run(async (req, res) => {
+    const q = text(req.query.q, 60).toLowerCase().replace(/^@/, '').replace(/[%_\\]/g, '');
+    const like = `%${q}%`;
+    const list = await rows(
+      `SELECT ${ACCOUNT_COLUMNS}, COALESCE(a.n, 0) AS alerts
+         FROM users u LEFT JOIN account_holds h ON h.user_id = u.id
+         LEFT JOIN (SELECT user_id, COUNT(*) AS n FROM guard_alerts WHERE status <> 'closed' GROUP BY user_id) a ON a.user_id = u.id
+        WHERE lower(u.name) LIKE $1 OR lower(u.handle) LIKE $2 OR lower(u.email) LIKE $3 OR u.phone LIKE $4 OR lower(u.id) LIKE $5
+        ORDER BY u.created_at DESC LIMIT ${PAGE + 1} OFFSET $6`,
+      [like, like, like, like, like, offsetOf(req)],
+    );
+    res.json({
+      accounts: list.slice(0, PAGE).map((r) => ({ ...toAccount(r), alerts: num(r.alerts) })),
+      more: list.length > PAGE,
+    });
+  }));
+
+  const toPayment = (r: any) => ({
+    id: r.id,
+    userId: r.user_id,
+    handle: r.handle ? `@${r.handle}` : null,
+    type: r.type,
+    status: r.status,
+    direction: r.direction,
+    channel: r.channel,
+    amount: money(r.amount_minor),
+    fee: money(r.fee_minor),
+    counterparty: r.counterparty_name,
+    createdAt: r.created_at,
+  });
+  const toAlert = (r: any) => ({
+    id: r.id,
+    unit: UNITS[r.unit as keyof typeof UNITS]?.name ?? r.unit,
+    severity: r.severity,
+    title: r.title,
+    detail: r.detail,
+    advice: r.advice,
+    userId: r.user_id ?? null,
+    handle: r.handle ? `@${r.handle}` : null,
+    ip: r.ip ?? null,
+    status: r.status,
+    resolution: r.resolution ?? null,
+    note: r.note ?? null,
+    hits: num(r.hits),
+    firstAt: num(r.first_at),
+    lastAt: num(r.last_at),
+  });
+
+  router.get('/accounts/:id', run(async (req, res) => {
+    const id = text(req.params.id, 60);
+    const found = await rows(
+      `SELECT ${ACCOUNT_COLUMNS} FROM users u LEFT JOIN account_holds h ON h.user_id = u.id WHERE u.id = $1`, [id],
+    );
+    if (!found[0]) return notFound(res);
+    const [payments, events, alerts] = await Promise.all([
+      rows(`SELECT t.*, NULL AS handle FROM transactions t WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20`, [id]),
+      rows(`SELECT event_type, outcome, detail, created_at FROM security_events WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20`, [id]),
+      rows(`SELECT a.*, NULL AS handle FROM guard_alerts a WHERE user_id = $1 ORDER BY last_at DESC LIMIT 20`, [id]),
+    ]);
+    return res.json({
+      account: toAccount(found[0]),
+      payments: payments.map(toPayment),
+      events: events.map((e) => ({ type: e.event_type, outcome: e.outcome, detail: e.detail, createdAt: e.created_at })),
+      alerts: alerts.map(toAlert),
+    });
+  }));
+
+  router.post('/accounts/:id/hold', run(async (req, res) => {
+    const id = text(req.params.id, 60);
+    const reason = text(req.body?.reason, 200);
+    if (reason.length < 4) return res.status(400).json({ error: 'Write why you are holding this account.' });
+    if (adminAccountIds().has(id.toUpperCase())) return res.status(400).json({ error: 'An admin account cannot be held from here.' });
+    if (!(await rows(`SELECT id FROM users WHERE id = $1`, [id]))[0]) return notFound(res);
+    await store.query(
+      `INSERT INTO account_holds (user_id, reason, held_by, at) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (user_id) DO UPDATE SET reason = excluded.reason, held_by = excluded.held_by, at = excluded.at`,
+      [id, reason, (res.locals.user as StoredUser).id, Date.now()],
+    );
+    await deps.endSessions(id);
+    await log(req, res, 'account_held', id, reason);
+    return res.json({ ok: true });
+  }));
+
+  router.delete('/accounts/:id/hold', run(async (req, res) => {
+    const id = text(req.params.id, 60);
+    await store.query(`DELETE FROM account_holds WHERE user_id = $1`, [id]);
+    await log(req, res, 'hold_removed', id, 'Account can be used again');
+    res.json({ ok: true });
+  }));
+
+  router.post('/accounts/:id/standard-limits', run(async (req, res) => {
+    const id = text(req.params.id, 60);
+    await store.query(`UPDATE users SET kyc_tier = 'standard' WHERE id = $1`, [id]);
+    await log(req, res, 'limits_reduced', id, 'Returned to standard limits');
+    res.json({ ok: true });
+  }));
+
+  router.get('/payments', run(async (req, res) => {
+    const list = await rows(
+      `SELECT t.*, u.handle FROM transactions t LEFT JOIN users u ON u.id = t.user_id
+        ORDER BY t.created_at DESC LIMIT ${PAGE + 1} OFFSET $1`,
+      [offsetOf(req)],
+    );
+    res.json({ payments: list.slice(0, PAGE).map(toPayment), more: list.length > PAGE });
+  }));
+
+  router.get('/alerts', run(async (req, res) => {
+    const closed = req.query.status === 'closed';
+    const list = await rows(
+      `SELECT a.*, u.handle FROM guard_alerts a LEFT JOIN users u ON u.id = a.user_id
+        WHERE a.status ${closed ? '=' : '<>'} 'closed'
+        ORDER BY ${closed ? '' : `CASE a.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, `}a.last_at DESC
+        LIMIT ${PAGE + 1} OFFSET $1`,
+      [offsetOf(req)],
+    );
+    res.json({ alerts: list.slice(0, PAGE).map(toAlert), more: list.length > PAGE });
+  }));
+
+  router.post('/alerts/:id/close', run(async (req, res) => {
+    const resolution = req.body?.resolution === 'confirmed' ? 'confirmed' : 'harmless';
+    const changed = await rows(
+      `UPDATE guard_alerts SET status = 'closed', resolution = $1, note = $2, closed_at = $3, closed_by = $4
+        WHERE id = $5 AND status <> 'closed' RETURNING title`,
+      [resolution, text(req.body?.note, 300) || null, Date.now(), (res.locals.user as StoredUser).id, text(req.params.id, 40)],
+    );
+    if (!changed[0]) return res.status(409).json({ error: 'That alert is already closed.' });
+    await log(req, res, 'alert_closed', text(req.params.id, 40), `${changed[0].title}: ${resolution}`);
+    return res.json({ ok: true });
+  }));
+
+  router.post('/check-now', run(async (req, res) => {
+    await guard.sweep();
+    await log(req, res, 'money_check', null, 'Ran the money check');
+    res.json({ ok: true });
+  }));
+
+  router.get('/log', run(async (_req, res) => {
+    const list = await rows(
+      `SELECT l.*, u.handle FROM admin_log l LEFT JOIN users u ON u.id = l.admin_id ORDER BY l.at DESC LIMIT 50`,
+    );
+    res.json({
+      entries: list.map((r) => ({
+        id: r.id, admin: r.handle ? `@${r.handle}` : r.admin_id, action: r.action, target: r.target ?? null,
+        detail: r.detail, at: num(r.at),
+      })),
+    });
+  }));
+
+  router.use((_req, res) => void notFound(res));
+  return router;
+}

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { MonimeRail, monimeConfigFromEnv, verifyMonimeSignature, type MobileMoneyRail } from './server/monime.ts';
 import { accountPhone, createMobileMoney, MobileMoneyError, publicMovement } from './server/mobileMoney.ts';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,6 +26,8 @@ import {
   type WebhookEndpointMode,
   type WebhookEventType,
 } from './server/db.ts';
+import { ACCOUNT_HELD_MESSAGE, accountIsHeld, adminAccountIds, createAdminRouter } from './server/admin.ts';
+import { createGuard, looksHostile, type Observed, type Queryable } from './server/guard.ts';
 import { createIdempotencyMiddleware } from './server/idempotency.ts';
 import {
   KYC_TIER_LIMITS,
@@ -38,9 +41,11 @@ import {
   generateUtilityToken,
   generateVirtualCardPanDetails,
   otpChannels,
+  sendSecurityAlert,
 } from './server/rails.ts';
 import {
   createRateLimiter,
+  extractClientIp,
   hashPassword,
   hashSha256,
   isValidPin,
@@ -90,6 +95,8 @@ export interface AppServerOptions {
   db?: AnbarrDatabase;
   /** Mobile-money rail. Omitted: Monime from MONIME_* env vars, or none. Null: none. */
   mobileMoneyRail?: MobileMoneyRail | null;
+  /** Where monitoring and the admin console keep their data. Omitted with a custom db: both are off. */
+  monitorStore?: Queryable | null;
   isProd?: boolean;
   attachVite?: boolean;
   disableWorker?: boolean;
@@ -316,6 +323,14 @@ function toPublicSession(s: StoredCheckoutSession) {
   };
 }
 
+class AccountHeldError extends Error {}
+
+/** Keeps a Vercel instance awake until background work is done; elsewhere the process stays up anyway. */
+function keepAlive(work: Promise<unknown>): void {
+  const context = (globalThis as Record<symbol, any>)[Symbol.for('@vercel/request-context')]?.get?.();
+  context?.waitUntil?.(work);
+}
+
 export async function createServerApp(options: AppServerOptions = {}) {
   const IS_PROD = options.isProd ?? process.env.NODE_ENV === 'production';
   // Free practice top-ups must never exist next to a live rail: they could be cashed out as real money.
@@ -323,12 +338,25 @@ export async function createServerApp(options: AppServerOptions = {}) {
     !mobileMoneyRail?.live && (!IS_PROD || process.env.ALLOW_SANDBOX_DEPOSITS === 'true');
 
   const db = options.db ?? new AnbarrDatabase();
+  let monitorStore: Queryable | null = options.monitorStore ?? null;
   // The real database gets the additive mobile-money / DealGuard schema before traffic.
   if (!options.db) {
     const { pool } = await import('./src/db/index.ts');
     const { ensureMobileMoneySchema } = await import('./server/migrations.ts');
     await ensureMobileMoneySchema(pool);
+    const { ensureGuardSchema } = await import('./server/guard.ts');
+    if (options.monitorStore === undefined && (await ensureGuardSchema(pool))) monitorStore = pool;
   }
+  const guard = monitorStore
+    ? createGuard({
+        db: monitorStore,
+        perPaymentMax: (tier) => KYC_TIER_LIMITS[tier === 'verified' ? 'verified' : 'standard'].perTransactionMax,
+        notify: sendSecurityAlert,
+      })
+    : null;
+  const assertNotHeld = async (userId: string) => {
+    if (monitorStore && (await accountIsHeld(monitorStore, userId))) throw new AccountHeldError(ACCOUNT_HELD_MESSAGE);
+  };
 
   const app = express();
   // Trust loopback & private reverse-proxy hops (Cloud Run / Nginx) so req.ip uses the rightmost untrusted client IP and cannot be trivially spoofed
@@ -340,6 +368,44 @@ export async function createServerApp(options: AppServerOptions = {}) {
       (req as unknown as { rawBody?: string }).rawBody = buf.toString('utf8');
     },
   }));
+
+  // Every API request is looked at once it has been answered, so customers never wait for it.
+  const requestEvents = new AsyncLocalStorage<Observed['events']>();
+  if (guard) {
+    app.use('/api', (req, res, next) => {
+      const events: Observed['events'] = [];
+      const path = req.originalUrl.split('?')[0];
+      const identifier = req.body?.identifier;
+      const hostileInput = looksHostile(req.originalUrl, req.body);
+      keepAlive(
+        new Promise<void>((resolve) => {
+          let seen = false;
+          const reviewOnce = () => {
+            if (seen) return;
+            seen = true;
+            // An admin opening a record that is gone is not an intruder.
+            if (res.locals.consoleOpen) return resolve();
+            guard
+              .review({
+                ip: extractClientIp(req),
+                method: req.method,
+                path,
+                status: res.statusCode,
+                userId: (res.locals.user as StoredUser | undefined)?.id,
+                events,
+                identifier: typeof identifier === 'string' ? identifier.trim().toLowerCase() : undefined,
+                secretKey: String(req.headers.authorization || '').startsWith('Bearer sk_anbarr_'),
+                hostileInput,
+              })
+              .then(resolve, resolve);
+          };
+          res.once('finish', reviewOnce);
+          res.once('close', reviewOnce);
+        }),
+      );
+      requestEvents.run(events, next);
+    });
+  }
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -373,7 +439,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     max: 300,
     bucket: 'api:global',
     skip: (req) => req.path === '/health',
-    message: 'Too many API requests from this IP. Please slow down and try again shortly.',
+    message: 'Too many API requests. Please slow down and try again shortly.',
   });
   app.use('/api', globalApiLimiter);
 
@@ -381,49 +447,49 @@ export async function createServerApp(options: AppServerOptions = {}) {
     windowMs: 15 * 60 * 1000,
     max: 10,
     bucket: 'auth:register',
-    message: 'Too many account registration attempts from this IP. Please wait before trying again.',
+    message: 'Too many account registration attempts. Please wait before trying again.',
   });
   const unlockProfileLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 15,
     bucket: 'auth:unlock-profile',
-    message: 'Too many profile lookup attempts from this IP. Wait a few minutes and try again.',
+    message: 'Too many profile lookup attempts. Wait a few minutes and try again.',
   });
   const loginLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 20,
     bucket: 'auth:login',
-    message: 'Too many sign-in attempts from this IP. Wait a few minutes and try again.',
+    message: 'Too many sign-in attempts. Wait a few minutes and try again.',
   });
   const pinLoginLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 20,
     bucket: 'auth:login-pin',
-    message: 'Too many PIN sign-in attempts from this IP. Wait a few minutes and try again.',
+    message: 'Too many PIN sign-in attempts. Wait a few minutes and try again.',
   });
   const pinVerifyLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 25,
     bucket: 'auth:pin-verify',
-    message: 'Too many PIN verification attempts from this IP. Wait a few minutes and try again.',
+    message: 'Too many PIN verification attempts. Wait a few minutes and try again.',
   });
   const scaLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 30,
     bucket: 'auth:sca',
-    message: 'Too many security verification attempts from this IP. Wait a few minutes and try again.',
+    message: 'Too many security verification attempts. Wait a few minutes and try again.',
   });
   const biometricAuthLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 25,
     bucket: 'auth:biometric-login',
-    message: 'Too many biometric sign-in attempts from this IP. Try your PIN or wait a few minutes.',
+    message: 'Too many biometric sign-in attempts. Try your PIN or wait a few minutes.',
   });
   const biometricEnrollLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 25,
     bucket: 'auth:biometric-enroll',
-    message: 'Too many biometric enrollment attempts from this IP. Wait a few minutes and try again.',
+    message: 'Too many biometric enrollment attempts. Wait a few minutes and try again.',
   });
   const otpRequestLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
@@ -441,7 +507,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     windowMs: 15 * 60 * 1000,
     max: 30,
     bucket: 'public:lookup',
-    message: 'Too many lookup requests from this IP. Wait a moment and try again.',
+    message: 'Too many lookup requests. Wait a moment and try again.',
   });
   const directoryLimiter = createRateLimiter({
     windowMs: 5 * 60 * 1000,
@@ -453,13 +519,13 @@ export async function createServerApp(options: AppServerOptions = {}) {
     windowMs: 5 * 60 * 1000,
     max: 60,
     bucket: 'gateway:session-create',
-    message: 'Too many checkout session requests from this IP. Please retry shortly.',
+    message: 'Too many checkout session requests. Please retry shortly.',
   });
   const walletSensitiveLimiter = createRateLimiter({
     windowMs: 5 * 60 * 1000,
     max: 40,
     bucket: 'wallet:sensitive',
-    message: 'Too many high-risk wallet requests from this IP. Please wait a moment.',
+    message: 'Too many high-risk wallet requests. Please wait a moment.',
   });
   const inboundWebhookLimiter = createRateLimiter({
     windowMs: 60 * 1000,
@@ -480,7 +546,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
   function requireInboundRailSignature(req: Request, res: Response, next: NextFunction): void {
     const secret = process.env.PAYOUT_RAIL_SECRET?.trim();
     if (!secret) {
-      res.status(503).json({ error: 'Inbound funding verification secret is not configured.' });
+      res.status(503).json({ error: 'Service unavailable.' });
       return;
     }
     const sigHeader = sanitizeText(req.headers['x-anbarr-rail-signature'], 128);
@@ -489,7 +555,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const a = Buffer.from(sigHeader, 'hex');
     const b = Buffer.from(expected, 'hex');
     if (a.length === 0 || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-      res.status(401).json({ error: 'Invalid funding webhook signature.' });
+      res.status(401).json({ error: 'Not authorised.' });
       return;
     }
     next();
@@ -537,6 +603,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     outcome: StoredSecurityEvent['outcome'],
     detail: string,
   ): Promise<void> {
+    requestEvents.getStore()?.push({ userId, type: eventType, outcome, detail });
     await db.insertSecurityEvent({
       id: newId('SEC'),
       userId,
@@ -549,6 +616,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
   }
 
   async function createSession(userId: string): Promise<string> {
+    await assertNotHeld(userId);
     const rawToken = crypto.randomBytes(32).toString('hex');
     await db.saveSession(hashSha256(rawToken), userId, Date.now() + SESSION_TTL_MS);
     return rawToken;
@@ -570,7 +638,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
       try {
         const decoded = await verifyFirebaseIdToken(token);
         if (decoded?.uid) {
-          return await db.getUserByUid(decoded.uid);
+          const found = await db.getUserByUid(decoded.uid);
+          if (found) await assertNotHeld(found.id);
+          return found;
         }
       } catch {
         return null;
@@ -607,6 +677,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.status(401).json({ error: 'Merchant account unavailable.' });
       return;
     }
+    await assertNotHeld(merchant.id);
     key.lastUsedAt = new Date().toISOString();
     await db.updateMerchantKey(key);
     res.locals.merchantKey = key;
@@ -651,6 +722,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       },
       sandboxDepositsAllowed: sandboxDepositsAllowed(),
       createdAt: user.createdAt,
+      ...(guard && adminAccountIds().has(user.id.toUpperCase()) ? { admin: true } : {}),
     };
   }
 
@@ -832,7 +904,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       }
       const nextCounter = authData.readUInt32BE(33);
       if (cred.counter > 0 && nextCounter > 0 && nextCounter <= cred.counter) {
-        return { ok: false, error: 'Biometric replay counter rejected.' };
+        return { ok: false, error: 'We could not confirm your fingerprint. Use your PIN instead.' };
       }
 
       const validSig = verifyWebAuthnAssertionSignature(
@@ -842,7 +914,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         payload.signature,
       );
       if (!validSig) {
-        return { ok: false, error: 'Biometric cryptographic signature failed.' };
+        return { ok: false, error: 'We could not confirm your fingerprint. Use your PIN instead.' };
       }
 
       cred.counter = nextCounter;
@@ -1757,7 +1829,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       : '';
     const rawIdToken = bearerToken || (typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '');
     if (!rawIdToken) {
-      res.status(401).json({ error: 'Missing Firebase ID token.' });
+      res.status(401).json({ error: 'Google sign-in did not finish. Please try again.' });
       return;
     }
 
@@ -1829,7 +1901,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
     const user = await db.getUserByEmailOrHandle(identifier);
     if (!user) {
-      res.status(401).json({ error: 'Account not found.' });
+      res.status(401).json({ error: 'Those details do not match an account. Check them and try again.' });
       return;
     }
 
@@ -2019,7 +2091,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const target = sanitizeText(req.body?.target, 160).toLowerCase();
     const amountMinor = req.body?.amount !== undefined && req.body?.amount !== null ? toMinor(Number(req.body.amount)) : 0;
     if (!Number.isFinite(amountMinor) || amountMinor < 0) {
-      res.status(400).json({ error: 'Invalid amount for SCA binding.' });
+      res.status(400).json({ error: 'Enter a valid amount.' });
       return;
     }
 
@@ -2296,7 +2368,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       const nextCounter = authData.readUInt32BE(33);
       if (cred.counter > 0 && nextCounter > 0 && nextCounter <= cred.counter) {
         await recordSecurityEvent(user.id, 'login_failed', 'biometric', 'blocked', 'Biometric assertion replay counter rejected');
-        res.status(401).json({ error: 'Biometric replay attempt detected.' });
+        res.status(401).json({ error: 'We could not confirm your fingerprint. Use your PIN instead.' });
         return;
       }
 
@@ -2308,7 +2380,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       );
       if (!validSig) {
         await recordSecurityEvent(user.id, 'login_failed', 'biometric', 'failure', 'Biometric signature verification failed');
-        res.status(401).json({ error: 'Biometric signature verification failed.' });
+        res.status(401).json({ error: 'We could not confirm your fingerprint. Use your PIN instead.' });
         return;
       }
 
@@ -2545,7 +2617,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
     next();
   };
   app.all('/api/internal/rail-sweep', requireCronSecret, asyncHandler(async (_req, res) => {
-    res.json({ resent: await mobileMoney.sweepUnsentPayouts() });
+    const resent = await mobileMoney.sweepUnsentPayouts();
+    await guard?.sweep().catch((err) => console.error('[guard] daily check failed:', err));
+    res.json({ resent });
   }));
   // Operator check of the Monime connection. Never returns the token, Space id or secret.
   app.get('/api/internal/rail-status', requireCronSecret, asyncHandler(async (_req, res) => {
@@ -4651,15 +4725,35 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
   }));
 
+  if (guard && monitorStore) {
+    app.use(
+      '/api/admin',
+      createAdminRouter({
+        store: monitorStore,
+        guard,
+        requireAuth,
+        unlockLimiter: pinVerifyLimiter,
+        checkPin: verifyUserPinWithLockout,
+        endSessions: (userId) => db.revokeAllUserSessions(userId),
+        clientIp: extractClientIp,
+      }),
+    );
+  }
+
   app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    console.error('Unhandled API error:', err);
     if (res.headersSent) return;
-    const message =
-      err instanceof Error && err.message
-        ? err.message
-        : 'Service temporarily unavailable. Please try again shortly.';
-    const status = message.includes('temporarily unavailable') ? 503 : 500;
-    res.status(status).json({ error: message });
+    if (err instanceof AccountHeldError) {
+      res.status(403).json({ error: err.message });
+      return;
+    }
+    const status = Number((err as { status?: unknown })?.status);
+    if (status >= 400 && status < 500) {
+      res.status(status).json({ error: 'That request could not be read. Please try again.' });
+      return;
+    }
+    // The cause stays in the server log; people only learn that it failed.
+    console.error('Unhandled API error:', err);
+    res.status(503).json({ error: 'Service temporarily unavailable. Please try again shortly.' });
   });
 
   // Persistent PostgreSQL-backed webhook retry worker

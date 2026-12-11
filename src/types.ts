@@ -170,6 +170,8 @@ export interface KycTierLimits {
 }
 
 export interface UserProfile {
+  /** Present only for the owner's admin account. The server still checks every admin request. */
+  admin?: boolean;
   id: string;
   name: string;
   handle: string;

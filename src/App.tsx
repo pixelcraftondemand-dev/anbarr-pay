@@ -37,6 +37,9 @@ const CardsScreen = lazy(() =>
 const ReceiptScreen = lazy(() =>
   import('./components/screens/ReceiptScreen').then((m) => ({ default: m.ReceiptScreen })),
 );
+const AdminConsole = lazy(() =>
+  import('./components/screens/AdminConsole').then((m) => ({ default: m.AdminConsole })),
+);
 const GatewayCheckoutScreen = lazy(() =>
   import('./components/screens/GatewayCheckoutScreen').then((m) => ({
     default: m.GatewayCheckoutScreen,
@@ -76,6 +79,7 @@ export default function App() {
     if (typeof window === 'undefined') return false;
     return new URLSearchParams(window.location.search).get('mode') === 'gateway';
   });
+  const [isAdminOpen, setIsAdminOpen] = useState(() => window.location.pathname.replace(/\/+$/, '') === '/admin');
   const [toast, setToast] = useState<ToastState | null>(null);
   const hiddenAtRef = useRef<number | null>(null);
 
@@ -264,6 +268,12 @@ export default function App() {
     handleNavigate('overview');
   };
 
+  const showAdmin = (open: boolean) => {
+    window.history.replaceState({}, '', open ? '/admin' : '/');
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    setIsAdminOpen(open);
+  };
+
   const clearPayCode = () => {
     setPendingPayCode(null);
     const url = new URL(window.location.href);
@@ -323,6 +333,14 @@ export default function App() {
     );
   }
 
+  if (isAdminOpen && snapshot.user.admin) {
+    return (
+      <Suspense fallback={<ScreenFallback />}>
+        <AdminConsole onExit={() => showAdmin(false)} />
+      </Suspense>
+    );
+  }
+
   return (
     <div className="min-h-screen flex flex-col bg-surface text-ink antialiased transition-colors">
       <OfflineIndicator />
@@ -363,6 +381,7 @@ export default function App() {
                 onSnapshotUpdate={handleSnapshotUpdate}
                 onLockWallet={handleLockWallet}
                 onLogout={handleLogout}
+                onOpenAdmin={() => showAdmin(true)}
                 onNavigate={handleNavigate}
                 onSelectTransaction={(tx) => setSelectedTx(tx)}
               />

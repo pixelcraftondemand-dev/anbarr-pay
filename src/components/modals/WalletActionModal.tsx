@@ -1,7 +1,14 @@
-import React, { useState } from 'react';
-import { api, formatSLE } from '../../lib/api';
+import React, { useEffect, useState } from 'react';
+import { api, computeTransferFee, formatSLE } from '../../lib/api';
 import { SecurityChallengeContext, SecurityChallengeModal } from '../SecurityChallengeModal';
-import { PaymentChannel, PaymentRequest, UserProfile, WorkspaceSnapshot } from '../../types';
+import { LinkBankModal } from './LinkBankModal';
+import {
+  LinkedBankAccount,
+  PaymentChannel,
+  PaymentRequest,
+  UserProfile,
+  WorkspaceSnapshot,
+} from '../../types';
 
 export type WalletModalType = 'deposit' | 'withdraw' | 'payment-link' | null;
 
@@ -9,6 +16,8 @@ interface WalletActionModalProps {
   type: WalletModalType;
   availableBalance: number;
   user?: UserProfile;
+  linkedBankAccounts?: LinkedBankAccount[];
+  initialChannel?: PaymentChannel;
   onClose: () => void;
   onUpdated: (snapshot: WorkspaceSnapshot, message: string) => void;
   onPaymentLinkCreated?: (pr: PaymentRequest) => void;
@@ -18,19 +27,56 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
   type,
   availableBalance,
   user,
+  linkedBankAccounts = [],
+  initialChannel,
   onClose,
   onUpdated,
   onPaymentLinkCreated,
 }) => {
   const [amount, setAmount] = useState('');
-  const [channel, setChannel] = useState<PaymentChannel>('orange');
+  const [channel, setChannel] = useState<PaymentChannel>(initialChannel || 'orange');
   const [noteOrDest, setNoteOrDest] = useState('');
+  const [selectedBankId, setSelectedBankId] = useState<string>('');
+  const [useManualBank, setUseManualBank] = useState(false);
+  const [showLinkBank, setShowLinkBank] = useState(false);
+  const [pendingVerifyBank, setPendingVerifyBank] = useState<LinkedBankAccount | null>(null);
+
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [createdLink, setCreatedLink] = useState<PaymentRequest | null>(null);
   const [scaContext, setScaContext] = useState<SecurityChallengeContext | null>(null);
 
+  useEffect(() => {
+    if (!type) return;
+    if (initialChannel) {
+      setChannel(initialChannel);
+    }
+    const primaryVerified =
+      linkedBankAccounts.find((b) => b.isPrimary && b.status === 'verified') ||
+      linkedBankAccounts.find((b) => b.status === 'verified');
+    if (primaryVerified) {
+      setSelectedBankId(primaryVerified.id);
+      setUseManualBank(false);
+    } else if (linkedBankAccounts.length === 0) {
+      setSelectedBankId('');
+    }
+  }, [type, initialChannel, linkedBankAccounts]);
+
   if (!type) return null;
+
+  const parsedWithdrawAmount = Number(amount.replace(/,/g, '').trim());
+  const validWithdrawAmount = Number.isFinite(parsedWithdrawAmount) && parsedWithdrawAmount > 0;
+  const withdrawFee =
+    type === 'withdraw' && validWithdrawAmount
+      ? computeTransferFee(channel, parsedWithdrawAmount)
+      : 0;
+
+  const selectedBank = linkedBankAccounts.find((b) => b.id === selectedBankId) || null;
+  const usingLinkedBank =
+    type !== 'payment-link' &&
+    channel === 'bank' &&
+    !useManualBank &&
+    Boolean(selectedBank);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -42,13 +88,31 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
     }
 
     if (type === 'withdraw') {
-      if (numeric > availableBalance) {
-        setError(`Amount exceeds available balance (${formatSLE(availableBalance)}).`);
+      const totalRequired = Math.round((numeric + withdrawFee) * 100) / 100;
+      if (totalRequired > availableBalance) {
+        setError(
+          withdrawFee > 0
+            ? `Total with fee (${formatSLE(totalRequired)}) exceeds available balance (${formatSLE(availableBalance)}).`
+            : `Amount exceeds available balance (${formatSLE(availableBalance)}).`,
+        );
         return;
       }
-      const dest = noteOrDest.trim();
+
+      if (channel === 'bank' && !useManualBank && selectedBank && selectedBank.status !== 'verified') {
+        setError('Verify your linked bank account before withdrawing to it.');
+        return;
+      }
+
+      const dest = usingLinkedBank && selectedBank
+        ? `${selectedBank.bankName} (${selectedBank.maskedAccountNumber})`
+        : noteOrDest.trim();
+
       if (!dest) {
-        setError('Enter a destination phone number or bank account.');
+        setError(
+          channel === 'bank'
+            ? 'Select a linked bank account or enter an account number.'
+            : 'Enter a destination phone number.',
+        );
         return;
       }
 
@@ -64,6 +128,8 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
         }
         setSubmitting(false);
       }
+
+      const bankIdForWithdraw = usingLinkedBank && selectedBank ? selectedBank.id : undefined;
 
       setScaContext({
         mode: 'action-sca',
@@ -82,9 +148,10 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
               amount: numeric,
               channel,
               destination: dest,
+              linkedBankAccountId: bankIdForWithdraw,
               scaToken,
             });
-            onUpdated(res.snapshot, `Withdrew ${formatSLE(numeric)}`);
+            onUpdated(res.snapshot, `Withdrew ${formatSLE(numeric)} to ${dest}`);
             onClose();
           } catch (err) {
             setError(err instanceof Error ? err.message : 'Withdrawal failed.');
@@ -99,10 +166,20 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
     setSubmitting(true);
     try {
       if (type === 'deposit') {
+        if (channel === 'bank' && !useManualBank && selectedBank && selectedBank.status !== 'verified') {
+          setError('Verify your linked bank account before funding from it.');
+          setSubmitting(false);
+          return;
+        }
         const res = await api.deposit({
           amount: numeric,
           channel,
-          note: noteOrDest.trim() || 'Wallet deposit',
+          linkedBankAccountId: usingLinkedBank && selectedBank ? selectedBank.id : undefined,
+          note:
+            noteOrDest.trim() ||
+            (usingLinkedBank && selectedBank
+              ? `Funded from ${selectedBank.bankName}`
+              : 'Wallet deposit'),
         });
         onUpdated(res.snapshot, `Added ${formatSLE(numeric)} to your wallet`);
         onClose();
@@ -143,7 +220,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
       role="dialog"
       aria-modal="true"
     >
-      <div className="w-full max-w-md bg-surface-card border border-border rounded-t-3xl sm:rounded-3xl p-6 shadow-2xl">
+      <div className="w-full max-w-md max-h-[92vh] overflow-y-auto bg-surface-card border border-border rounded-t-3xl sm:rounded-3xl p-6 shadow-2xl">
         <div className="flex items-center justify-between pb-4 border-b border-border mb-5">
           <h2 className="font-display text-lg font-bold text-ink">
             {type === 'deposit'
@@ -253,7 +330,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
                       key={val}
                       type="button"
                       onClick={() => setChannel(val)}
-                      className={`h-9 px-3 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+                      className={`h-10 px-3 rounded-xl border text-xs font-medium transition-colors cursor-pointer ${
                         channel === val
                           ? 'border-primary bg-primary-soft text-primary font-semibold'
                           : 'border-border bg-surface-card text-ink-muted hover:text-ink'
@@ -266,30 +343,155 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
               </div>
             )}
 
-            <div>
-              <label htmlFor="modal-note" className="block text-xs font-semibold text-ink mb-1.5">
-                {type === 'deposit'
-                  ? 'Reference Note (Optional)'
-                  : type === 'withdraw'
-                    ? 'Destination Phone or Account Number'
-                    : 'Invoice or Item Description'}
-              </label>
-              <input
-                id="modal-note"
-                type="text"
-                required={type !== 'deposit'}
-                value={noteOrDest}
-                onChange={(e) => setNoteOrDest(e.target.value)}
-                placeholder={
-                  type === 'deposit'
-                    ? 'e.g. Opening float'
+            {type !== 'payment-link' && channel === 'bank' && (
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-ink">
+                    Linked Bank Accounts
+                  </span>
+                  {user && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPendingVerifyBank(null);
+                        setShowLinkBank(true);
+                      }}
+                      className="text-xs font-semibold text-primary hover:underline cursor-pointer"
+                    >
+                      + Link bank account
+                    </button>
+                  )}
+                </div>
+
+                {linkedBankAccounts.length > 0 ? (
+                  <div className="space-y-2">
+                    {linkedBankAccounts.map((bank) => {
+                      const selected = !useManualBank && selectedBankId === bank.id;
+                      const verified = bank.status === 'verified';
+                      return (
+                        <div
+                          key={bank.id}
+                          className={`rounded-xl border p-3 transition-colors ${
+                            selected
+                              ? 'border-primary bg-primary-soft/50'
+                              : 'border-border bg-surface'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setUseManualBank(false);
+                                setSelectedBankId(bank.id);
+                              }}
+                              className="flex-1 text-left cursor-pointer min-w-0"
+                            >
+                              <div className="text-xs font-bold text-ink truncate">
+                                {bank.bankName}
+                              </div>
+                              <div className="text-[11px] font-mono text-ink-muted tabular-nums mt-0.5">
+                                {bank.maskedAccountNumber} · {bank.accountType}
+                                {bank.isPrimary ? ' · Primary' : ''}
+                              </div>
+                            </button>
+                            {verified ? (
+                              <span className="text-[11px] font-semibold text-success shrink-0">
+                                Verified
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPendingVerifyBank(bank);
+                                  setShowLinkBank(true);
+                                }}
+                                className="h-8 px-2.5 rounded-lg bg-warning-soft text-warning text-[11px] font-semibold cursor-pointer shrink-0"
+                              >
+                                Verify
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {type === 'withdraw' && (
+                      <button
+                        type="button"
+                        onClick={() => setUseManualBank((m) => !m)}
+                        className="text-xs font-semibold text-ink-muted hover:text-ink cursor-pointer"
+                      >
+                        {useManualBank
+                          ? 'Use a linked bank account instead'
+                          : 'Or enter another bank account manually'}
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-dashed border-border p-3.5 flex items-center justify-between gap-3">
+                    <span className="text-xs text-ink-muted">
+                      No linked bank account yet.
+                    </span>
+                    {user && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPendingVerifyBank(null);
+                          setShowLinkBank(true);
+                        }}
+                        className="h-9 px-3 rounded-xl bg-primary text-on-primary text-xs font-semibold cursor-pointer shrink-0"
+                      >
+                        Link Bank
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {(!usingLinkedBank || type === 'deposit') && (
+              <div>
+                <label htmlFor="modal-note" className="block text-xs font-semibold text-ink mb-1.5">
+                  {type === 'deposit'
+                    ? 'Reference Note (Optional)'
                     : type === 'withdraw'
-                      ? 'e.g. +232 76 123 456 or Bank Account'
-                      : 'e.g. Invoice #104 — Monthly Retainer'
-                }
-                className="w-full h-10 px-3 rounded-lg border border-border bg-surface-card text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
-              />
-            </div>
+                      ? channel === 'bank'
+                        ? 'Bank Name & Account Number'
+                        : 'Destination Phone Number'
+                      : 'Invoice or Item Description'}
+                </label>
+                <input
+                  id="modal-note"
+                  type="text"
+                  required={type !== 'deposit' && !usingLinkedBank}
+                  value={noteOrDest}
+                  onChange={(e) => setNoteOrDest(e.target.value)}
+                  placeholder={
+                    type === 'deposit'
+                      ? 'e.g. Opening float'
+                      : type === 'withdraw'
+                        ? channel === 'bank'
+                          ? 'e.g. Rokel Bank 0014829104'
+                          : 'e.g. +232 76 123 456'
+                        : 'e.g. Invoice #104 — Monthly Retainer'
+                  }
+                  className="w-full h-10 px-3 rounded-lg border border-border bg-surface-card text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
+                />
+              </div>
+            )}
+
+            {type === 'withdraw' && (
+              <div className="p-3 rounded-xl bg-surface-muted text-xs flex items-center justify-between gap-2">
+                <span className="text-ink-muted">
+                  {channel === 'bank'
+                    ? 'Bank transfer fee'
+                    : 'Payout network fee (0.5%, max SLE 25)'}
+                </span>
+                <span className="font-mono font-semibold tabular-nums text-ink">
+                  {withdrawFee === 0 ? 'SLE 0.00' : formatSLE(withdrawFee)}
+                </span>
+              </div>
+            )}
 
             <div className="flex items-center gap-3 pt-2">
               <button
@@ -316,11 +518,29 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
           </form>
         )}
       </div>
+
       <SecurityChallengeModal
         open={Boolean(scaContext)}
         context={scaContext}
         onClose={() => setScaContext(null)}
       />
+
+      {user && (
+        <LinkBankModal
+          open={showLinkBank}
+          user={user}
+          pendingAccount={pendingVerifyBank}
+          onClose={() => {
+            setShowLinkBank(false);
+            setPendingVerifyBank(null);
+          }}
+          onLinked={(nextSnap, msg, linkedAcct) => {
+            onUpdated(nextSnap, msg);
+            setSelectedBankId(linkedAcct.id);
+            setUseManualBank(false);
+          }}
+        />
+      )}
     </div>
   );
 };

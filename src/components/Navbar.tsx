@@ -19,17 +19,16 @@ export const Navbar: React.FC<NavbarProps> = ({
   onNavigate,
   onPrimaryCta,
 }) => {
-  const navItems: Array<{ id: ScreenId; label: string }> = [
-    { id: 'overview', label: 'Wallet' },
-    { id: 'cards', label: 'Cards' },
-    { id: 'services', label: 'Services' },
-    { id: 'send', label: 'Send' },
+  const navItems: Array<{ id: ScreenId; label: string; icon: string }> = [
+    { id: 'overview', label: 'Accounts', icon: 'account_balance_wallet' },
+    { id: 'cards', label: 'Cards', icon: 'credit_card' },
+    { id: 'services', label: 'Services', icon: 'grid_view' },
   ];
 
   return (
     <header className="no-print hidden md:block sticky top-0 z-40 w-full bg-surface-card/90 backdrop-blur-md border-b border-border">
-      <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-8">
-        {/* Zone 1: App Icon + Brand Wordmark */}
+      <div className="mx-auto flex h-15 max-w-6xl items-center justify-between gap-8 px-4 sm:px-6 lg:px-8">
+        {/* Zone 1: Brand Wordmark */}
         <button
           type="button"
           onClick={() => onNavigate('overview')}
@@ -43,12 +42,12 @@ export const Navbar: React.FC<NavbarProps> = ({
           <span>Anbarr Pay</span>
         </button>
 
-        {/* Zone 2: Desktop Single-Line Navigation */}
-        <nav className="hidden md:flex items-center gap-6" aria-label="Primary">
+        {/* Zone 2: Clean 3-Tab Desktop Navigation (Accounts, Cards, Services) */}
+        <nav className="flex items-center gap-7" aria-label="Primary">
           {navItems.map((item) => {
             const active =
               currentScreen === item.id ||
-              (item.id === 'overview' && currentScreen === 'receipt');
+              (item.id === 'overview' && (currentScreen === 'receipt' || currentScreen === 'send'));
             return (
               <a
                 key={item.id}
@@ -58,19 +57,20 @@ export const Navbar: React.FC<NavbarProps> = ({
                   e.preventDefault();
                   onNavigate(item.id);
                 }}
-                className={`relative py-4 text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                className={`relative py-4 inline-flex items-center gap-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
                   active ? 'text-ink font-semibold' : 'text-ink-muted hover:text-ink'
                 }`}
               >
-                {item.label}
+                <span className="material-symbols-outlined text-[18px]">{item.icon}</span>
+                <span>{item.label}</span>
                 {active && <span className="absolute inset-x-0 bottom-0 h-0.5 bg-primary" />}
               </a>
             );
           })}
         </nav>
 
-        {/* Zone 3: Install App, Light/Dark App Theme, Primary Action */}
-        <div className="flex items-center gap-2 shrink-0">
+        {/* Zone 3: Install, Theme Toggle, Primary Action */}
+        <div className="flex items-center gap-2.5 shrink-0">
           <PWAInstallButton />
 
           <button

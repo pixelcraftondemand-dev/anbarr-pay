@@ -8,7 +8,7 @@ interface BottomNavProps {
 
 export const BottomNav: React.FC<BottomNavProps> = ({ currentScreen, onNavigate }) => {
   const tabs: Array<{ id: ScreenId; label: string; icon: string }> = [
-    { id: 'overview', label: 'Wallet', icon: 'account_balance_wallet' },
+    { id: 'overview', label: 'Accounts', icon: 'account_balance_wallet' },
     { id: 'cards', label: 'Cards', icon: 'credit_card' },
     { id: 'services', label: 'Services', icon: 'grid_view' },
   ];

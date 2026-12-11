@@ -155,7 +155,7 @@ export const ReceiptScreen: React.FC<ReceiptScreenProps> = ({
           <div className="p-4 rounded-lg bg-primary-soft border border-primary/20 flex items-center justify-between gap-4">
             <div>
               <div className="text-xs font-semibold text-primary">
-                Utility / Meter Token
+                Utility / Recharge Token
               </div>
               <div className="font-mono text-base font-bold text-ink mt-0.5 select-all">
                 {transaction.receiptToken}

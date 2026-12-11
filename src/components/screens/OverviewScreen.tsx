@@ -18,10 +18,18 @@ import {
 } from '../../lib/api';
 import { registerBiometricCredential } from '../../lib/biometrics';
 import { isPlatformBiometricsSupported } from '../../lib/webauthn';
-import { LedgerTransaction, ScreenId, SecurityAuditEvent, WorkspaceSnapshot } from '../../types';
+import {
+  LedgerTransaction,
+  ScreenId,
+  SecurityAuditEvent,
+  WorkspaceSnapshot,
+} from '../../types';
 
 const WalletActionModal = lazy(() =>
   import('../modals/WalletActionModal').then((m) => ({ default: m.WalletActionModal })),
+);
+const KycVerificationModal = lazy(() =>
+  import('../modals/KycVerificationModal').then((m) => ({ default: m.KycVerificationModal })),
 );
 
 interface OverviewScreenProps {
@@ -56,6 +64,8 @@ function txIconName(tx: LedgerTransaction): string {
       return 'account_balance';
     case 'bill_payment':
       return 'bolt';
+    case 'fundraiser_contribution':
+      return 'volunteer_activism';
     case 'card_load':
     case 'card_unload':
       return 'credit_card';
@@ -107,12 +117,8 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
   const [loadingMoreTx, setLoadingMoreTx] = useState(false);
   const loadMoreTriggerRef = useRef<HTMLDivElement | null>(null);
 
-  // KYC upgrade modal
+  // KYC modal (triggered from Account Sheet or Alerts)
   const [showKycModal, setShowKycModal] = useState(false);
-  const [kycPhone, setKycPhone] = useState('');
-  const [kycIdRef, setKycIdRef] = useState('');
-  const [savingKyc, setSavingKyc] = useState(false);
-  const [kycError, setKycError] = useState<string | null>(null);
 
   // App security (PIN, fingerprint toggle, and auto-lock settings)
   const [biometricsSupported, setBiometricsSupported] = useState(false);
@@ -201,7 +207,10 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
 
   const cardsTotal = useMemo(() => {
     if (!snapshot) return 0;
-    return snapshot.cards.reduce((sum, c) => sum + c.balance, 0);
+    return snapshot.cards.reduce(
+      (sum, c) => sum + (c.currency === 'USD' ? c.balance * 22.5 : c.balance),
+      0,
+    );
   }, [snapshot]);
 
   const totals = useMemo(() => {
@@ -233,19 +242,8 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
     }
   };
 
-  const handleKycSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setKycError(null);
-    setSavingKyc(true);
-    try {
-      const res = await api.submitKyc({ phone: kycPhone.trim(), idReference: kycIdRef.trim() });
-      setShowKycModal(false);
-      onSnapshotUpdate(res.snapshot, 'Account verified for higher limits');
-    } catch (err) {
-      setKycError(err instanceof Error ? err.message : 'Verification failed.');
-    } finally {
-      setSavingKyc(false);
-    }
+  const openWalletModal = (type: WalletModalType) => {
+    setModalType(type);
   };
 
   const handleToggleFingerprint = async () => {
@@ -416,10 +414,10 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
         </div>
       </div>
 
-      {/* Main Responsive Cash-Flow Grid */}
+      {/* Main Responsive Accounts Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* LEFT COLUMN */}
-        <div className="lg:col-span-7 space-y-5">
+        {/* LEFT COLUMN: Current Balance Card + Send / Request / Withdraw Actions */}
+        <div className="lg:col-span-5 space-y-5">
           {/* Hero Balance Carousel Card */}
           <div className="space-y-2.5">
             <div
@@ -455,7 +453,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                         ? 'See current balance'
                         : heroSlide === 1
                           ? 'Escrow balance'
-                          : 'Virtual cards balance'}
+                          : 'Prepaid cards balance'}
                     </span>
                     <span className="material-symbols-outlined text-[17px]">
                       {balanceHidden ? 'visibility_off' : 'visibility'}
@@ -499,7 +497,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                 <div className="flex items-center justify-between gap-3 pt-1">
                   <button
                     type="button"
-                    onClick={() => setModalType('deposit')}
+                    onClick={() => openWalletModal('deposit')}
                     className="h-10 px-4 rounded-full bg-white/20 hover:bg-white/28 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
                   >
                     <span className="w-6 h-6 rounded-full bg-amber-400 text-[#0E1538] flex items-center justify-center">
@@ -533,7 +531,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                       ? 'Available wallet balance'
                       : idx === 1
                         ? 'Escrow balance'
-                        : 'Virtual cards balance'
+                        : 'Prepaid cards balance'
                   }
                   onClick={() => setHeroSlide(idx)}
                   className={`h-2 rounded-full transition-all cursor-pointer ${
@@ -544,12 +542,12 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
             </div>
           </div>
 
-          {/* Cash-Flow Quick Actions */}
-          <div className="grid grid-cols-4 gap-2 sm:gap-3">
+          {/* Core Quick Actions: Send, Request, Withdraw */}
+          <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
             <button
               type="button"
               onClick={() => onNavigate('send')}
-              className="flex flex-col items-center justify-center gap-1.5 py-2.5 rounded-2xl bg-surface-card border border-border hover:bg-surface-muted transition-colors cursor-pointer min-h-[72px]"
+              className="flex flex-col items-center justify-center gap-1.5 py-3 rounded-2xl bg-surface-card border border-border hover:bg-surface-muted transition-colors cursor-pointer min-h-[74px]"
             >
               <span className="w-10 h-10 rounded-full bg-primary-soft text-primary flex items-center justify-center">
                 <span className="material-symbols-outlined text-[20px]">arrow_outward</span>
@@ -559,8 +557,8 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
 
             <button
               type="button"
-              onClick={() => setModalType('payment-link')}
-              className="flex flex-col items-center justify-center gap-1.5 py-2.5 rounded-2xl bg-surface-card border border-border hover:bg-surface-muted transition-colors cursor-pointer min-h-[72px]"
+              onClick={() => openWalletModal('payment-link')}
+              className="flex flex-col items-center justify-center gap-1.5 py-3 rounded-2xl bg-surface-card border border-border hover:bg-surface-muted transition-colors cursor-pointer min-h-[74px]"
             >
               <span className="w-10 h-10 rounded-full bg-primary-soft text-primary flex items-center justify-center">
                 <span className="material-symbols-outlined text-[20px]">south_west</span>
@@ -570,236 +568,14 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
 
             <button
               type="button"
-              onClick={() => onNavigate('services')}
-              className="flex flex-col items-center justify-center gap-1.5 py-2.5 rounded-2xl bg-surface-card border border-border hover:bg-surface-muted transition-colors cursor-pointer min-h-[72px]"
-            >
-              <span className="w-10 h-10 rounded-full bg-primary-soft text-primary flex items-center justify-center">
-                <span className="material-symbols-outlined text-[20px]">qr_code_2</span>
-              </span>
-              <span className="text-xs font-semibold text-ink whitespace-nowrap">Pay</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setModalType('withdraw')}
-              className="flex flex-col items-center justify-center gap-1.5 py-2.5 rounded-2xl bg-surface-card border border-border hover:bg-surface-muted transition-colors cursor-pointer min-h-[72px]"
+              onClick={() => openWalletModal('withdraw')}
+              className="flex flex-col items-center justify-center gap-1.5 py-3 rounded-2xl bg-surface-card border border-border hover:bg-surface-muted transition-colors cursor-pointer min-h-[74px]"
             >
               <span className="w-10 h-10 rounded-full bg-primary-soft text-primary flex items-center justify-center">
                 <span className="material-symbols-outlined text-[20px]">account_balance</span>
               </span>
               <span className="text-xs font-semibold text-ink whitespace-nowrap">Withdraw</span>
             </button>
-          </div>
-
-          {/* Dedicated "Add money to account" Card */}
-          <button
-            type="button"
-            onClick={() => setModalType('deposit')}
-            className="w-full text-left rounded-2xl bg-surface-card border border-border hover:border-primary/40 p-4 flex items-center justify-between gap-4 transition-colors cursor-pointer"
-          >
-            <div className="flex items-center gap-3.5 min-w-0">
-              <span className="w-11 h-11 rounded-2xl bg-primary-soft text-primary flex items-center justify-center shrink-0">
-                <span className="material-symbols-outlined text-[22px]">payments</span>
-              </span>
-              <div className="min-w-0">
-                <div className="font-display text-sm sm:text-base font-bold text-ink">
-                  Add money to account
-                </div>
-                <p className="text-xs text-ink-muted mt-0.5">
-                  Instantly, from Card, Bank or Mobile Money
-                </p>
-              </div>
-            </div>
-            <span className="material-symbols-outlined text-[20px] text-ink-subtle shrink-0">
-              chevron_right
-            </span>
-          </button>
-
-          {/* Insight Card on Mobile */}
-          <div className="lg:hidden">
-            <InsightCard
-              inflow={totals.inflow}
-              outflow={totals.outflow}
-              deposited={totals.deposited}
-              escrow={user.escrowHeldBalance}
-              cardsTotal={cardsTotal}
-              onLoadCard={() => onNavigate('cards')}
-              onAddMoney={() => setModalType('deposit')}
-              onEscrow={() => onNavigate('services')}
-              onViewAll={() => {
-                setShowAllControls(true);
-                ledgerSectionRef.current?.scrollIntoView({ behavior: 'smooth' });
-              }}
-            />
-          </div>
-
-          {/* Recent Transactions */}
-          <section
-            ref={ledgerSectionRef}
-            className="bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-4"
-          >
-            <div className="flex items-center justify-between gap-3">
-              <h2 className="font-display text-lg font-bold text-ink">
-                Transactions {txTotal > 0 ? `(${txTotal})` : ''}
-              </h2>
-
-              <button
-                type="button"
-                onClick={() => setShowAllControls((prev) => !prev)}
-                className="text-xs font-semibold text-primary hover:underline cursor-pointer whitespace-nowrap"
-              >
-                {showAllControls ? 'Hide filters' : 'View all >'}
-              </button>
-            </div>
-
-            {showAllControls && (
-              <div className="space-y-3 pt-1">
-                <div className="relative">
-                  <span className="material-symbols-outlined text-[18px] text-ink-subtle absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none">
-                    search
-                  </span>
-                  <input
-                    type="text"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search recipient, ID, or note..."
-                    className="h-10 w-full pl-9 pr-3 rounded-xl border border-border bg-surface text-xs sm:text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
-                  />
-                </div>
-
-                <div className="flex items-center gap-1 p-1 bg-surface-muted rounded-xl w-fit">
-                  {(
-                    [
-                      ['all', 'All'],
-                      ['credit', 'In'],
-                      ['debit', 'Out'],
-                      ['escrow', 'Escrow'],
-                    ] as Array<[TxFilter, string]>
-                  ).map(([val, label]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      onClick={() => setTxFilter(val)}
-                      className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-                        txFilter === val
-                          ? 'bg-surface-card text-ink shadow-xs'
-                          : 'text-ink-muted hover:text-ink'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {pagedTxs.length === 0 && !loadingMoreTx ? (
-              <div className="py-8 text-center space-y-3">
-                <p className="text-sm font-semibold text-ink">
-                  {snapshot.totalTransactions === 0
-                    ? 'No transactions yet'
-                    : 'No matching transactions'}
-                </p>
-                <p className="text-xs text-ink-muted max-w-xs mx-auto">
-                  {snapshot.totalTransactions === 0
-                    ? 'Add money, send a payment, or pay a link to start recording activity.'
-                    : 'Try clearing your search or filter.'}
-                </p>
-              </div>
-            ) : (
-              <>
-                <div className="divide-y divide-border">
-                  {pagedTxs.map((tx) => (
-                    <button
-                      key={tx.id}
-                      type="button"
-                      onClick={() => {
-                        onSelectTransaction(tx);
-                        onNavigate('receipt');
-                      }}
-                      className="w-full py-3.5 px-2 -mx-2 rounded-2xl hover:bg-surface-muted/70 transition-colors flex items-center justify-between gap-3 text-left cursor-pointer min-h-[60px]"
-                    >
-                      <div className="flex items-center gap-3 min-w-0 flex-1">
-                        <span
-                          className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 ${
-                            tx.direction === 'credit'
-                              ? 'bg-success-soft text-success'
-                              : 'bg-surface-muted text-ink-muted'
-                          }`}
-                        >
-                          <span className="material-symbols-outlined text-[18px]">
-                            {txIconName(tx)}
-                          </span>
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <div className="text-sm font-semibold text-ink truncate">
-                            {tx.counterpartyName}
-                          </div>
-                          <div className="text-xs text-ink-muted mt-0.5 flex items-center gap-1.5 flex-wrap">
-                            <span>{txTypeLabel(tx.type)}</span>
-                            <span aria-hidden="true">·</span>
-                            <span>{formatShortDate(tx.createdAt)}</span>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="text-right shrink-0">
-                        <div
-                          className={`font-mono text-sm font-bold tabular-nums ${
-                            tx.direction === 'credit' ? 'text-success' : 'text-ink'
-                          }`}
-                        >
-                          {tx.direction === 'credit' ? '+' : '-'}
-                          {formatSLE(tx.amount)}
-                        </div>
-                        <div className="text-[11px] font-medium mt-0.5">
-                          {tx.status === 'in_escrow' ? (
-                            <span className="text-warning">In Escrow</span>
-                          ) : tx.status === 'refunded' ? (
-                            <span className="text-ink-muted">Refunded</span>
-                          ) : (
-                            <span className="text-ink-subtle">{channelLabel(tx.channel)}</span>
-                          )}
-                        </div>
-                      </div>
-                    </button>
-                  ))}
-                </div>
-
-                {txHasMore && (
-                  <div ref={loadMoreTriggerRef} className="pt-2 flex justify-center">
-                    <button
-                      type="button"
-                      disabled={loadingMoreTx}
-                      onClick={() => fetchTransactionsPage(pagedTxs.length, true)}
-                      className="h-10 px-4 rounded-xl border border-border hover:bg-surface-muted text-xs font-semibold text-ink cursor-pointer"
-                    >
-                      {loadingMoreTx ? 'Loading...' : 'Load older transactions'}
-                    </button>
-                  </div>
-                )}
-              </>
-            )}
-          </section>
-        </div>
-
-        {/* RIGHT COLUMN (Desktop Insights + Pending Escrow Confirmation if any) */}
-        <div className="lg:col-span-5 space-y-5">
-          <div className="hidden lg:block">
-            <InsightCard
-              inflow={totals.inflow}
-              outflow={totals.outflow}
-              deposited={totals.deposited}
-              escrow={user.escrowHeldBalance}
-              cardsTotal={cardsTotal}
-              onLoadCard={() => onNavigate('cards')}
-              onAddMoney={() => setModalType('deposit')}
-              onEscrow={() => onNavigate('services')}
-              onViewAll={() => {
-                setShowAllControls(true);
-                ledgerSectionRef.current?.scrollIntoView({ behavior: 'smooth' });
-              }}
-            />
           </div>
 
           {activeEscrowOrders.length > 0 && (
@@ -839,7 +615,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                           type="button"
                           disabled={releasingId === order.id}
                           onClick={() => handleReleaseEscrow(order.id)}
-                          className="w-full h-9 rounded-xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-xs font-semibold cursor-pointer"
+                          className="w-full h-10 rounded-xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-xs font-semibold cursor-pointer"
                         >
                           {releasingId === order.id ? 'Releasing...' : 'Confirm & Release'}
                         </button>
@@ -850,6 +626,233 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
               </div>
             </section>
           )}
+        </div>
+
+        {/* RIGHT COLUMN: Unified Activity & Insights (Insights + Transactions blended into one container) */}
+        <div className="lg:col-span-7">
+          <section
+            ref={ledgerSectionRef}
+            className="bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-5"
+          >
+            {/* Header */}
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-baseline gap-2">
+                <h2 className="font-display text-lg font-bold text-ink">
+                  Activity &amp; Insights
+                </h2>
+                {txTotal > 0 && (
+                  <span className="text-xs font-mono text-ink-subtle tabular-nums">
+                    {txTotal} {txTotal === 1 ? 'entry' : 'entries'}
+                  </span>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowAllControls((prev) => !prev)}
+                className="min-h-[36px] px-2.5 rounded-lg text-xs font-semibold text-primary hover:bg-primary-soft/60 cursor-pointer whitespace-nowrap transition-colors"
+              >
+                {showAllControls ? 'Hide filters' : 'Search & filter'}
+              </button>
+            </div>
+
+            {/* Blended Cash-Flow Insights Band */}
+            <div className="space-y-3.5">
+              <div className="grid grid-cols-2 gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <span className="w-9 h-9 rounded-full bg-success-soft text-success flex items-center justify-center shrink-0">
+                    <span className="material-symbols-outlined text-[18px]">south</span>
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-xs text-ink-muted">Incomes</div>
+                    <div className="font-mono text-sm sm:text-base font-bold text-ink tabular-nums truncate">
+                      +{formatSLE(totals.inflow)}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-3 min-w-0">
+                  <span className="w-9 h-9 rounded-full bg-primary-soft text-primary flex items-center justify-center shrink-0">
+                    <span className="material-symbols-outlined text-[18px]">north</span>
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-xs text-ink-muted">Spending</div>
+                    <div className="font-mono text-sm sm:text-base font-bold text-ink tabular-nums truncate">
+                      -{formatSLE(totals.outflow)}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-2xl bg-gradient-to-r from-[#121836] via-[#1B2659] to-[#263580] text-white px-4 py-3 grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => openWalletModal('deposit')}
+                  className="text-left cursor-pointer hover:opacity-90 min-w-0 py-0.5"
+                >
+                  <div className="font-mono text-xs sm:text-sm font-bold tabular-nums truncate">
+                    {formatSLE(totals.deposited)}
+                  </div>
+                  <div className="text-[11px] text-amber-300/90 mt-0.5">Added</div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onNavigate('services')}
+                  className="text-left cursor-pointer hover:opacity-90 min-w-0 py-0.5"
+                >
+                  <div className="font-mono text-xs sm:text-sm font-bold tabular-nums truncate">
+                    {formatSLE(user.escrowHeldBalance)}
+                  </div>
+                  <div className="text-[11px] text-amber-300/90 mt-0.5">In Escrow</div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onNavigate('cards')}
+                  className="text-left cursor-pointer hover:opacity-90 min-w-0 py-0.5"
+                >
+                  <div className="font-mono text-xs sm:text-sm font-bold tabular-nums truncate">
+                    {formatSLE(cardsTotal)}
+                  </div>
+                  <div className="text-[11px] text-amber-300/90 mt-0.5">On Cards</div>
+                </button>
+              </div>
+            </div>
+
+            {/* Search & Filter Controls */}
+            {showAllControls && (
+              <div className="space-y-3 pt-2 border-t border-border">
+                <div className="relative">
+                  <span className="material-symbols-outlined text-[18px] text-ink-subtle absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none">
+                    search
+                  </span>
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search recipient, ID, or note..."
+                    className="h-11 w-full pl-9 pr-3 rounded-xl border border-border bg-surface text-xs sm:text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
+                  />
+                </div>
+
+                <div className="flex items-center gap-1 p-1 bg-surface-muted rounded-xl w-fit">
+                  {(
+                    [
+                      ['all', 'All'],
+                      ['credit', 'In'],
+                      ['debit', 'Out'],
+                      ['escrow', 'Escrow'],
+                    ] as Array<[TxFilter, string]>
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setTxFilter(val)}
+                      className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                        txFilter === val
+                          ? 'bg-surface-card text-ink shadow-xs'
+                          : 'text-ink-muted hover:text-ink'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Blended Transaction Ledger */}
+            <div className="pt-2 border-t border-border">
+              {pagedTxs.length === 0 && !loadingMoreTx ? (
+                <div className="py-8 text-center space-y-2.5">
+                  <p className="text-sm font-semibold text-ink">
+                    {snapshot.totalTransactions === 0
+                      ? 'No transactions yet'
+                      : 'No matching transactions'}
+                  </p>
+                  <p className="text-xs text-ink-muted max-w-xs mx-auto">
+                    {snapshot.totalTransactions === 0
+                      ? 'Add money, send a payment, or pay a link to start recording activity.'
+                      : 'Try clearing your search or filter.'}
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <div className="divide-y divide-border">
+                    {pagedTxs.map((tx) => (
+                      <button
+                        key={tx.id}
+                        type="button"
+                        onClick={() => {
+                          onSelectTransaction(tx);
+                          onNavigate('receipt');
+                        }}
+                        className="w-full py-3.5 px-2 -mx-2 rounded-2xl hover:bg-surface-muted/70 transition-colors flex items-center justify-between gap-3 text-left cursor-pointer min-h-[60px]"
+                      >
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                          <span
+                            className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 ${
+                              tx.direction === 'credit'
+                                ? 'bg-success-soft text-success'
+                                : 'bg-surface-muted text-ink-muted'
+                            }`}
+                          >
+                            <span className="material-symbols-outlined text-[18px]">
+                              {txIconName(tx)}
+                            </span>
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-sm font-semibold text-ink truncate">
+                              {tx.counterpartyName}
+                            </div>
+                            <div className="text-xs text-ink-muted mt-0.5 flex items-center gap-1.5 flex-wrap">
+                              <span>{txTypeLabel(tx.type)}</span>
+                              <span aria-hidden="true">·</span>
+                              <span>{formatShortDate(tx.createdAt)}</span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="text-right shrink-0">
+                          <div
+                            className={`font-mono text-sm font-bold tabular-nums ${
+                              tx.direction === 'credit' ? 'text-success' : 'text-ink'
+                            }`}
+                          >
+                            {tx.direction === 'credit' ? '+' : '-'}
+                            {formatSLE(tx.amount)}
+                          </div>
+                          <div className="text-[11px] font-medium mt-0.5">
+                            {tx.status === 'in_escrow' ? (
+                              <span className="text-warning">In Escrow</span>
+                            ) : tx.status === 'refunded' ? (
+                              <span className="text-ink-muted">Refunded</span>
+                            ) : (
+                              <span className="text-ink-subtle">{channelLabel(tx.channel)}</span>
+                            )}
+                          </div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+
+                  {txHasMore && (
+                    <div ref={loadMoreTriggerRef} className="pt-3 flex justify-center">
+                      <button
+                        type="button"
+                        disabled={loadingMoreTx}
+                        onClick={() => fetchTransactionsPage(pagedTxs.length, true)}
+                        className="h-10 px-4 rounded-xl border border-border hover:bg-surface-muted text-xs font-semibold text-ink cursor-pointer"
+                      >
+                        {loadingMoreTx ? 'Loading...' : 'Load older transactions'}
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </section>
         </div>
       </div>
 
@@ -1054,20 +1057,35 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
             </div>
 
             <div className="space-y-2.5 pt-1">
-              {user.kycTier === 'standard' && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowAccountSheet(false);
-                    setKycPhone(user.phone || '');
-                    setKycError(null);
-                    setShowKycModal(true);
-                  }}
-                  className="w-full h-11 rounded-2xl bg-primary hover:bg-primary-hover text-on-primary text-sm font-semibold cursor-pointer"
-                >
-                  Verify NIN / Business ID
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAccountSheet(false);
+                  setShowKycModal(true);
+                }}
+                className={`w-full h-11 rounded-2xl text-sm font-semibold cursor-pointer ${
+                  user.kycTier === 'standard'
+                    ? 'bg-primary hover:bg-primary-hover text-on-primary'
+                    : 'border border-border hover:bg-surface-muted text-ink'
+                }`}
+              >
+                {user.kycTier === 'standard'
+                  ? 'Verify Identity (KYC)'
+                  : 'View Verified ID & Limits'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAccountSheet(false);
+                  onNavigate('services');
+                }}
+                className="w-full h-11 rounded-2xl border border-border hover:bg-surface-muted text-sm font-semibold text-ink inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <span className="material-symbols-outlined text-[18px]">account_balance</span>
+                <span>
+                  Banking &amp; Linked Accounts ({snapshot.linkedBankAccounts.length})
+                </span>
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -1199,15 +1217,13 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                     type="button"
                     onClick={() => {
                       setShowActivitySheet(false);
-                      setKycPhone(user.phone || '');
-                      setKycError(null);
                       setShowKycModal(true);
                     }}
                     className="w-full text-left p-3.5 rounded-2xl bg-primary-soft/70 border border-primary/20 space-y-1 cursor-pointer"
                   >
-                    <div className="text-xs font-bold text-primary">Verify NIN or Business ID</div>
+                    <div className="text-xs font-bold text-primary">Complete Identity Verification (KYC)</div>
                     <div className="text-xs text-ink-muted">
-                      Remove standard tier limits on settlements.
+                      Raise single transfers to SLE 250,000 and daily limits to SLE 1,000,000.
                     </div>
                   </button>
                 )}
@@ -1263,72 +1279,28 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
         </div>
       )}
 
-      {/* Modal: Verify KYC Tier */}
       {showKycModal && (
-        <div
-          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
-          role="dialog"
-          aria-modal="true"
-        >
-          <div className="w-full max-w-md bg-surface-card border border-border rounded-t-3xl sm:rounded-3xl p-6 shadow-2xl space-y-4">
-            <div className="flex items-center justify-between pb-3 border-b border-border">
-              <h2 className="font-display text-lg font-bold text-ink">Upgrade to Verified ID</h2>
-              <button
-                type="button"
-                aria-label="Close"
-                onClick={() => setShowKycModal(false)}
-                className="w-9 h-9 rounded-full flex items-center justify-center text-ink-subtle hover:bg-surface-muted cursor-pointer"
-              >
-                <span className="material-symbols-outlined text-[18px]">close</span>
-              </button>
-            </div>
-            <p className="text-xs text-ink-muted leading-relaxed">
-              Submit your active phone number and Sierra Leone National ID (NIN) or Business Registration reference to remove standard tier caps.
-            </p>
-            {kycError && (
-              <div className="p-3 rounded-xl bg-danger-soft text-danger text-xs font-medium">
-                {kycError}
-              </div>
-            )}
-            <form onSubmit={handleKycSubmit} className="space-y-4">
-              <div>
-                <label htmlFor="kyc-phone" className="block text-xs font-semibold text-ink mb-1.5">
-                  Phone Number
-                </label>
-                <input
-                  id="kyc-phone"
-                  type="tel"
-                  required
-                  value={kycPhone}
-                  onChange={(e) => setKycPhone(e.target.value)}
-                  placeholder="+232 76 000 000"
-                  className="w-full h-11 px-3 rounded-xl border border-border bg-surface text-sm text-ink"
-                />
-              </div>
-              <div>
-                <label htmlFor="kyc-ref" className="block text-xs font-semibold text-ink mb-1.5">
-                  NIN or Business Registration Number
-                </label>
-                <input
-                  id="kyc-ref"
-                  type="text"
-                  required
-                  value={kycIdRef}
-                  onChange={(e) => setKycIdRef(e.target.value)}
-                  placeholder="SL-NIN or OARG Reg #"
-                  className="w-full h-11 px-3 rounded-xl border border-border bg-surface font-mono text-sm text-ink"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={savingKyc}
-                className="w-full h-11 rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold cursor-pointer"
-              >
-                {savingKyc ? 'Verifying...' : 'Complete Verification'}
-              </button>
-            </form>
-          </div>
-        </div>
+        <Suspense fallback={null}>
+          <KycVerificationModal
+            open={showKycModal}
+            user={user}
+            kycSubmission={snapshot.kycSubmission}
+            onClose={() => setShowKycModal(false)}
+            onUpdated={(next, msg) => onSnapshotUpdate(next, msg)}
+          />
+        </Suspense>
+      )}
+
+      {showKycModal && (
+        <Suspense fallback={null}>
+          <KycVerificationModal
+            open={showKycModal}
+            user={user}
+            kycSubmission={snapshot.kycSubmission}
+            onClose={() => setShowKycModal(false)}
+            onUpdated={(next, msg) => onSnapshotUpdate(next, msg)}
+          />
+        </Suspense>
       )}
 
       {modalType && (
@@ -1337,113 +1309,12 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
             type={modalType}
             availableBalance={user.balance}
             user={user}
+            linkedBankAccounts={snapshot.linkedBankAccounts}
             onClose={() => setModalType(null)}
             onUpdated={(next, msg) => onSnapshotUpdate(next, msg)}
           />
         </Suspense>
       )}
     </div>
-  );
-};
-
-interface InsightCardProps {
-  inflow: number;
-  outflow: number;
-  deposited: number;
-  escrow: number;
-  cardsTotal: number;
-  onLoadCard: () => void;
-  onAddMoney: () => void;
-  onEscrow: () => void;
-  onViewAll: () => void;
-}
-
-const InsightCard: React.FC<InsightCardProps> = ({
-  inflow,
-  outflow,
-  deposited,
-  escrow,
-  cardsTotal,
-  onLoadCard,
-  onAddMoney,
-  onEscrow,
-  onViewAll,
-}) => {
-  return (
-    <section className="bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-5">
-      <div className="flex items-center justify-between gap-3">
-        <h2 className="font-display text-lg font-bold text-ink">Insight</h2>
-        <button
-          type="button"
-          onClick={onViewAll}
-          className="text-xs font-semibold text-primary hover:underline cursor-pointer whitespace-nowrap"
-        >
-          View all &gt;
-        </button>
-      </div>
-
-      {/* Incomes vs Spending */}
-      <div className="grid grid-cols-2 gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="w-10 h-10 rounded-full bg-success-soft text-success flex items-center justify-center shrink-0">
-            <span className="material-symbols-outlined text-[18px]">south</span>
-          </span>
-          <div className="min-w-0">
-            <div className="text-xs text-ink-muted">Incomes</div>
-            <div className="font-mono text-sm sm:text-base font-bold text-ink tabular-nums truncate">
-              +{formatSLE(inflow)}
-            </div>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="w-10 h-10 rounded-full bg-primary-soft text-primary flex items-center justify-center shrink-0">
-            <span className="material-symbols-outlined text-[18px]">north</span>
-          </span>
-          <div className="min-w-0">
-            <div className="text-xs text-ink-muted">Spending</div>
-            <div className="font-mono text-sm sm:text-base font-bold text-ink tabular-nums truncate">
-              -{formatSLE(outflow)}
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Midnight Indigo Cash-Flow Summary Strip */}
-      <div className="rounded-2xl bg-gradient-to-r from-[#121836] via-[#1B2659] to-[#263580] text-white p-4 grid grid-cols-3 gap-2">
-        <button
-          type="button"
-          onClick={onAddMoney}
-          className="text-left cursor-pointer hover:opacity-90 min-w-0"
-        >
-          <div className="font-mono text-xs sm:text-sm font-bold tabular-nums truncate">
-            {formatSLE(deposited)}
-          </div>
-          <div className="text-[11px] text-amber-300/90 mt-0.5">Add Money</div>
-        </button>
-
-        <button
-          type="button"
-          onClick={onEscrow}
-          className="text-left cursor-pointer hover:opacity-90 min-w-0"
-        >
-          <div className="font-mono text-xs sm:text-sm font-bold tabular-nums truncate">
-            {formatSLE(escrow)}
-          </div>
-          <div className="text-[11px] text-amber-300/90 mt-0.5">In Escrow</div>
-        </button>
-
-        <button
-          type="button"
-          onClick={onLoadCard}
-          className="text-left cursor-pointer hover:opacity-90 min-w-0"
-        >
-          <div className="font-mono text-xs sm:text-sm font-bold tabular-nums truncate">
-            {formatSLE(cardsTotal)}
-          </div>
-          <div className="text-[11px] text-amber-300/90 mt-0.5">Load Card</div>
-        </button>
-      </div>
-    </section>
   );
 };

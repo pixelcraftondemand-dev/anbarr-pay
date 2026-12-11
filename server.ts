@@ -318,7 +318,9 @@ function toPublicSession(s: StoredCheckoutSession) {
 
 export async function createServerApp(options: AppServerOptions = {}) {
   const IS_PROD = options.isProd ?? process.env.NODE_ENV === 'production';
-  const SANDBOX_DEPOSITS_ALLOWED = !IS_PROD || process.env.ALLOW_SANDBOX_DEPOSITS === 'true';
+  // Free practice top-ups must never exist next to a live rail: they could be cashed out as real money.
+  const sandboxDepositsAllowed = () =>
+    !mobileMoneyRail?.live && (!IS_PROD || process.env.ALLOW_SANDBOX_DEPOSITS === 'true');
 
   const db = options.db ?? new AnbarrDatabase();
   // The real database gets the additive mobile-money / DealGuard schema before traffic.
@@ -647,7 +649,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         maxWalletBalance: baseLimits.maxWalletBalance,
         maxVirtualCards: baseLimits.maxVirtualCards,
       },
-      sandboxDepositsAllowed: SANDBOX_DEPOSITS_ALLOWED,
+      sandboxDepositsAllowed: sandboxDepositsAllowed(),
       createdAt: user.createdAt,
     };
   }
@@ -1311,7 +1313,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     res.json({
       codes: otpChannels(IS_PROD),
       google: await googleSignInAllowedOn(host.replace(/:\d+$/, '')),
-      mobileMoney: Boolean(mobileMoneyRail?.live),
+      mobileMoney: mobileMoneyOpenToAll(),
     });
   }));
 
@@ -2428,16 +2430,20 @@ export async function createServerApp(options: AppServerOptions = {}) {
   };
   const mobileMoneyRail = options.mobileMoneyRail === undefined ? railFromEnv() : options.mobileMoneyRail;
   const monimeWebhookSecret = process.env.MONIME_WEBHOOK_SECRET?.trim() || '';
-  // With a test token the money is simulated, so in production only these accounts may use it.
-  const monimeTestUsers = () => new Set(
-    (process.env.MONIME_TEST_USERS || '').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean),
+  // In production only these accounts (customers or merchants) may move mobile money until it is
+  // opened to everyone, which needs both a live token and MONIME_OPEN_TO_ALL=true.
+  const monimeAllowedUsers = () => new Set(
+    `${process.env.MONIME_ALLOWED_USERS || ''},${process.env.MONIME_TEST_USERS || ''}`
+      .split(',').map((e) => e.trim().toLowerCase()).filter(Boolean),
   );
+  const mobileMoneyOpenToAll = () =>
+    Boolean(mobileMoneyRail?.live) && process.env.MONIME_OPEN_TO_ALL?.trim() === 'true';
   const mobileMoney = createMobileMoney({
     db,
     rail: mobileMoneyRail,
     reserveBps: RESERVE_BPS,
     mayUse: (user) =>
-      !IS_PROD || Boolean(mobileMoneyRail?.live) || (Boolean(user?.email) && monimeTestUsers().has(user!.email.toLowerCase())),
+      !IS_PROD || mobileMoneyOpenToAll() || (Boolean(user?.email) && monimeAllowedUsers().has(user!.email.toLowerCase())),
     newId,
     recordSecurityEvent,
     checkOutflowLimits,
@@ -2547,7 +2553,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
       connected: mobileMoney.available(),
       configError: railConfigError,
       webhookSecretSet: Boolean(monimeWebhookSecret),
-      testUsers: monimeTestUsers().size,
+      openToAll: mobileMoneyOpenToAll(),
+      allowedUsers: monimeAllowedUsers().size,
       rail: (await mobileMoneyRail?.diagnose?.()) ?? null,
     });
   }));
@@ -2575,7 +2582,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       }
       return;
     }
-    if (!SANDBOX_DEPOSITS_ALLOWED) {
+    if (!sandboxDepositsAllowed()) {
       res.status(403).json({
         error: 'Self-service deposits are disabled in production. Fund via verified bank/mobile-money settlement.',
       });

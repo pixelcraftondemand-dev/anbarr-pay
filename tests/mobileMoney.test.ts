@@ -21,7 +21,7 @@ process.env.MONIME_WEBHOOK_SECRET = WEBHOOK_SECRET;
 /** A scripted rail: records requests, answers what the test says. */
 class FakeRail implements MobileMoneyRail {
   readonly name = 'fake';
-  readonly live = false;
+  constructor(readonly live = false) {}
   collections: CollectionRequest[] = [];
   payouts: PayoutRequest[] = [];
   payoutAnswer: 'processing' | 'completed' | 'unreachable' = 'processing';
@@ -40,9 +40,9 @@ class FakeRail implements MobileMoneyRail {
   }
 }
 
-async function start(opts: { isProd?: boolean } = {}) {
+async function start(opts: { isProd?: boolean; live?: boolean } = {}) {
   const memDb = new MemoryAnbarrDatabase();
-  const rail = new FakeRail();
+  const rail = new FakeRail(opts.live);
   const { app, close } = await createServerApp({
     db: memDb.asAnbarrDatabase(),
     isProd: opts.isProd ?? false,
@@ -348,5 +348,45 @@ test('with a test rail on a production site, only named testers can move simulat
     await app.stop();
     if (before === undefined) delete process.env.MONIME_TEST_USERS;
     else process.env.MONIME_TEST_USERS = before;
+  }
+});
+
+test('a live rail serves only the allowed accounts until it is opened, and never gives free top-ups', async () => {
+  const names = ['MONIME_ALLOWED_USERS', 'MONIME_TEST_USERS', 'MONIME_OPEN_TO_ALL', 'ALLOW_SANDBOX_DEPOSITS'] as const;
+  const before = names.map((n) => process.env[n]);
+  for (const n of names) delete process.env[n];
+  process.env.ALLOW_SANDBOX_DEPOSITS = 'true';
+  const app = await start({ isProd: true, live: true });
+  const post = async (path: string, token: string, key: string, body: unknown) =>
+    (await fetch(`${app.baseUrl}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, 'Idempotency-Key': key },
+      body: JSON.stringify(body),
+    })).status;
+  const orange = { amount: 5, channel: 'orange', phone: '076123456' };
+  const advertised = async () =>
+    ((await (await fetch(`${app.baseUrl}/api/auth/options`)).json()) as { mobileMoney: boolean }).mobileMoney;
+  try {
+    const owner = await register(app.baseUrl, 'buyer');
+    const stranger = await register(app.baseUrl, 'buyer');
+    assert.equal(await post('/api/wallet/deposit', owner.token, 'live-deposit-01', orange), 503, 'closed by default');
+    process.env.MONIME_ALLOWED_USERS = (await app.memDb.getUserById(owner.userId))!.email;
+    assert.equal(await post('/api/wallet/deposit', owner.token, 'live-deposit-02', orange), 202);
+    assert.equal(await post('/api/wallet/deposit', stranger.token, 'live-deposit-03', orange), 503);
+    assert.equal(await advertised(), false);
+    assert.equal(
+      await post('/api/wallet/deposit', owner.token, 'live-deposit-04', { amount: 5000, channel: 'bank' }), 403,
+      'practice money is off next to a live rail',
+    );
+    assert.equal((await app.memDb.getUserById(owner.userId))!.balance, 0);
+    process.env.MONIME_OPEN_TO_ALL = 'true';
+    assert.equal(await post('/api/wallet/deposit', stranger.token, 'live-deposit-05', orange), 202);
+    assert.equal(await advertised(), true);
+  } finally {
+    await app.stop();
+    names.forEach((n, i) => {
+      if (before[i] === undefined) delete process.env[n];
+      else process.env[n] = before[i];
+    });
   }
 });

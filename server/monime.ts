@@ -72,7 +72,7 @@ export function monimeConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Monim
   const webhookSecret = env.MONIME_WEBHOOK_SECRET?.trim() || '';
   if (!accessToken && !spaceId && !webhookSecret) return null;
   if (!accessToken.startsWith('mon_')) throw new Error('MONIME_ACCESS_TOKEN must be a Monime token (mon_…).');
-  if (!spaceId.startsWith('spc-')) throw new Error('MONIME_SPACE_ID must be a Monime space id (spc-…).');
+  if (!/^spc[-_]/.test(spaceId)) throw new Error('MONIME_SPACE_ID must be a Monime space id (spc-…).');
   if (webhookSecret.length < 32) throw new Error('MONIME_WEBHOOK_SECRET must be at least 32 characters.');
   const baseUrl = (env.MONIME_BASE_URL?.trim() || 'https://api.monime.io').replace(/\/+$/, '');
   const local = /^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(baseUrl);

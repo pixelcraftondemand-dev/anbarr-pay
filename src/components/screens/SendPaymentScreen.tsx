@@ -442,7 +442,7 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
               <span className="text-ink-muted">
                 {channel === 'anbarr' || channel === 'bank'
                   ? 'Zero transfer fee on this channel'
-                  : 'Cross-network payout fee (0.5%, max SLE 25)'}
+                  : 'Cross-network payout fee (1%)'}
               </span>
               <span className="font-mono font-semibold tabular-nums text-ink">
                 {fee === 0 ? 'SLE 0.00' : formatSLE(fee)}

@@ -901,7 +901,8 @@ export const api = {
 
 export function computeTransferFee(channel: PaymentChannel, amount: number): number {
   if (channel === 'anbarr' || channel === 'bank') return 0;
-  return Math.min(25, Math.round(amount * 0.005 * 100) / 100);
+  // Must match computeTransferFee() in server.ts: 1%, matching Orange Money's cash-out tariff.
+  return Math.round(amount * 0.01 * 100) / 100;
 }
 
 export function formatSLE(amount: number): string {

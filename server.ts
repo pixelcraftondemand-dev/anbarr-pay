@@ -112,7 +112,8 @@ function newId(prefix: string): string {
 
 function computeTransferFee(channel: string, amount: number): number {
   if (channel === 'anbarr' || channel === 'bank') return 0;
-  return Math.min(25, roundMoney(amount * 0.005));
+  // 1% with no cap, matching Orange Money Sierra Leone's cash-out tariff (and below Afrimoney's).
+  return roundMoney(amount * 0.01);
 }
 
 function sanitizeMetadata(raw: unknown): Record<string, string> | undefined {

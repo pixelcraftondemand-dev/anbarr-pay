@@ -207,7 +207,7 @@ test('withdraw: debited first, reversed only when the payout fails, resent with 
     const r1 = await withdraw(40, 'withdraw-key-0001');
     assert.equal(r1.status, 202);
     const before = (await balanceOf(app.memDb, user.userId)).balance;
-    assert.ok(before < 60.01 && before >= 59.79, `debited 40 + fee, got ${before}`);
+    assert.ok(before < 60.01 && before >= 59.59, `debited 40 + 1% fee, got ${before}`);
     await monime(app.baseUrl, 'payout.failed', app.rail.payouts[0] ? 'pyt-2' : 'x', { failureDetail: { code: 'provider_account_blocked' } });
     assert.equal((await balanceOf(app.memDb, user.userId)).balance, 100);
 

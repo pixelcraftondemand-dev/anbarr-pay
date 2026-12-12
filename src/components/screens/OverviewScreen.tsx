@@ -1099,7 +1099,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
               >
                 <span className="material-symbols-outlined text-[18px]">account_balance</span>
                 <span>
-                  Banking &amp; Linked Accounts ({snapshot.linkedBankAccounts.length})
+                  Banking &amp; ID
                 </span>
               </button>
               <button

@@ -1,5 +1,7 @@
 import React, { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { AuthGate } from '../AuthGate';
+import { ComingSoon } from '../ComingSoon';
+import { FEATURES } from '../../lib/features';
 import { SecurityChallengeContext, SecurityChallengeModal } from '../SecurityChallengeModal';
 import type { WalletModalType } from '../modals/WalletActionModal';
 import { api, formatShortDate, formatSLE } from '../../lib/api';
@@ -210,7 +212,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
   }, [snapshot, tab, loadGatewayOverview]);
 
   useEffect(() => {
-    if (tab === 'fundraisers') {
+    if (tab === 'fundraisers' && FEATURES.fundraisers) {
       void loadFundraisers();
     }
   }, [tab, loadFundraisers]);
@@ -855,7 +857,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
             Services
           </h1>
           <p className="text-sm text-ink-muted mt-1">
-            Mobile airtime top-ups, community fundraisers, utility bills, linked bank accounts, identity verification, and payment links.
+            Bills, payment links, protected payments and your account limits.
           </p>
         </div>
 
@@ -908,7 +910,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
               : 'text-ink-muted hover:text-ink'
           }`}
         >
-          Bills &amp; Top-Up
+          Bills
         </button>
         <button
           type="button"
@@ -930,7 +932,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
               : 'text-ink-muted hover:text-ink'
           }`}
         >
-          Banking &amp; ID {snapshot ? `(${snapshot.linkedBankAccounts.length})` : ''}
+          Banking &amp; ID
         </button>
         <button
           type="button"
@@ -1057,10 +1059,10 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
           {!snapshot ? (
             <div className="bg-surface-card border border-border rounded-3xl p-8 text-center space-y-3">
               <h2 className="font-display text-lg font-bold text-ink">
-                Sign in to buy mobile top-up and pay bills
+                Sign in to pay bills
               </h2>
               <p className="text-sm text-ink-muted max-w-md mx-auto">
-                Recharge Orange, Airtel, Tigo, Africell, and QCell numbers or pay EDSA, NRA, and GUMA utilities directly from your wallet.
+                Pay EDSA, NRA and GUMA from your wallet.
               </p>
               <button
                 type="button"
@@ -1073,6 +1075,11 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
               {/* Mobile Airtime & Data Top-Up Card */}
+              {!FEATURES.airtimeTopUp ? (
+                <ComingSoon title="Airtime and data" className="lg:col-span-6 order-last">
+                  Top up Orange, Africell and QCell numbers straight from your wallet.
+                </ComingSoon>
+              ) : (
               <section className="lg:col-span-6 bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-4">
                 <div className="flex items-start justify-between gap-3">
                   <div>
@@ -1200,6 +1207,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
                   </button>
                 </form>
               </section>
+              )}
 
               {/* Utilities & Saved Meters Card */}
               <section className="lg:col-span-6 bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-4">
@@ -1308,7 +1316,13 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
       )}
 
       {/* TAB: GoFundMe-Style Community Fundraisers */}
-      {tab === 'fundraisers' && (
+      {tab === 'fundraisers' && !FEATURES.fundraisers && (
+        <ComingSoon title="Fundraisers">
+          Raise money for medical care, school fees or a community project, and receive it in your wallet.
+        </ComingSoon>
+      )}
+
+      {tab === 'fundraisers' && FEATURES.fundraisers && (
         <div className="space-y-5">
           {fundraiserError && (
             <div className="p-3.5 rounded-2xl bg-danger-soft border border-danger/25 text-danger text-xs font-medium">
@@ -1740,7 +1754,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
                 Sign in to manage banking &amp; identity
               </h2>
               <p className="text-sm text-ink-muted max-w-md mx-auto">
-                Link local bank accounts for wallet deposits and payouts, and verify your ID to unlock higher transaction limits.
+                Verify your ID to raise your limits.
               </p>
               <button
                 type="button"
@@ -1753,6 +1767,11 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
               {/* Linked Bank Accounts Card */}
+              {!FEATURES.linkedBanks ? (
+                <ComingSoon title="Linked bank accounts" className="lg:col-span-7 order-last">
+                  Connect your bank to add money to your wallet and cash out.
+                </ComingSoon>
+              ) : (
               <section className="lg:col-span-7 bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-4">
                 <div className="flex items-center justify-between gap-3">
                   <div className="min-w-0">
@@ -1912,6 +1931,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
                   </div>
                 )}
               </section>
+              )}
 
               {/* Identity & Tier Limits Card */}
               <section className="lg:col-span-5 bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-4">

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { api, computeTransferFee, formatSLE } from '../../lib/api';
+import { FEATURES } from '../../lib/features';
 import { SecurityChallengeContext, SecurityChallengeModal } from '../SecurityChallengeModal';
 import { LinkBankModal } from './LinkBankModal';
 import {
@@ -343,7 +344,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
               </div>
             )}
 
-            {type !== 'payment-link' && channel === 'bank' && (
+            {FEATURES.linkedBanks && type !== 'payment-link' && channel === 'bank' && (
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-ink">

@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AuthGate } from '../AuthGate';
+import { ComingSoon } from '../ComingSoon';
+import { FEATURES } from '../../lib/features';
 import { SecurityChallengeContext, SecurityChallengeModal } from '../SecurityChallengeModal';
 import {
   api,
@@ -142,7 +144,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
   const slePerUsd = catalog?.slePerUsd ?? DEFAULT_FX_SLE_PER_USD;
 
   useEffect(() => {
-    if (!snapshot || view !== 'get_cards') return;
+    if (!snapshot || view !== 'get_cards' || !FEATURES.newCards) return;
     let cancelled = false;
     setCatalogLoading(true);
     api
@@ -437,6 +439,24 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
   const activeSecret = activeCard ? revealedDetails[activeCard.id] : undefined;
 
   // ==================== DEDICATED "GET CARDS" SCREEN ====================
+  if (view === 'get_cards' && !FEATURES.newCards) {
+    return (
+      <div className="mx-auto max-w-2xl px-4 sm:px-6 py-6 space-y-4">
+        <button
+          type="button"
+          onClick={() => setView('wallet')}
+          className="min-h-[44px] inline-flex items-center gap-2 text-sm font-semibold text-ink cursor-pointer"
+        >
+          <span className="material-symbols-outlined text-[20px]">arrow_back</span>
+          Back to cards
+        </button>
+        <ComingSoon title="New cards">
+          Virtual cards in Leones and dollars, and physical cards you can carry.
+        </ComingSoon>
+      </div>
+    );
+  }
+
   if (view === 'get_cards') {
     const virtualHasSle =
       catalog?.virtual.hasSle ??

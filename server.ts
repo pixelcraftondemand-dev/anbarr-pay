@@ -229,6 +229,16 @@ function toPublicCard(card: StoredCard) {
     expiry: card.expiry,
     balance: roundMoney(card.balance),
     monthlyLimit: roundMoney(card.monthlyLimit),
+    // Every card issued so far is a virtual Leone card for online use.
+    cardKind: 'virtual',
+    currency: 'SLE',
+    tier: 'virtual_sle',
+    network: 'VISA',
+    deliveryStatus: 'active',
+    allowOnline: true,
+    allowAtm: false,
+    allowPos: false,
+    allowInternational: true,
     frozen: card.frozen,
     createdAt: card.createdAt,
   };
@@ -748,6 +758,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
     ]);
     return {
       user: publicUser,
+      // The app reads these on several screens; they stay empty until those features are built.
+      kycSubmission: null,
+      linkedBankAccounts: [],
       transactions: txPage.transactions,
       totalTransactions: txPage.total,
       orders: ordersList,

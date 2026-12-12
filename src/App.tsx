@@ -3,6 +3,7 @@ import { Navbar } from './components/Navbar';
 import { BottomNav } from './components/BottomNav';
 import { Footer } from './components/Footer';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { ScreenErrorBoundary } from './components/ScreenErrorBoundary';
 import { LockScreen } from './components/lock/LockScreen';
 import { AuthEntryScreen } from './components/screens/AuthEntryScreen';
 import {
@@ -368,6 +369,7 @@ export default function App() {
         />
 
         <main className="flex-1">
+          <ScreenErrorBoundary key={currentScreen}>
           <Suspense fallback={<ScreenFallback />}>
             {currentScreen === 'overview' && (
               <OverviewScreen
@@ -428,6 +430,7 @@ export default function App() {
               />
             )}
           </Suspense>
+          </ScreenErrorBoundary>
         </main>
 
         <Footer onNavigate={handleNavigate} />

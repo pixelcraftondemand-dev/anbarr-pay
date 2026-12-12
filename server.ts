@@ -26,7 +26,7 @@ import {
   type WebhookEndpointMode,
   type WebhookEventType,
 } from './server/db.ts';
-import { ACCOUNT_HELD_MESSAGE, accountIsHeld, adminAccountIds, createAdminRouter } from './server/admin.ts';
+import { ACCOUNT_HELD_MESSAGE, accountIsHeld, createAdminRouter, isAdminAccount } from './server/admin.ts';
 import { createGuard, looksHostile, type Observed, type Queryable } from './server/guard.ts';
 import { createIdempotencyMiddleware } from './server/idempotency.ts';
 import {
@@ -745,7 +745,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       },
       sandboxDepositsAllowed: sandboxDepositsAllowed(),
       createdAt: user.createdAt,
-      ...(guard && adminAccountIds().has(user.id.toUpperCase()) ? { admin: true } : {}),
+      ...(guard && isAdminAccount(user) ? { admin: true } : {}),
     };
   }
 

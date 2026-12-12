@@ -4,9 +4,9 @@ import type { StoredUser } from './db.ts';
 import { guardId, UNITS, type Guard, type Queryable } from './guard.ts';
 
 /**
- * The owner's console. Who may enter is decided only here: the signed-in account's id must be in
- * ADMIN_ACCOUNT_IDS (Vercel), and the person must type their PIN, which opens the console for
- * 30 minutes. Everyone else gets the same 404 as any page that does not exist.
+ * The owner's console. Who may enter is decided only here (isAdminAccount), and the person must
+ * type their PIN, which opens the console for 30 minutes. Everyone else gets the same 404 as any
+ * page that does not exist.
  */
 
 const CONSOLE_TTL_MS = 30 * 60_000;
@@ -19,6 +19,37 @@ export function adminAccountIds(): Set<string> {
   return new Set(
     (process.env.ADMIN_ACCOUNT_IDS || '').split(',').map((s) => s.trim().toUpperCase()).filter(Boolean),
   );
+}
+
+/**
+ * The owner's email, kept as a SHA-256 fingerprint because this repository is public. More
+ * addresses can be added in Vercel as ADMIN_EMAILS (comma-separated).
+ */
+const OWNER_EMAIL_FINGERPRINTS = new Set(['5dbdec98307e9cff43deeeef644cdeb3ae1a4113a8b03c57f4f8154c75d0ed38']);
+
+/**
+ * Sign-up does not prove an email address until email codes are switched on, so an address
+ * alone must not hand over the console: someone could register the owner's email first. An
+ * admin email therefore counts only for an account that already held it when this rule went
+ * live. Emails are unique and cannot be changed, so nobody else can hold it. (A Google link is
+ * not enough: Google sign-in attaches to whichever account already carries the address.)
+ * An admin with a newer account is added by id in ADMIN_ACCOUNT_IDS instead.
+ */
+const ADMIN_EMAIL_RULE_FROM = Date.parse('2026-12-12T18:57:22Z');
+
+const fingerprint = (email: string) => crypto.createHash('sha256').update(email.trim().toLowerCase()).digest('hex');
+
+function hasAdminEmail(email: string): boolean {
+  const listed = (process.env.ADMIN_EMAILS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  return OWNER_EMAIL_FINGERPRINTS.has(fingerprint(email)) || listed.includes(email.trim().toLowerCase());
+}
+
+/** Who may open the admin console: a listed account id, or a proven admin email. */
+export function isAdminAccount(user: Pick<StoredUser, 'id' | 'email' | 'createdAt'>): boolean {
+  if (adminAccountIds().has(user.id.toUpperCase())) return true;
+  if (!user.email || !hasAdminEmail(user.email)) return false;
+  const created = Date.parse(user.createdAt);
+  return Number.isFinite(created) && created < ADMIN_EMAIL_RULE_FROM;
 }
 
 interface AdminDeps {
@@ -83,7 +114,7 @@ export function createAdminRouter(deps: AdminDeps): Router {
   router.use(deps.requireAuth);
   router.use((_req, res, next) => {
     const user = res.locals.user as StoredUser;
-    if (!adminAccountIds().has(user.id.toUpperCase())) return void notFound(res);
+    if (!isAdminAccount(user)) return void notFound(res);
     next();
   });
 
@@ -250,8 +281,11 @@ export function createAdminRouter(deps: AdminDeps): Router {
     const id = text(req.params.id, 60);
     const reason = text(req.body?.reason, 200);
     if (reason.length < 4) return res.status(400).json({ error: 'Write why you are holding this account.' });
-    if (adminAccountIds().has(id.toUpperCase())) return res.status(400).json({ error: 'An admin account cannot be held from here.' });
-    if (!(await rows(`SELECT id FROM users WHERE id = $1`, [id]))[0]) return notFound(res);
+    const target = (await rows(`SELECT id, email, created_at FROM users WHERE id = $1`, [id]))[0];
+    if (!target) return notFound(res);
+    if (isAdminAccount({ id: target.id, email: target.email, createdAt: String(target.created_at) })) {
+      return res.status(400).json({ error: 'An admin account cannot be held from here.' });
+    }
     await store.query(
       `INSERT INTO account_holds (user_id, reason, held_by, at) VALUES ($1, $2, $3, $4)
        ON CONFLICT (user_id) DO UPDATE SET reason = excluded.reason, held_by = excluded.held_by, at = excluded.at`,

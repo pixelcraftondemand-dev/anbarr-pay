@@ -623,7 +623,7 @@ const OverviewTab: React.FC<{ call: Call; onTab: (tab: Tab) => void }> = ({ call
       <section className={card}>
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-4">
           <div>
-            <h2 className="font-display text-lg font-semibold text-ink">Security team</h2>
+            <h2 className="font-display text-lg font-semibold text-ink">On watch around the clock</h2>
             <p className="text-sm text-ink-muted">
               {data.lastMoneyCheck ? `Wallets last checked ${when(data.lastMoneyCheck)}` : 'Wallets not checked yet'}
             </p>
@@ -647,7 +647,109 @@ const OverviewTab: React.FC<{ call: Call; onTab: (tab: Tab) => void }> = ({ call
           ))}
         </ul>
       </section>
+
+      <ShutOut call={call} />
     </div>
+  );
+};
+
+interface Block {
+  ip: string;
+  reason: string;
+  until: number;
+  by: string;
+  at: number;
+}
+
+/** Connections the watch (or an admin) shut out, with a way to let them back in. */
+const ShutOut: React.FC<{ call: Call }> = ({ call }) => {
+  const { data, error, reload } = useLoaded<{ blocks: Block[] }>(call, '/blocks');
+  const [form, setForm] = useState({ ip: '', hours: 24, reason: '' });
+  const [busy, setBusy] = useState('');
+  const [problem, setProblem] = useState('');
+  const field = 'h-10 w-full min-w-0 rounded-xl border border-border-strong bg-surface-card px-3 text-sm text-ink';
+
+  const run = async (key: string, path: string, init: { method: string; body?: unknown }) => {
+    setBusy(key);
+    setProblem('');
+    try {
+      await call(path, init);
+      reload();
+      return true;
+    } catch (err) {
+      setProblem((err as Error).message);
+      return false;
+    } finally {
+      setBusy('');
+    }
+  };
+
+  return (
+    <section className={card}>
+      <div className="border-b border-border px-5 py-4">
+        <h2 className="font-display text-lg font-semibold text-ink">Shut-out connections</h2>
+      </div>
+      {(problem || error) && <p role="alert" className="px-5 pt-3 text-sm text-danger">{problem || error}</p>}
+      {data && data.blocks.length === 0 && <p className="px-5 py-4 text-sm text-ink-muted">None right now.</p>}
+      <ul className="divide-y divide-border">
+        {data?.blocks.map((b) => (
+          <li key={b.ip} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+            <div className="min-w-0">
+              <p className="font-mono text-sm font-semibold text-ink">{b.ip}</p>
+              <p className="text-sm text-ink-muted">
+                {b.reason} · until {when(b.until)} · {b.by === 'automatic' ? 'automatic' : 'by an admin'}
+              </p>
+            </div>
+            <button
+              type="button"
+              className={quietButton}
+              disabled={busy === b.ip}
+              onClick={() => void run(b.ip, `/blocks/${encodeURIComponent(b.ip)}`, { method: 'DELETE' })}
+            >
+              Let back in
+            </button>
+          </li>
+        ))}
+      </ul>
+      <form
+        className="grid grid-cols-1 gap-2 border-t border-border px-5 py-4 sm:grid-cols-[1fr_auto_1fr_auto]"
+        onSubmit={async (event) => {
+          event.preventDefault();
+          const ok = await run('new', '/blocks', { method: 'POST', body: { ...form, ip: form.ip.trim(), reason: form.reason.trim() } });
+          if (ok) setForm({ ip: '', hours: 24, reason: '' });
+        }}
+      >
+        <input
+          className={`${field} font-mono`}
+          value={form.ip}
+          maxLength={45}
+          aria-label="Connection address"
+          placeholder="Address, e.g. 203.0.113.7"
+          onChange={(e) => setForm({ ...form, ip: e.target.value })}
+        />
+        <select
+          className={field}
+          value={form.hours}
+          aria-label="For how long"
+          onChange={(e) => setForm({ ...form, hours: Number(e.target.value) })}
+        >
+          <option value={1}>1 hour</option>
+          <option value={24}>1 day</option>
+          <option value={168}>1 week</option>
+        </select>
+        <input
+          className={field}
+          value={form.reason}
+          maxLength={200}
+          aria-label="Reason"
+          placeholder="Reason"
+          onChange={(e) => setForm({ ...form, reason: e.target.value })}
+        />
+        <button type="submit" className={dangerButton} disabled={busy === 'new' || !form.ip.trim()}>
+          Shut out
+        </button>
+      </form>
+    </section>
   );
 };
 

@@ -185,10 +185,56 @@ test('the console opens only for a listed account with its PIN, and a hold locks
     assert.equal((await admin('POST', '/check-now')).status, 200);
     const log = await admin('GET', '/log');
     assert.deepEqual(log.body.entries.map((e: any) => e.action).sort(), ['account_held', 'console_opened', 'hold_removed', 'money_check']);
+
+    // Shutting a connection out refuses it everywhere except payment callbacks and the console.
+    const from = (ip: string, path: string, method = 'GET') =>
+      fetch(`http://127.0.0.1:${port}${path}`, { method, headers: { 'X-Forwarded-For': ip, 'Content-Type': 'application/json' }, body: method === 'POST' ? '{}' : undefined });
+    assert.equal((await admin('POST', '/blocks', { ip: 'nonsense!', hours: 1 })).status, 400);
+    assert.equal((await admin('POST', '/blocks', { ip: '198.51.100.20', hours: 1, reason: 'Testing' })).status, 200);
+    assert.deepEqual((await admin('GET', '/blocks')).body.blocks.map((b: any) => b.ip), ['198.51.100.20']);
+    const shut = await from('198.51.100.20', '/api/me');
+    assert.equal(shut.status, 403);
+    assert.deepEqual(await shut.json(), { error: 'Please try again later.' }, 'the refusal says nothing about why');
+    assert.notEqual((await from('198.51.100.21', '/api/me')).status, 403, 'a neighbour is not affected');
+    assert.notEqual((await from('198.51.100.20', '/api/webhooks/monime', 'POST')).status, 403, 'payment callbacks still arrive');
+    assert.equal((await admin('DELETE', '/blocks/198.51.100.20')).body.removed, true);
+    assert.notEqual((await from('198.51.100.20', '/api/me')).status, 403);
+    const actions = (await admin('GET', '/log')).body.entries.map((e: any) => e.action);
+    assert.ok(actions.includes('connection_shut_out') && actions.includes('connection_let_in'));
   } finally {
     if (saved === undefined) delete process.env.ADMIN_ACCOUNT_IDS;
     else process.env.ADMIN_ACCOUNT_IDS = saved;
     await new Promise<void>((resolve) => server.close(() => resolve()));
     close();
   }
+});
+
+test('an attacking connection is shut out automatically, longer when it comes back', async () => {
+  const { guard, store, clock } = setup();
+  const blocks = async () => (await store.query(`SELECT ip, until FROM guard_blocks WHERE until > $1`, [clock.now])).rows;
+  for (let i = 0; i < 5; i += 1) await guard.review(request({ identifier: `victim${i}` }));
+  const [first] = await blocks();
+  assert.equal(first.ip, '203.0.113.9');
+  assert.equal(Math.round((Number(first.until) - clock.now) / 60_000), 60, 'trying many accounts: an hour');
+  assert.ok((await guard.blockedUntil('203.0.113.9')) > clock.now);
+  assert.equal(await guard.blockedUntil('203.0.113.10'), 0);
+
+  assert.equal(await guard.letIn('203.0.113.9'), true);
+  await store.query(`UPDATE guard_alerts SET status = 'closed', closed_at = $1`, [clock.now - 2 * HOUR]);
+  for (let i = 5; i < 10; i += 1) await guard.review(request({ identifier: `victim${i}` }));
+  const [second] = await blocks();
+  assert.equal(Math.round((Number(second.until) - clock.now) / 60_000), 240, 'back within a day: four hours');
+});
+
+test('one odd request is not shut out, a second attack is, and fake payment messages never are', async () => {
+  const { guard, store, clock } = setup();
+  const blocks = async () => (await store.query(`SELECT ip FROM guard_blocks WHERE until > $1`, [clock.now])).rows;
+  const attack = () => guard.review(request({ path: '/api/transfer', status: 400, hostileInput: true, ip: '192.0.2.5' }));
+  await attack();
+  assert.deepEqual(await blocks(), []);
+  await attack();
+  assert.deepEqual((await blocks()).map((b) => b.ip), ['192.0.2.5']);
+
+  for (let i = 0; i < 6; i += 1) await guard.review(request({ path: '/api/webhooks/monime', ip: '192.0.2.77' }));
+  assert.ok(!(await blocks()).some((b) => b.ip === '192.0.2.77'), 'a wrong webhook secret must not stop real top-ups');
 });

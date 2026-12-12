@@ -309,6 +309,29 @@ export function createAdminRouter(deps: AdminDeps): Router {
     return res.json({ ok: true });
   }));
 
+  router.get('/blocks', run(async (_req, res) => {
+    res.json({ blocks: await guard.listBlocks() });
+  }));
+
+  router.post('/blocks', run(async (req, res) => {
+    const ip = text(req.body?.ip, 45);
+    const hours = Number(req.body?.hours);
+    if (!/^[0-9a-f.:]{3,45}$/i.test(ip)) return res.status(400).json({ error: 'Enter a valid address.' });
+    if (ip === deps.clientIp(req)) return res.status(400).json({ error: 'That is the address you are using now.' });
+    if (!(hours > 0)) return res.status(400).json({ error: 'Choose how long.' });
+    const reason = text(req.body?.reason, 200) || 'Shut out by an admin';
+    await guard.shutOut(ip, Math.min(hours, 168), reason, (res.locals.user as StoredUser).id);
+    await log(req, res, 'connection_shut_out', ip, `${Math.min(hours, 168)} hour(s): ${reason}`);
+    return res.json({ ok: true });
+  }));
+
+  router.delete('/blocks/:ip', run(async (req, res) => {
+    const ip = text(req.params.ip, 45);
+    const removed = await guard.letIn(ip);
+    if (removed) await log(req, res, 'connection_let_in', ip, 'Can use the app again');
+    res.json({ ok: true, removed });
+  }));
+
   router.post('/check-now', run(async (req, res) => {
     await guard.sweep();
     await log(req, res, 'money_check', null, 'Ran the money check');

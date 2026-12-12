@@ -380,6 +380,18 @@ export async function createServerApp(options: AppServerOptions = {}) {
     },
   }));
 
+  // A connection the guard shut out gets a plain refusal. Payment-provider callbacks and the
+  // admin console are never refused, so money keeps arriving and an admin can always let it back in.
+  if (guard) {
+    app.use('/api', (req, res, next) => {
+      if (/^\/(webhooks|admin)(\/|$)/.test(req.path)) return next();
+      guard
+        .blockedUntil(extractClientIp(req))
+        .then((until) => (until > Date.now() ? void res.status(403).json({ error: 'Please try again later.' }) : next()))
+        .catch(() => next());
+    });
+  }
+
   // Every API request is looked at once it has been answered, so customers never wait for it.
   const requestEvents = new AsyncLocalStorage<Observed['events']>();
   if (guard) {

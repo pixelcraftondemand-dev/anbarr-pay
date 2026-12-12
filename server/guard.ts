@@ -3,7 +3,9 @@ import crypto from 'node:crypto';
 /**
  * Anbarr Pay's automated security team. Watchers look at every API request as it finishes, and a
  * money check runs on a timer (at most every 15 minutes, triggered by traffic, plus the daily
- * cron). They only raise alerts for a person to judge; nothing here blocks a customer.
+ * cron). Account decisions are left to a person; a connection that is plainly attacking (trying
+ * many accounts, sending attack code, scanning, flooding, guessing merchant keys) is shut out
+ * for a while, longer each time it comes back. Customers' accounts are never locked by this.
  *
  * Thresholds live only on the server. Never send rule ids or numbers to a non-admin client.
  * SQL is kept to the subset Postgres and SQLite share, so tests run it for real.
@@ -45,13 +47,16 @@ export const GUARD_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS account_holds (
      user_id TEXT PRIMARY KEY, reason TEXT NOT NULL, held_by TEXT NOT NULL, at BIGINT NOT NULL
    )`,
+  `CREATE TABLE IF NOT EXISTS guard_blocks (
+     ip TEXT PRIMARY KEY, reason TEXT NOT NULL, until BIGINT NOT NULL, blocked_by TEXT NOT NULL, at BIGINT NOT NULL
+   )`,
   `CREATE TABLE IF NOT EXISTS admin_log (
      id TEXT PRIMARY KEY, admin_id TEXT NOT NULL, action TEXT NOT NULL, target TEXT,
      detail TEXT NOT NULL, ip TEXT NOT NULL, at BIGINT NOT NULL
    )`,
 ];
 
-const GUARD_TABLES = ['guard_signals', 'guard_alerts', 'guard_state', 'account_holds', 'admin_log'];
+const GUARD_TABLES = ['guard_signals', 'guard_alerts', 'guard_state', 'account_holds', 'guard_blocks', 'admin_log'];
 
 /** Adds the monitoring tables and keeps them out of Supabase's public REST roles. */
 export async function ensureGuardSchema(pool: Queryable): Promise<boolean> {
@@ -108,6 +113,20 @@ const sle = (minor: number) =>
   `SLE ${(minor / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 export const guardId = (prefix: string) => `${prefix}-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
 const iso = (ms: number) => new Date(ms).toISOString();
+
+/**
+ * Connections behind these alerts are shut out for this long the first time; each repeat
+ * within a day lasts four times longer, up to a week. Attack code is shut out from its
+ * second hit, so one odd-looking request never locks anyone out.
+ */
+const SHUT_OUT_MIN: Record<string, number> = {
+  password_spray: 60,
+  hostile_input: 24 * 60,
+  scanning: 60,
+  flooding: 30,
+  bad_api_key: 60,
+};
+const MAX_SHUT_OUT_MIN = 7 * 24 * 60;
 
 const PROBE_PATH = /\.(env|git|php|aspx?|sql|bak)\b|wp-(admin|login|content)|phpmyadmin|cgi-bin|actuator|\/etc\/passwd/i;
 const HOSTILE =
@@ -253,6 +272,47 @@ export function createGuard({ db, perPaymentMax, notify, now = Date.now }: Guard
     return true;
   }
 
+  let blockCache: { at: number; until: Map<string, number> } | null = null;
+
+  /** When this connection may come back, or 0. Read from the database at most every 30 seconds. */
+  async function blockedUntil(ip: string): Promise<number> {
+    const at = now();
+    if (!blockCache || at - blockCache.at > 30_000) {
+      const { rows } = await db.query(`SELECT ip, until FROM guard_blocks WHERE until > $1`, [at]);
+      blockCache = { at, until: new Map(rows.map((r) => [String(r.ip), n(r.until)])) };
+    }
+    return blockCache.until.get(ip) ?? 0;
+  }
+
+  async function shutOut(ip: string, minutes: number, reason: string, by: string): Promise<number> {
+    const at = now();
+    const until = at + Math.min(minutes, MAX_SHUT_OUT_MIN) * MIN;
+    await db.query(
+      `INSERT INTO guard_blocks (ip, reason, until, blocked_by, at) VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (ip) DO UPDATE SET reason = excluded.reason, until = excluded.until,
+                                     blocked_by = excluded.blocked_by, at = excluded.at`,
+      [ip, reason, until, by, at],
+    );
+    blockCache?.until.set(ip, until);
+    return until;
+  }
+
+  async function autoShutOut(f: Finding, hits: number): Promise<void> {
+    const base = SHUT_OUT_MIN[f.rule];
+    if (!base || !f.ip || f.ip === 'unknown') return;
+    if (f.rule === 'hostile_input' && hits < 2) return;
+    if ((await blockedUntil(f.ip)) > now()) return;
+    const repeats = n((await one(
+      `SELECT COUNT(*) AS n FROM guard_signals WHERE ip = $1 AND kind = 'shut_out' AND at >= $2`,
+      [f.ip, now() - DAY],
+    )).n);
+    await shutOut(f.ip, base * 4 ** repeats, f.title, 'automatic');
+    await db.query(
+      `INSERT INTO guard_signals (id, kind, ip, user_id, subject, path, at) VALUES ($1, 'shut_out', $2, NULL, $3, '', $4)`,
+      [guardId('SIG'), f.ip, f.rule, now()],
+    );
+  }
+
   async function raise(f: Finding): Promise<void> {
     const at = now();
     const quiet = await one(
@@ -275,6 +335,7 @@ export function createGuard({ db, perPaymentMax, notify, now = Date.now }: Guard
     if (n(row.hits) === 1 && (f.severity === 'high' || f.severity === 'critical')) {
       await notify?.(f).catch((err) => console.error('[guard] alert could not be sent:', err));
     }
+    await autoShutOut(f, n(row.hits));
   }
 
   async function countByIp(kind: string, ip: string, windowMs: number) {
@@ -477,7 +538,7 @@ export function createGuard({ db, perPaymentMax, notify, now = Date.now }: Guard
         severity: 'high',
         title: 'Attack code sent to the app',
         detail: `A request to ${o.path.slice(0, 80)} carried a known attack pattern.`,
-        advice: 'Watch this connection, and hold any account behind it.',
+        advice: 'A second attempt shuts the connection out automatically. Hold any account behind it.',
       });
     }
 
@@ -535,7 +596,7 @@ export function createGuard({ db, perPaymentMax, notify, now = Date.now }: Guard
           detail: known
             ? 'It asked for files that attackers commonly look for.'
             : `${tries} requests for pages that do not exist, in an hour.`,
-          advice: 'Common on the internet. Act only if other alerts name the same connection.',
+          advice: 'It was shut out for a while automatically. Act only if other alerts name the same connection.',
         });
       }
     }
@@ -549,7 +610,7 @@ export function createGuard({ db, perPaymentMax, notify, now = Date.now }: Guard
           severity: 'medium',
           title: 'One connection is flooding the app',
           detail: `It was slowed down ${tries} times in an hour.`,
-          advice: 'The app is already limiting it. If it continues, block the address in Vercel.',
+          advice: 'It is shut out for a while automatically. Let it back in from Shut-out connections if it is a busy shared network.',
         });
       }
     }
@@ -682,6 +743,24 @@ export function createGuard({ db, perPaymentMax, notify, now = Date.now }: Guard
       for (const result of await Promise.allSettled(jobs)) {
         if (result.status === 'rejected') console.error('[guard] a check failed:', result.reason);
       }
+    },
+
+    blockedUntil,
+
+    /** Connections that are shut out right now, newest first. */
+    async listBlocks() {
+      const { rows } = await db.query(`SELECT * FROM guard_blocks WHERE until > $1 ORDER BY at DESC LIMIT 200`, [now()]);
+      return rows.map((r) => ({ ip: String(r.ip), reason: String(r.reason), until: n(r.until), by: String(r.blocked_by), at: n(r.at) }));
+    },
+
+    /** An admin shuts a connection out by hand. */
+    shutOut: (ip: string, hours: number, reason: string, by: string) => shutOut(ip, Math.max(15, Math.round(hours * 60)), reason, by),
+
+    /** Lets a connection back in. True when it was shut out. */
+    async letIn(ip: string): Promise<boolean> {
+      const { rows } = await db.query(`UPDATE guard_blocks SET until = $1 WHERE ip = $2 AND until > $1 RETURNING ip`, [now(), ip]);
+      blockCache?.until.delete(ip);
+      return rows.length > 0;
     },
 
     /** The full money check, for the daily cron and the admin's "Check now". */

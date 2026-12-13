@@ -148,10 +148,10 @@ export const GatewayCheckoutScreen: React.FC = () => {
             <img src="/icon.svg" alt="" className="w-8 h-8 rounded-xl shrink-0" />
             <div className="min-w-0">
               <div className="font-display text-sm font-bold tracking-tight truncate">
-                Anbarr Pay Gateway
+                Anbarr Pay
               </div>
-              <div className="text-[11px] text-amber-300 font-medium truncate">
-                ISO &amp; SCA Protected Checkout
+              <div className="text-[11px] text-white/70 font-medium truncate">
+                {session ? `Checkout for ${session.merchantName}` : 'Checkout'}
               </div>
             </div>
           </div>
@@ -176,7 +176,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
           {loading ? (
             <div className="py-12 text-center space-y-2">
               <div className="text-sm font-semibold text-ink">Opening your checkout…</div>
-              <div className="text-xs text-ink-muted">Validating merchant session</div>
+              <div className="text-xs text-ink-muted">This takes a few seconds.</div>
             </div>
           ) : loadError || !session ? (
             <div className="py-8 text-center space-y-4">
@@ -184,8 +184,9 @@ export const GatewayCheckoutScreen: React.FC = () => {
                 <span className="material-symbols-outlined text-[24px]">error</span>
               </div>
               <div className="space-y-1">
-                <h1 className="font-display text-lg font-bold text-ink">Checkout Unavailable</h1>
-                <p className="text-xs text-ink-muted">{loadError || 'Invalid checkout session.'}</p>
+                <h1 className="font-display text-lg font-bold text-ink">We couldn’t open this checkout</h1>
+                <p className="text-xs text-ink-muted">{loadError || 'This payment link is not valid.'}</p>
+                <p className="text-xs text-ink-muted">No money has left your wallet. Go back to the shop and try again.</p>
               </div>
             </div>
           ) : (
@@ -195,7 +196,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <div className="text-xs font-medium text-ink-muted truncate">
-                      {session.merchantName} ({session.merchantHandle})
+                      Pay {session.merchantName}
                     </div>
                     <h1 className="font-display text-base font-bold text-ink truncate mt-0.5">
                       {session.title}
@@ -207,10 +208,11 @@ export const GatewayCheckoutScreen: React.FC = () => {
                     </div>
                   </div>
                 </div>
-                <div className="flex items-center justify-between text-[11px] font-mono text-ink-subtle pt-1 border-t border-border/70">
-                  <span>{session.id}</span>
-                  <span>{session.reference ? `Ref: ${session.reference}` : 'Instant Settlement'}</span>
-                </div>
+                {session.reference && (
+                  <div className="text-[11px] font-mono text-ink-subtle pt-1 border-t border-border/70">
+                    Order ref: {session.reference}
+                  </div>
+                )}
               </div>
 
               {session.status === 'paid' && paidTx ? (
@@ -219,7 +221,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
                     <span className="material-symbols-outlined text-success text-[30px]">
                       check_circle
                     </span>
-                    <div className="font-display text-base font-bold text-ink">Payment Confirmed</div>
+                    <div className="font-display text-base font-bold text-ink">Payment sent</div>
                     <p className="text-xs text-ink-muted">
                       Paid {formatSLE(session.amount)} to {session.merchantName} on{' '}
                       {formatShortDate(paidTx.createdAt)}.
@@ -228,7 +230,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
 
                   <dl className="divide-y divide-border text-xs">
                     <div className="py-2 flex justify-between gap-3">
-                      <dt className="text-ink-muted">Transaction ID</dt>
+                      <dt className="text-ink-muted">Receipt number</dt>
                       <dd className="font-mono font-semibold text-ink">{paidTx.id}</dd>
                     </div>
                   </dl>
@@ -244,18 +246,23 @@ export const GatewayCheckoutScreen: React.FC = () => {
                     }}
                     className="w-full h-11 rounded-2xl bg-primary hover:bg-primary-hover text-on-primary text-sm font-semibold cursor-pointer"
                   >
-                    {session.returnUrl ? 'Return to Merchant' : 'Done'}
+                    {session.returnUrl ? `Back to ${session.merchantName}` : 'Done'}
                   </button>
                 </div>
               ) : session.status !== 'open' ? (
                 <div className="p-4 rounded-2xl bg-surface-muted text-xs text-ink-muted text-center">
-                  This checkout session is {session.status}. Return to the merchant site to start a new order.
+                  {session.status === 'expired'
+                    ? 'This checkout has expired.'
+                    : session.status === 'refunded'
+                      ? 'This order was paid and then refunded.'
+                      : 'This order has already been paid.'}{' '}
+                  Go back to {session.merchantName} to start a new order.
                 </div>
               ) : !snapshot ? (
                 <div className="space-y-3">
                   <AuthGate
                     title="Sign in to pay"
-                    subtitle="Use your Anbarr Pay buyer account to authorize this payment."
+                    subtitle={`Use your Anbarr Pay wallet to pay ${session.merchantName}. You’ll see the amount again before you confirm.`}
                     onSuccess={(snap) => setSnapshot(snap)}
                   />
                 </div>
@@ -263,11 +270,9 @@ export const GatewayCheckoutScreen: React.FC = () => {
                 <div className="space-y-4">
                   <div className="p-4 rounded-2xl border border-border bg-surface flex items-center justify-between gap-3">
                     <div className="min-w-0">
-                      <div className="text-xs font-semibold text-ink truncate">
-                        {snapshot.user.name} ({snapshot.user.handle})
-                      </div>
-                      <div className="text-xs text-ink-muted mt-0.5">
-                        Available: <span className="font-mono font-bold text-ink">{formatSLE(snapshot.user.balance)}</span>
+                      <div className="text-xs text-ink-muted">Paying from</div>
+                      <div className="text-xs font-semibold text-ink truncate mt-0.5">
+                        {snapshot.user.name} · <span className="font-mono">{formatSLE(snapshot.user.balance)}</span>
                       </div>
                     </div>
                     <button
@@ -293,7 +298,12 @@ export const GatewayCheckoutScreen: React.FC = () => {
 
                   {snapshot.user.id === session.merchantId ? (
                     <div className="p-3.5 rounded-xl bg-warning-soft text-xs font-medium text-ink">
-                      You are signed in as the merchant receiving this payment. Switch to a buyer account to complete test checkout.
+                      This is your own checkout. Switch to a different account to pay it.
+                    </div>
+                  ) : snapshot.user.balance < session.amount ? (
+                    <div role="status" className="p-3.5 rounded-xl bg-warning-soft text-xs font-medium text-ink leading-relaxed">
+                      You need {formatSLE(session.amount - snapshot.user.balance)} more to pay this order. Add money
+                      from Orange Money or Afrimoney in the Anbarr Pay app, then come back to this page.
                     </div>
                   ) : (
                     <button
@@ -302,17 +312,12 @@ export const GatewayCheckoutScreen: React.FC = () => {
                       onClick={handleOpenSecurityChallenge}
                       className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                     >
-                      <span className="material-symbols-outlined text-[19px]">verified_user</span>
-                      <span>
-                        {paying
-                          ? 'Settling Payment...'
-                          : `Authorize & Pay ${formatSLE(session.amount)}`}
-                      </span>
+                      <span>{paying ? 'Paying…' : `Pay ${formatSLE(session.amount)}`}</span>
                     </button>
                   )}
 
                   <p className="text-[11px] text-center text-ink-muted">
-                    Protected by dynamic-linked PIN &amp; FIDO2 fingerprint verification.
+                    No fee for you. Next, enter your PIN to confirm.
                   </p>
                 </div>
               )}

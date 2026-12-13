@@ -1239,8 +1239,14 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
         {/* LEFT COLUMN: Empty "+" State OR Focused Card Carousel + Actions */}
         <div className="lg:col-span-5 space-y-5">
-          {!activeCard ? (
-            /* Empty State: Plus Sign + "Tap to add a card" underneath */
+          {!activeCard && !FEATURES.newCards ? (
+            /* Cards are not on sale yet: say so here, instead of a button that opens an empty page. */
+            <ComingSoon title="Anbarr Pay cards">
+              Virtual cards in Leones and dollars, and physical cards you can carry. Until then, send money
+              and pay bills straight from your wallet.
+            </ComingSoon>
+          ) : !activeCard ? (
+            /* Empty State: Plus Sign + "Get a card" underneath */
             <button
               type="button"
               onClick={() => openGetCards('virtual')}
@@ -1249,7 +1255,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
               <span className="w-14 h-14 rounded-full bg-primary-soft text-primary group-hover:scale-105 transition-transform flex items-center justify-center">
                 <span className="material-symbols-outlined text-[28px]">add</span>
               </span>
-              <span className="text-sm font-semibold text-ink">Tap to add a card</span>
+              <span className="text-sm font-semibold text-ink">Get a card</span>
             </button>
           ) : (
             <>
@@ -1446,7 +1452,9 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
           )}
         </div>
 
-        {/* RIGHT COLUMN: Calm Insight Section + Transactions List */}
+        {/* RIGHT COLUMN: Calm Insight Section + Transactions List. Hidden until there is a card
+            or a card payment, so a new customer is not shown two panels of zeros. */}
+        {(cards.length > 0 || cardTransactions.length > 0) && (
         <div className="lg:col-span-7 space-y-6">
           {/* Insight Block */}
           <section className="bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-4">
@@ -1616,6 +1624,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
             )}
           </section>
         </div>
+        )}
       </div>
 
       {/* Modal: Card Settings (Reveal/Copy PAN, Activate Physical, Channels, Limit, Freeze) */}

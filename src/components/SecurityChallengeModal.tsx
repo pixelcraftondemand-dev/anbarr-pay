@@ -239,7 +239,7 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({
       className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
-      aria-label="Temporary identity verification"
+      aria-label="Confirm with your PIN"
     >
       <div className="w-full max-w-md bg-surface-card border border-border rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden">
         {/* Bottom-sheet grab handle on mobile */}
@@ -278,7 +278,7 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({
                     {context.displayName || 'Confirm your identity'}
                   </h2>
                   <p className="text-xs font-mono text-ink-muted truncate">
-                    {context.identifier} · Anbarr Vault
+                    {context.identifier}
                   </p>
                 </>
               )}
@@ -287,7 +287,7 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({
 
           <button
             type="button"
-            aria-label="Close security verification"
+            aria-label="Close"
             onClick={() => {
               stopBiometricListener();
               onClose();
@@ -329,7 +329,7 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({
                     {bioListening ? 'Listening for fingerprint...' : 'Scan fingerprint'}
                   </div>
                   <div className="text-[11px] text-ink-muted truncate">
-                    {bioStatus || 'Hardware-backed passkey stays on this device'}
+                    {bioStatus || 'Faster than typing your PIN'}
                   </div>
                 </div>
               </div>
@@ -356,7 +356,7 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({
             length={APP_LOCK_CONFIG.pinLength}
             disabled={busy}
             error={Boolean(error)}
-            label={busy ? 'Verifying credentials...' : `Enter your ${APP_LOCK_CONFIG.pinLength}-digit PIN`}
+            label={busy ? 'Checking…' : `Enter your ${APP_LOCK_CONFIG.pinLength}-digit PIN`}
             showBiometricKey={showBioAction}
             onBiometricPress={() => {
               setError(null);
@@ -365,9 +365,9 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({
             biometricLoading={bioListening}
           />
 
-          <div className="pt-2 border-t border-border flex items-center justify-between gap-3 text-[11px] text-ink-subtle">
-            <span>Biometrics stay on device · ISO PIN check</span>
-            {context.mode !== 'gateway-pay' && context.mode !== 'action-sca' && context.onFallbackPassword && (
+          {context.mode !== 'gateway-pay' && context.mode !== 'action-sca' && context.onFallbackPassword && (
+          <div className="pt-2 border-t border-border flex items-center justify-end gap-3 text-[11px] text-ink-subtle">
+            {(
               <button
                 type="button"
                 onClick={() => {
@@ -381,6 +381,7 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({
               </button>
             )}
           </div>
+          )}
         </div>
       </div>
     </div>

@@ -126,7 +126,7 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
           onSnapshotUpdate(
             res.snapshot,
             res.order
-              ? `Held ${formatSLE(parsedAmount)} in buyer escrow`
+              ? `${formatSLE(parsedAmount)} on hold until you confirm delivery`
               : `Sent ${formatSLE(parsedAmount)}`,
           );
           onSelectTransaction(res.transaction);
@@ -186,15 +186,15 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
             <span>Back to Wallet</span>
           </button>
           <h1 className="font-display text-2xl sm:text-3xl font-bold text-ink tracking-tight">
-            {reviewing ? 'Confirm Payment' : 'Send Money'}
+            {reviewing ? 'Check and send' : 'Send money'}
           </h1>
           <p className="text-sm text-ink-muted">
-            Send instantly to an Anbarr @handle, mobile money number, or bank account.
+            Send to an Anbarr Pay @name, a mobile money number or a bank account. You see the fee before you send.
           </p>
         </div>
 
         <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-2xl bg-surface-card border border-border text-xs sm:text-sm text-ink-muted tabular-nums self-start sm:self-auto">
-          <span>Available:</span>
+          <span>Balance:</span>
           <strong className="font-mono text-ink font-semibold">
             {formatSLE(snapshot.user.balance)}
           </strong>
@@ -215,53 +215,53 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
         <div className="max-w-xl mx-auto bg-surface-card border border-border rounded-3xl p-6 sm:p-8 space-y-6">
           <div className="pb-5 border-b border-border text-center">
             <div className="text-xs font-semibold uppercase tracking-wider text-ink-subtle">
-              Total Deduction
+              You pay
             </div>
             <div className="font-display text-4xl font-bold text-ink mt-2 tabular-nums">
               {formatSLE(totalDebit)}
             </div>
             <p className="text-xs text-ink-muted mt-1">
               {channel === 'anbarr' && useEscrow
-                ? 'Held in buyer escrow until delivery is confirmed'
-                : `Settled via ${channelLabel(channel)}`}
+                ? 'We hold it until you confirm the item arrived'
+                : `Sent by ${channelLabel(channel)}`}
             </p>
           </div>
 
           <dl className="divide-y divide-border text-sm">
             <div className="py-3 flex justify-between gap-4">
-              <dt className="text-ink-muted">Recipient</dt>
+              <dt className="text-ink-muted">To</dt>
               <dd className="font-semibold text-ink text-right">
                 {recipientName ? `${recipientName} (${recipientInput})` : recipientInput}
               </dd>
             </div>
             <div className="py-3 flex justify-between gap-4">
-              <dt className="text-ink-muted">Channel</dt>
+              <dt className="text-ink-muted">Sent by</dt>
               <dd className="text-ink font-medium">{channelLabel(channel)}</dd>
             </div>
             <div className="py-3 flex justify-between gap-4">
-              <dt className="text-ink-muted">Recipient Receives</dt>
+              <dt className="text-ink-muted">They get</dt>
               <dd className="font-mono font-semibold text-ink tabular-nums">
                 {formatSLE(parsedAmount)}
               </dd>
             </div>
             <div className="py-3 flex justify-between gap-4">
-              <dt className="text-ink-muted">Network Switching Fee</dt>
+              <dt className="text-ink-muted">Fee</dt>
               <dd className="font-mono tabular-nums text-ink">
-                {fee === 0 ? 'SLE 0.00 (Free)' : formatSLE(fee)}
+                {fee === 0 ? 'Free' : formatSLE(fee)}
               </dd>
             </div>
+            {channel === 'anbarr' && useEscrow && (
+              <div className="py-3 flex justify-between gap-4">
+                <dt className="text-ink-muted">When they get it</dt>
+                <dd className="text-ink font-medium text-right">After you confirm delivery</dd>
+              </div>
+            )}
             <div className="py-3 flex justify-between gap-4">
-              <dt className="text-ink-muted">Protection</dt>
-              <dd className="text-ink font-medium">
-                {channel === 'anbarr' && useEscrow ? 'Buyer Escrow Hold' : 'Instant Release'}
-              </dd>
-            </div>
-            <div className="py-3 flex justify-between gap-4">
-              <dt className="text-ink-muted">Reference Note</dt>
+              <dt className="text-ink-muted">Note</dt>
               <dd className="text-ink text-right">{note.trim() || 'Wallet transfer'}</dd>
             </div>
             <div className="py-3 flex justify-between gap-4">
-              <dt className="text-ink-muted">Balance After</dt>
+              <dt className="text-ink-muted">Balance after</dt>
               <dd className="font-mono font-semibold text-ink tabular-nums">
                 {formatSLE(snapshot.user.balance - totalDebit)}
               </dd>
@@ -275,7 +275,7 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
               onClick={() => setReviewing(false)}
               className="flex-1 h-12 rounded-2xl border border-border hover:bg-surface-muted text-sm font-semibold text-ink cursor-pointer"
             >
-              Edit Details
+              Change
             </button>
             <button
               type="button"
@@ -283,7 +283,7 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
               onClick={handleConfirmSend}
               className="flex-1 h-12 rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold cursor-pointer"
             >
-              {sending ? 'Sending...' : 'Confirm & Send'}
+              {sending ? 'Sending…' : `Send ${formatSLE(totalDebit)}`}
             </button>
           </div>
         </div>
@@ -295,15 +295,15 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
             className="lg:col-span-7 bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-5"
           >
             <div>
-              <span className="block text-xs font-semibold text-ink mb-2">Payment Channel</span>
+              <span className="block text-xs font-semibold text-ink mb-2">Send to</span>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                 {(
                   [
-                    ['anbarr', 'Anbarr Wallet'],
+                    ['anbarr', 'Anbarr Pay'],
                     ['orange', 'Orange Money'],
                     ['africell', 'Afrimoney'],
                     ['qmoney', 'QMoney'],
-                    ['bank', 'Bank Transfer'],
+                    ['bank', 'Bank account'],
                   ] as Array<[PaymentChannel, string]>
                 ).map(([val, label]) => (
                   <button
@@ -325,10 +325,10 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
             <div>
               <label htmlFor="send-recipient" className="block text-xs font-semibold text-ink mb-1.5">
                 {channel === 'anbarr'
-                  ? 'Recipient @handle or Email'
+                  ? 'Their @name or email'
                   : channel === 'bank'
-                    ? 'Bank Account / IBAN'
-                    : 'Mobile Money Phone Number'}
+                    ? 'Their bank account'
+                    : 'Their mobile money number'}
               </label>
               <input
                 id="send-recipient"
@@ -341,7 +341,7 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
                 }}
                 placeholder={
                   channel === 'anbarr'
-                    ? '@sellerhandle or email'
+                    ? '@name or email'
                     : channel === 'bank'
                       ? 'Account number and bank name'
                       : '+232 76 000 000'
@@ -441,8 +441,8 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
             <div className="p-3.5 rounded-lg bg-surface-muted text-xs flex items-center justify-between">
               <span className="text-ink-muted">
                 {channel === 'anbarr' || channel === 'bank'
-                  ? 'Zero transfer fee on this channel'
-                  : 'Cross-network payout fee (1%)'}
+                  ? 'No fee'
+                  : 'Fee to another network (1%)'}
               </span>
               <span className="font-mono font-semibold tabular-nums text-ink">
                 {fee === 0 ? 'SLE 0.00' : formatSLE(fee)}
@@ -451,7 +451,7 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
 
             <div>
               <label htmlFor="send-note" className="block text-xs font-semibold text-ink mb-1.5">
-                Reference or Invoice Note
+                Note (optional)
               </label>
               <input
                 id="send-note"
@@ -472,9 +472,9 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
                   className="mt-0.5 accent-primary"
                 />
                 <div className="text-xs">
-                  <div className="font-semibold text-ink">Hold in Buyer Escrow</div>
+                  <div className="font-semibold text-ink">Paying for an order? Hold the money</div>
                   <div className="text-ink-muted mt-0.5">
-                    Funds stay protected until you confirm delivery from the seller.
+                    The seller gets paid only after you confirm the item arrived.
                   </div>
                 </div>
               </label>
@@ -484,7 +484,7 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
               type="submit"
               className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover text-on-primary text-sm font-semibold transition-colors cursor-pointer"
             >
-              Review Payment
+              Review
             </button>
           </form>
 
@@ -492,9 +492,9 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
           <aside className="lg:col-span-5 bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-4">
             <div className="flex items-center justify-between">
               <div>
-                <h2 className="font-display text-base font-bold text-ink">Saved Contacts</h2>
+                <h2 className="font-display text-base font-bold text-ink">Saved people</h2>
                 <p className="text-xs text-ink-muted mt-0.5">
-                  Frequent recipients and payout accounts
+                  Tap a name to fill in their details
                 </p>
               </div>
               <button
@@ -502,7 +502,7 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
                 onClick={() => setShowAddRecipient(!showAddRecipient)}
                 className="text-xs font-semibold text-primary hover:underline cursor-pointer whitespace-nowrap"
               >
-                {showAddRecipient ? 'Cancel' : '+ Add Contact'}
+                {showAddRecipient ? 'Cancel' : '+ Add someone'}
               </button>
             </div>
 
@@ -532,7 +532,7 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
                   onChange={(e) => setNewRecChannel(e.target.value as PaymentChannel)}
                   className="w-full h-9 px-3 rounded-lg border border-border bg-surface-card text-xs text-ink"
                 >
-                  <option value="anbarr">Anbarr Wallet</option>
+                  <option value="anbarr">Anbarr Pay</option>
                   <option value="orange">Orange Money</option>
                   <option value="africell">Afrimoney</option>
                   <option value="qmoney">QMoney</option>

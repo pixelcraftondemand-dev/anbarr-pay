@@ -99,8 +99,6 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
   onSelectTransaction,
 }) => {
   const [balanceHidden, setBalanceHidden] = useState(false);
-  const [heroSlide, setHeroSlide] = useState<0 | 1 | 2>(0);
-  const [touchStartX, setTouchStartX] = useState<number | null>(null);
 
   const [modalType, setModalType] = useState<WalletModalType>(null);
   const [showAccountSheet, setShowAccountSheet] = useState(false);
@@ -392,17 +390,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
 
           <button
             type="button"
-            aria-label="Lock wallet"
-            title="Lock wallet"
-            onClick={onLockWallet}
-            className="w-10 h-10 rounded-full border border-border bg-surface-card hover:bg-surface-muted text-ink-muted hover:text-ink flex items-center justify-center transition-colors cursor-pointer"
-          >
-            <span className="material-symbols-outlined text-[19px]">lock</span>
-          </button>
-
-          <button
-            type="button"
-            aria-label="Account activity alerts"
+            aria-label={alertCount > 0 ? `Alerts, ${alertCount} need you` : 'Alerts'}
             onClick={() => setShowActivitySheet(true)}
             className="relative w-10 h-10 rounded-full border border-border bg-surface-card hover:bg-surface-muted text-ink flex items-center justify-center transition-colors cursor-pointer"
           >
@@ -420,18 +408,9 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* LEFT COLUMN: Current Balance Card + Send / Request / Withdraw Actions */}
         <div className="lg:col-span-5 space-y-5">
-          {/* Hero Balance Carousel Card */}
-          <div className="space-y-2.5">
+          {/* Balance card: the wallet balance and one main action, Add money. */}
+          <div>
             <div
-              onTouchStart={(e) => setTouchStartX(e.changedTouches[0]?.clientX ?? null)}
-              onTouchEnd={(e) => {
-                if (touchStartX === null) return;
-                const endX = e.changedTouches[0]?.clientX ?? touchStartX;
-                const delta = endX - touchStartX;
-                if (delta < -40) setHeroSlide((s) => (s < 2 ? ((s + 1) as 0 | 1 | 2) : 2));
-                if (delta > 40) setHeroSlide((s) => (s > 0 ? ((s - 1) as 0 | 1 | 2) : 0));
-                setTouchStartX(null);
-              }}
               className="rounded-3xl bg-gradient-to-br from-[#0E1538] via-[#1C2A6E] to-[#2B3FE0] text-white p-6 shadow-lg relative overflow-hidden"
             >
               <div
@@ -444,57 +423,37 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
               />
 
               <div className="relative space-y-4">
-                <div className="flex items-center justify-between gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setBalanceHidden((h) => !h)}
-                    className="inline-flex items-center gap-2 text-xs font-medium text-white/85 hover:text-white cursor-pointer"
-                  >
-                    <span>
-                      {heroSlide === 0
-                        ? 'See current balance'
-                        : heroSlide === 1
-                          ? 'Escrow balance'
-                          : 'Prepaid cards balance'}
-                    </span>
-                    <span className="material-symbols-outlined text-[17px]">
-                      {balanceHidden ? 'visibility_off' : 'visibility'}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (heroSlide === 0) setShowAccountSheet(true);
-                      else if (heroSlide === 1) onNavigate('services');
-                      else onNavigate('cards');
-                    }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/15 hover:bg-white/25 text-[11px] font-medium text-white cursor-pointer"
-                  >
-                    <span>
-                      {heroSlide === 0
-                        ? 'SLE Account'
-                        : heroSlide === 1
-                          ? 'Escrow'
-                          : 'Cards'}
-                    </span>
-                    <span className="material-symbols-outlined text-[14px]">chevron_right</span>
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setBalanceHidden((h) => !h)}
+                  aria-label={balanceHidden ? 'Show balance' : 'Hide balance'}
+                  className="inline-flex items-center gap-2 text-xs font-medium text-white/85 hover:text-white cursor-pointer"
+                >
+                  <span>Wallet balance</span>
+                  <span className="material-symbols-outlined text-[17px]" aria-hidden="true">
+                    {balanceHidden ? 'visibility_off' : 'visibility'}
+                  </span>
+                </button>
 
                 <div
                   className={`font-display text-3xl sm:text-4xl font-bold tracking-tight tabular-nums transition-all ${
                     isAppSwitcherHidden ? 'blur-md select-none' : ''
                   }`}
                 >
-                  {balanceHidden || isAppSwitcherHidden
-                    ? 'SLE ••••••'
-                    : heroSlide === 0
-                      ? formatSLE(user.balance)
-                      : heroSlide === 1
-                        ? formatSLE(user.escrowHeldBalance)
-                        : formatSLE(cardsTotal)}
+                  {balanceHidden || isAppSwitcherHidden ? 'SLE ••••••' : formatSLE(user.balance)}
                 </div>
+
+                {/* Money set aside elsewhere, only when there is some. */}
+                {!balanceHidden && !isAppSwitcherHidden && (user.escrowHeldBalance > 0 || cardsTotal > 0) && (
+                  <p className="text-xs text-white/75">
+                    {[
+                      user.escrowHeldBalance > 0 ? `${formatSLE(user.escrowHeldBalance)} on hold for orders` : '',
+                      cardsTotal > 0 ? `${formatSLE(cardsTotal)} on cards` : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </p>
+                )}
 
                 <div className="flex items-center justify-between gap-3 pt-1">
                   <button
@@ -505,7 +464,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                     <span className="w-6 h-6 rounded-full bg-amber-400 text-[#0E1538] flex items-center justify-center">
                       <span className="material-symbols-outlined text-[16px]">add</span>
                     </span>
-                    <span>Add Money To Wallet</span>
+                    <span>Add money</span>
                   </button>
 
                   <button
@@ -518,29 +477,6 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                   </button>
                 </div>
               </div>
-            </div>
-
-            {/* Carousel Dots */}
-            <div className="flex items-center justify-center gap-1.5" role="tablist" aria-label="Account summary slides">
-              {([0, 1, 2] as const).map((idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  role="tab"
-                  aria-selected={heroSlide === idx}
-                  aria-label={
-                    idx === 0
-                      ? 'Available wallet balance'
-                      : idx === 1
-                        ? 'Escrow balance'
-                        : 'Prepaid cards balance'
-                  }
-                  onClick={() => setHeroSlide(idx)}
-                  className={`h-2 rounded-full transition-all cursor-pointer ${
-                    heroSlide === idx ? 'w-6 bg-primary' : 'w-2 bg-border-strong hover:bg-ink-subtle'
-                  }`}
-                />
-              ))}
             </div>
           </div>
 
@@ -576,7 +512,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
               <span className="w-10 h-10 rounded-full bg-primary-soft text-primary flex items-center justify-center">
                 <span className="material-symbols-outlined text-[20px]">account_balance</span>
               </span>
-              <span className="text-xs font-semibold text-ink whitespace-nowrap">Withdraw</span>
+              <span className="text-xs font-semibold text-ink whitespace-nowrap">Cash out</span>
             </button>
           </div>
 
@@ -584,7 +520,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
             <section className="bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="font-display text-base font-bold text-ink">
-                  Escrow Holds ({activeEscrowOrders.length})
+                  Orders on hold ({activeEscrowOrders.length})
                 </h2>
                 <button
                   type="button"
@@ -619,7 +555,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                           onClick={() => handleReleaseEscrow(order.id)}
                           className="w-full h-10 rounded-xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-xs font-semibold cursor-pointer"
                         >
-                          {releasingId === order.id ? 'Releasing...' : 'Confirm & Release'}
+                          {releasingId === order.id ? 'Paying the seller…' : 'I got it: pay the seller'}
                         </button>
                       )}
                     </div>
@@ -639,14 +575,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
             {/* Header */}
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-baseline gap-2">
-                <h2 className="font-display text-lg font-bold text-ink">
-                  Activity &amp; Insights
-                </h2>
-                {txTotal > 0 && (
-                  <span className="text-xs font-mono text-ink-subtle tabular-nums">
-                    {txTotal} {txTotal === 1 ? 'entry' : 'entries'}
-                  </span>
-                )}
+                <h2 className="font-display text-lg font-bold text-ink">Recent activity</h2>
               </div>
 
               <button
@@ -654,7 +583,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                 onClick={() => setShowAllControls((prev) => !prev)}
                 className="min-h-[36px] px-2.5 rounded-lg text-xs font-semibold text-primary hover:bg-primary-soft/60 cursor-pointer whitespace-nowrap transition-colors"
               >
-                {showAllControls ? 'Hide filters' : 'Search & filter'}
+                {showAllControls ? 'Close search' : 'Search'}
               </button>
             </div>
 
@@ -666,7 +595,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                     <span className="material-symbols-outlined text-[18px]">south</span>
                   </span>
                   <div className="min-w-0">
-                    <div className="text-xs text-ink-muted">Incomes</div>
+                    <div className="text-xs text-ink-muted">Money in</div>
                     <div className="font-mono text-sm sm:text-base font-bold text-ink tabular-nums truncate">
                       +{formatSLE(totals.inflow)}
                     </div>
@@ -678,47 +607,12 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                     <span className="material-symbols-outlined text-[18px]">north</span>
                   </span>
                   <div className="min-w-0">
-                    <div className="text-xs text-ink-muted">Spending</div>
+                    <div className="text-xs text-ink-muted">Money out</div>
                     <div className="font-mono text-sm sm:text-base font-bold text-ink tabular-nums truncate">
                       -{formatSLE(totals.outflow)}
                     </div>
                   </div>
                 </div>
-              </div>
-
-              <div className="rounded-2xl bg-gradient-to-r from-[#121836] via-[#1B2659] to-[#263580] text-white px-4 py-3 grid grid-cols-3 gap-2">
-                <button
-                  type="button"
-                  onClick={() => openWalletModal('deposit')}
-                  className="text-left cursor-pointer hover:opacity-90 min-w-0 py-0.5"
-                >
-                  <div className="font-mono text-xs sm:text-sm font-bold tabular-nums truncate">
-                    {formatSLE(totals.deposited)}
-                  </div>
-                  <div className="text-[11px] text-amber-300/90 mt-0.5">Added</div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => onNavigate('services')}
-                  className="text-left cursor-pointer hover:opacity-90 min-w-0 py-0.5"
-                >
-                  <div className="font-mono text-xs sm:text-sm font-bold tabular-nums truncate">
-                    {formatSLE(user.escrowHeldBalance)}
-                  </div>
-                  <div className="text-[11px] text-amber-300/90 mt-0.5">In Escrow</div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => onNavigate('cards')}
-                  className="text-left cursor-pointer hover:opacity-90 min-w-0 py-0.5"
-                >
-                  <div className="font-mono text-xs sm:text-sm font-bold tabular-nums truncate">
-                    {formatSLE(cardsTotal)}
-                  </div>
-                  <div className="text-[11px] text-amber-300/90 mt-0.5">On Cards</div>
-                </button>
               </div>
             </div>
 
@@ -733,7 +627,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search recipient, ID, or note..."
+                    placeholder="Search by name or note"
                     className="h-11 w-full pl-9 pr-3 rounded-xl border border-border bg-surface text-xs sm:text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
                   />
                 </div>

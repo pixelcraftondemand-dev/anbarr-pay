@@ -255,7 +255,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
     if (password.length < 8) errors.password = 'Use at least 8 characters.';
     if (reject(errors)) return;
     if (!acceptedTerms) {
-      setError('Accept the Terms and Conditions to create your account.');
+      setError('Accept the Terms of Service to create your account.');
       return;
     }
 
@@ -598,7 +598,27 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
                 onClick={() => setAcceptedTerms((v) => !v)}
                 className="text-sm text-ink-muted leading-relaxed cursor-pointer select-none"
               >
-                I accept the Anbarr Pay Terms and Conditions and Privacy Policy.
+                I accept the Anbarr Pay{' '}
+                <a
+                  href="/terms"
+                  target="_blank"
+                  rel="noreferrer"
+                  onClick={(event) => event.stopPropagation()}
+                  className="font-semibold text-primary underline-offset-2 hover:underline"
+                >
+                  Terms of Service
+                </a>{' '}
+                and{' '}
+                <a
+                  href="/privacy"
+                  target="_blank"
+                  rel="noreferrer"
+                  onClick={(event) => event.stopPropagation()}
+                  className="font-semibold text-primary underline-offset-2 hover:underline"
+                >
+                  Privacy Policy
+                </a>
+                .
               </span>
             </div>
 

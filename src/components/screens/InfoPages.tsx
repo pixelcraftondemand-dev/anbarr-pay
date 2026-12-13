@@ -1,0 +1,397 @@
+import React, { useEffect } from 'react';
+import { COMPANY, hasSupportContact } from '../../config/company';
+import { INFO_PAGE_TITLES as TITLES, INFO_PAGES, infoPagePath, type InfoPageId } from '../../lib/infoPages';
+
+// ---------------- small building blocks ----------------
+
+const Section: React.FC<{ title: string; children: React.ReactNode }> = ({ title, children }) => (
+  <section className="space-y-2.5">
+    <h2 className="font-display text-lg font-bold text-ink">{title}</h2>
+    <div className="space-y-2.5 text-[15px] leading-relaxed text-ink-muted">{children}</div>
+  </section>
+);
+
+const List: React.FC<{ items: React.ReactNode[] }> = ({ items }) => (
+  <ul className="list-disc space-y-1.5 pl-5 marker:text-ink-subtle">
+    {items.map((item, i) => (
+      <li key={i}>{item}</li>
+    ))}
+  </ul>
+);
+
+const Strong: React.FC<{ children: React.ReactNode }> = ({ children }) => (
+  <strong className="font-semibold text-ink">{children}</strong>
+);
+
+/** The ways to reach a person, built only from the details that are filled in. */
+const contactMethods = () =>
+  [
+    COMPANY.whatsapp && {
+      icon: 'chat',
+      label: 'WhatsApp',
+      value: `+${COMPANY.whatsapp}`,
+      href: `https://wa.me/${COMPANY.whatsapp}`,
+    },
+    COMPANY.supportPhone && {
+      icon: 'call',
+      label: 'Call us',
+      value: COMPANY.supportPhone,
+      href: `tel:${COMPANY.supportPhone}`,
+    },
+    COMPANY.supportEmail && {
+      icon: 'mail',
+      label: 'Email',
+      value: COMPANY.supportEmail,
+      href: `mailto:${COMPANY.supportEmail}`,
+    },
+  ].filter(Boolean) as Array<{ icon: string; label: string; value: string; href: string }>;
+
+const ContactLine: React.FC = () => {
+  const ways = contactMethods();
+  if (ways.length === 0) return <>through the Help page in the app</>;
+  return (
+    <>
+      {ways.map((w, i) => (
+        <React.Fragment key={w.label}>
+          {i > 0 && (i === ways.length - 1 ? ' or ' : ', ')}
+          {w.label === 'Email' ? 'email ' : w.label === 'WhatsApp' ? 'WhatsApp ' : 'call '}
+          <a className="font-semibold text-primary hover:underline" href={w.href}>
+            {w.value}
+          </a>
+        </React.Fragment>
+      ))}
+    </>
+  );
+};
+
+// ---------------- Help ----------------
+
+const QUESTIONS: Array<{ q: string; a: React.ReactNode }> = [
+  {
+    q: 'How do I add money?',
+    a: (
+      <>
+        On your wallet, tap <Strong>Add money</Strong>, pick Orange Money or Afrimoney and enter the amount. Approve the
+        request on your phone and the money shows in your wallet as soon as the network confirms it.
+      </>
+    ),
+  },
+  {
+    q: 'How do I cash out to my phone?',
+    a: (
+      <>
+        Tap <Strong>Send Money</Strong>, choose your mobile money network and enter your number. The fee is shown before
+        you confirm. Sending to another Anbarr Pay wallet is free.
+      </>
+    ),
+  },
+  {
+    q: 'How do I raise my limits?',
+    a: (
+      <>
+        Send your ID from <Strong>Identity &amp; Limits</Strong>. We check it by hand, and once it is approved you can
+        send up to SLE 250,000 in one payment and SLE 1,000,000 a day. Until then the limits are SLE 2,500 per payment
+        and SLE 5,000 a day.
+      </>
+    ),
+  },
+  {
+    q: 'I forgot my PIN.',
+    a: (
+      <>
+        On the PIN screen, tap <Strong>Forgot PIN</Strong> and follow the steps to prove it is you. If you are stuck,
+        contact us below.
+      </>
+    ),
+  },
+  {
+    q: 'I sent money to the wrong person.',
+    a: (
+      <>
+        Contact us straight away with the receipt. We will ask the person who received it to send it back, but a
+        payment that has been spent cannot always be recovered, so check the name before you confirm.
+      </>
+    ),
+  },
+  {
+    q: 'My phone was lost or stolen.',
+    a: (
+      <>
+        Contact us at once so we can pause your account. Nobody can open your wallet without your PIN, and you can
+        sign in again on a new phone.
+      </>
+    ),
+  },
+];
+
+const HelpPage: React.FC = () => {
+  const ways = contactMethods();
+  return (
+    <div className="space-y-8">
+      <section className="rounded-3xl border border-border bg-surface-card p-5 sm:p-6 space-y-4">
+        <div>
+          <h2 className="font-display text-xl font-bold text-ink">Talk to a person</h2>
+          <p className="mt-1 text-[15px] text-ink-muted">
+            {COMPANY.supportHours ? `We answer ${COMPANY.supportHours}.` : 'We reply as quickly as we can.'} Have your
+            @name ready, and never share your PIN with anyone, including us.
+          </p>
+        </div>
+        {hasSupportContact ? (
+          <div className="grid gap-2.5 sm:grid-cols-3">
+            {ways.map((w) => (
+              <a
+                key={w.label}
+                href={w.href}
+                target={w.href.startsWith('http') ? '_blank' : undefined}
+                rel="noreferrer"
+                className="flex min-h-[56px] items-center gap-3 rounded-2xl border border-border px-4 py-3 hover:bg-surface-muted"
+              >
+                <span className="material-symbols-outlined text-[22px] text-primary">{w.icon}</span>
+                <span className="min-w-0">
+                  <span className="block text-sm font-semibold text-ink">{w.label}</span>
+                  <span className="block truncate text-sm text-ink-muted">{w.value}</span>
+                </span>
+              </a>
+            ))}
+          </div>
+        ) : (
+          <p className="rounded-2xl bg-surface-muted px-4 py-3 text-sm text-ink-muted">
+            Our support line is being set up. It will appear here soon.
+          </p>
+        )}
+      </section>
+
+      <section className="space-y-3">
+        <h2 className="font-display text-xl font-bold text-ink">Quick answers</h2>
+        <div className="divide-y divide-border rounded-3xl border border-border bg-surface-card">
+          {QUESTIONS.map(({ q, a }) => (
+            <details key={q} className="group px-5 py-4">
+              <summary className="flex min-h-[28px] cursor-pointer list-none items-center justify-between gap-4 text-[15px] font-semibold text-ink">
+                {q}
+                <span className="material-symbols-outlined text-[20px] text-ink-subtle transition-transform group-open:rotate-180">
+                  expand_more
+                </span>
+              </summary>
+              <p className="mt-2 text-[15px] leading-relaxed text-ink-muted">{a}</p>
+            </details>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
+};
+
+// ---------------- Terms ----------------
+
+const TermsPage: React.FC = () => (
+  <div className="space-y-7">
+    <p className="text-[15px] leading-relaxed text-ink-muted">
+      These terms are the agreement between you and {COMPANY.legalName} ({COMPANY.address}) for using Anbarr Pay. By
+      creating an account you agree to them. Please read them; they are written to be short and clear.
+    </p>
+
+    <Section title="1. Your account">
+      <List
+        items={[
+          'You must be 18 or older and open only one personal account.',
+          'Give your real name and details, and keep them up to date.',
+          'Keep your password and PIN to yourself. Anyone with your PIN can move your money, so never share it — we will never ask for it.',
+          'Tell us at once if your phone is lost or you think someone else used your account.',
+        ]}
+      />
+    </Section>
+
+    <Section title="2. Limits and ID checks">
+      <p>
+        New accounts can send up to <Strong>SLE 2,500</Strong> in one payment and <Strong>SLE 5,000</Strong> a day, and
+        hold up to <Strong>SLE 25,000</Strong>. To raise this to SLE 250,000 per payment, SLE 1,000,000 a day and a
+        SLE 5,000,000 balance, send your ID in the app. A person checks it; until it is approved your limits stay the
+        same. We may decline an ID or ask for more proof, and we will tell you why.
+      </p>
+    </Section>
+
+    <Section title="3. Adding and cashing out money">
+      <List
+        items={[
+          'You can add money and cash out with Orange Money and Afrimoney. We reach these networks through a payment partner.',
+          'Money arrives once the network confirms it. Sometimes this takes a few minutes.',
+          'Sending to another Anbarr Pay wallet is free. Cashing out to mobile money costs 1% of the amount. Every fee is shown before you confirm.',
+          'Your balance does not earn interest.',
+        ]}
+      />
+    </Section>
+
+    <Section title="4. Paying shops and protected orders">
+      <p>
+        When you pay a shop with a protected order, we hold your payment until you confirm you received what you
+        bought, or until the order is refunded. If something goes wrong, contact the shop first, then us.
+      </p>
+    </Section>
+
+    <Section title="5. What you must not do">
+      <List
+        items={[
+          'Use Anbarr Pay for fraud, scams, money laundering or anything illegal.',
+          "Use someone else's ID, account or phone number.",
+          'Try to break, overload or get around how the app works.',
+        ]}
+      />
+    </Section>
+
+    <Section title="6. When we may pause an account">
+      <p>
+        We may pause an account, or hold a payment, if we suspect fraud, if an ID cannot be confirmed, or if the law
+        requires it. We will tell you how to reach us, and we release the account as soon as the matter is settled.
+      </p>
+    </Section>
+
+    <Section title="7. Mistakes and complaints">
+      <p>
+        Check the name and amount before you confirm. A payment sent to the wrong person cannot always be reversed,
+        but we will help you ask for it back. For any problem or complaint, contact us <ContactLine />.
+      </p>
+    </Section>
+
+    <Section title="8. Changes and closing your account">
+      <p>
+        We may update these terms. We will let you know before an important change applies to you. You can
+        close your account at any time by contacting us; cash out your balance first.
+      </p>
+    </Section>
+
+    <Section title="9. Law">
+      <p>These terms are governed by the laws of Sierra Leone.</p>
+    </Section>
+  </div>
+);
+
+// ---------------- Privacy ----------------
+
+const PrivacyPage: React.FC = () => (
+  <div className="space-y-7">
+    <p className="text-[15px] leading-relaxed text-ink-muted">
+      This explains what {COMPANY.legalName} collects when you use Anbarr Pay, why, and the choices you have. We do not
+      sell your information, and the app has no advertising trackers.
+    </p>
+
+    <Section title="What we collect">
+      <List
+        items={[
+          <><Strong>Your account:</Strong> name, @name, email and phone number.</>,
+          <><Strong>Your ID, if you send it:</Strong> document type and number, full name, date of birth, nationality and address.</>,
+          <><Strong>Your payments:</Strong> amounts, dates, who you paid or were paid by, and the phone numbers used to add or cash out money.</>,
+          <><Strong>Your device:</Strong> the address it connects from and basic device details, so we can keep accounts safe.</>,
+          <>If you turn on fingerprint or face sign-in, your fingerprint or face never leaves your phone.</>,
+        ]}
+      />
+    </Section>
+
+    <Section title="Why we use it">
+      <List
+        items={[
+          'To run your wallet and move your money.',
+          'To check IDs and set your limits.',
+          'To stop fraud and protect your account.',
+          'To meet our legal duties and answer your questions.',
+        ]}
+      />
+    </Section>
+
+    <Section title="Who we share it with">
+      <List
+        items={[
+          'Our payment partner and the mobile money networks (Orange Money, Afrimoney), only as needed to move your money.',
+          'The shop or person you pay, who sees your name and the payment.',
+          'Companies that host our app and database and send our emails for us.',
+          'Authorities, when the law requires it.',
+        ]}
+      />
+    </Section>
+
+    <Section title="Where it is kept and for how long">
+      <p>
+        Your information is stored on servers in Europe. We keep it while your account is open, and afterwards for as
+        long as the law requires us to keep financial records.
+      </p>
+    </Section>
+
+    <Section title="Your choices">
+      <p>
+        You can see and correct your details in the app, ask us for a copy of what we hold, or ask us to close your
+        account. Contact us <ContactLine />.
+      </p>
+    </Section>
+
+    <Section title="On your device">
+      <p>
+        The app remembers your sign-in and settings, such as dark mode, on your device. You can clear them by signing
+        out.
+      </p>
+    </Section>
+  </div>
+);
+
+// ---------------- the page ----------------
+
+export const InfoPage: React.FC<{ page: InfoPageId; onClose: () => void; onOpen: (page: InfoPageId) => void }> = ({
+  page,
+  onClose,
+  onOpen,
+}) => {
+  useEffect(() => {
+    const previous = document.title;
+    document.title = `${TITLES[page]} · Anbarr Pay`;
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    return () => {
+      document.title = previous;
+    };
+  }, [page]);
+
+  return (
+    <div className="min-h-screen bg-surface text-ink antialiased">
+      <header className="sticky top-0 z-30 border-b border-border bg-surface-card/90 backdrop-blur-md">
+        <div className="mx-auto flex h-15 max-w-3xl items-center justify-between gap-3 px-4 sm:px-6">
+          <button
+            type="button"
+            onClick={onClose}
+            className="inline-flex min-h-[44px] items-center gap-1.5 text-sm font-semibold text-primary hover:underline cursor-pointer"
+          >
+            <span className="material-symbols-outlined text-[20px]">arrow_back</span>
+            Back to Anbarr Pay
+          </button>
+          <img src="/icon.svg" alt="Anbarr Pay" className="h-8 w-8 rounded-xl bg-primary p-1.5" />
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-3xl px-4 py-8 sm:px-6 sm:py-10 space-y-8">
+        <div className="space-y-1.5">
+          <h1 className="font-display text-3xl font-bold text-ink">{TITLES[page]}</h1>
+          {page !== 'help' && <p className="text-sm text-ink-subtle">Last updated {COMPANY.policiesUpdated}</p>}
+          {page === 'help' && <p className="text-[15px] text-ink-muted">Answers to common questions, and how to reach us.</p>}
+        </div>
+
+        {page === 'help' && <HelpPage />}
+        {page === 'terms' && <TermsPage />}
+        {page === 'privacy' && <PrivacyPage />}
+
+        <nav aria-label="More information" className="flex flex-wrap gap-x-5 gap-y-2 border-t border-border pt-6 text-sm">
+          {INFO_PAGES
+            .filter((id) => id !== page)
+            .map((id) => (
+              <a
+                key={id}
+                href={infoPagePath(id)}
+                onClick={(event) => {
+                  event.preventDefault();
+                  onOpen(id);
+                }}
+                className="font-semibold text-primary hover:underline"
+              >
+                {TITLES[id]}
+              </a>
+            ))}
+        </nav>
+      </main>
+    </div>
+  );
+};

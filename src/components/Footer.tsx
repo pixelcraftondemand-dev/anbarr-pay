@@ -1,44 +1,57 @@
 import React from 'react';
 import { ScreenId } from '../types';
+import { INFO_PAGE_TITLES, INFO_PAGES, infoPagePath, type InfoPageId } from '../lib/infoPages';
 
 interface FooterProps {
   onNavigate: (screen: ScreenId) => void;
+  onOpenInfo?: (page: InfoPageId) => void;
 }
 
-export const Footer: React.FC<FooterProps> = ({ onNavigate }) => {
+const link = 'hover:text-ink transition-colors cursor-pointer whitespace-nowrap';
+
+export const Footer: React.FC<FooterProps> = ({ onNavigate, onOpenInfo }) => {
+  const infoLinks = INFO_PAGES.map((id) => (
+    <a
+      key={id}
+      href={infoPagePath(id)}
+      onClick={(event) => {
+        if (!onOpenInfo) return;
+        event.preventDefault();
+        onOpenInfo(id);
+      }}
+      className={`${link} inline-flex min-h-[44px] items-center md:min-h-0`}
+    >
+      {INFO_PAGE_TITLES[id]}
+    </a>
+  ));
+
   return (
-    <footer className="no-print hidden md:block border-t border-border bg-surface-card mt-14">
-      <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8 py-6 flex flex-row items-center justify-between gap-4 text-xs text-ink-subtle">
+    <footer className="no-print border-t border-border bg-surface-card mt-14">
+      {/* Phones: just the pages people look for when something goes wrong. */}
+      <nav
+        aria-label="Help and policies"
+        className="md:hidden flex items-center justify-center gap-6 px-4 py-1 text-xs text-ink-subtle"
+      >
+        {infoLinks}
+      </nav>
+
+      <div className="hidden mx-auto max-w-6xl px-4 sm:px-6 lg:px-8 py-6 md:flex flex-row items-center justify-between gap-4 text-xs text-ink-subtle">
         <p>© {new Date().getFullYear()} Anbarr Pay. Digital wallet, transfers, and virtual cards.</p>
         <div className="flex items-center gap-6">
-          <button
-            type="button"
-            onClick={() => onNavigate('overview')}
-            className="hover:text-ink transition-colors cursor-pointer whitespace-nowrap"
-          >
+          <button type="button" onClick={() => onNavigate('overview')} className={link}>
             Accounts
           </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('cards')}
-            className="hover:text-ink transition-colors cursor-pointer whitespace-nowrap"
-          >
+          <button type="button" onClick={() => onNavigate('cards')} className={link}>
             Cards
           </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('services')}
-            className="hover:text-ink transition-colors cursor-pointer whitespace-nowrap"
-          >
+          <button type="button" onClick={() => onNavigate('services')} className={link}>
             Services
           </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('send')}
-            className="hover:text-ink transition-colors cursor-pointer whitespace-nowrap"
-          >
+          <button type="button" onClick={() => onNavigate('send')} className={link}>
             Send Money
           </button>
+          <span aria-hidden className="h-4 w-px bg-border" />
+          {infoLinks}
         </div>
       </div>
     </footer>

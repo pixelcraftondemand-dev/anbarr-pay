@@ -22,6 +22,7 @@ import {
   saveRememberedProfile,
 } from './lib/pinCrypto';
 import { LedgerTransaction, ScreenId, WorkspaceSnapshot } from './types';
+import { infoPageFor, infoPagePath, type InfoPageId } from './lib/infoPages';
 
 const OverviewScreen = lazy(() =>
   import('./components/screens/OverviewScreen').then((m) => ({ default: m.OverviewScreen })),
@@ -40,6 +41,9 @@ const ReceiptScreen = lazy(() =>
 );
 const AdminConsole = lazy(() =>
   import('./components/screens/AdminConsole').then((m) => ({ default: m.AdminConsole })),
+);
+const InfoPage = lazy(() =>
+  import('./components/screens/InfoPages').then((m) => ({ default: m.InfoPage })),
 );
 const GatewayCheckoutScreen = lazy(() =>
   import('./components/screens/GatewayCheckoutScreen').then((m) => ({
@@ -81,6 +85,7 @@ export default function App() {
     return new URLSearchParams(window.location.search).get('mode') === 'gateway';
   });
   const [isAdminOpen, setIsAdminOpen] = useState(() => window.location.pathname.replace(/\/+$/, '') === '/admin');
+  const [infoPage, setInfoPage] = useState<InfoPageId | null>(() => infoPageFor(window.location.pathname));
   const [toast, setToast] = useState<ToastState | null>(null);
   const hiddenAtRef = useRef<number | null>(null);
 
@@ -269,6 +274,17 @@ export default function App() {
     handleNavigate('overview');
   };
 
+  // Help, Terms and Privacy open at their own address, signed in or not, and Back returns to the app.
+  useEffect(() => {
+    const onBack = () => setInfoPage(infoPageFor(window.location.pathname));
+    window.addEventListener('popstate', onBack);
+    return () => window.removeEventListener('popstate', onBack);
+  }, []);
+  const openInfoPage = (page: InfoPageId | null) => {
+    window.history.pushState({}, '', page ? infoPagePath(page) : '/');
+    setInfoPage(page);
+  };
+
   const showAdmin = (open: boolean) => {
     window.history.replaceState({}, '', open ? '/admin' : '/');
     window.scrollTo({ top: 0, behavior: 'instant' });
@@ -281,6 +297,14 @@ export default function App() {
     url.searchParams.delete('pay');
     window.history.replaceState({}, '', url.toString());
   };
+
+  if (infoPage) {
+    return (
+      <Suspense fallback={<ScreenFallback />}>
+        <InfoPage page={infoPage} onClose={() => openInfoPage(null)} onOpen={openInfoPage} />
+      </Suspense>
+    );
+  }
 
   if (isGatewayMode) {
     return (
@@ -366,6 +390,7 @@ export default function App() {
           onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
           onNavigate={handleNavigate}
           onPrimaryCta={() => handleNavigate('send')}
+          onOpenHelp={() => openInfoPage('help')}
         />
 
         <main className="flex-1">
@@ -433,7 +458,7 @@ export default function App() {
           </ScreenErrorBoundary>
         </main>
 
-        <Footer onNavigate={handleNavigate} />
+        <Footer onNavigate={handleNavigate} onOpenInfo={openInfoPage} />
         <BottomNav currentScreen={currentScreen} onNavigate={handleNavigate} />
       </div>
 

@@ -9,6 +9,7 @@ interface NavbarProps {
   onToggleTheme: () => void;
   onNavigate: (screen: ScreenId) => void;
   onPrimaryCta: () => void;
+  onOpenHelp?: () => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -18,6 +19,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   onToggleTheme,
   onNavigate,
   onPrimaryCta,
+  onOpenHelp,
 }) => {
   const navItems: Array<{ id: ScreenId; label: string; icon: string }> = [
     { id: 'overview', label: 'Accounts', icon: 'account_balance_wallet' },
@@ -72,6 +74,21 @@ export const Navbar: React.FC<NavbarProps> = ({
         {/* Zone 3: Install, Theme Toggle, Primary Action */}
         <div className="flex items-center gap-2.5 shrink-0">
           <PWAInstallButton />
+
+          {onOpenHelp && (
+            <a
+              href="/help"
+              aria-label="Help"
+              title="Help"
+              onClick={(event) => {
+                event.preventDefault();
+                onOpenHelp();
+              }}
+              className="w-9 h-9 rounded-full border border-border bg-surface-card hover:bg-surface-muted text-ink-muted hover:text-ink flex items-center justify-center transition-colors cursor-pointer shrink-0"
+            >
+              <span className="material-symbols-outlined text-[18px]">help</span>
+            </a>
+          )}
 
           <button
             type="button"

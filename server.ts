@@ -27,6 +27,7 @@ import {
   type WebhookEventType,
 } from './server/db.ts';
 import { ACCOUNT_HELD_MESSAGE, accountIsHeld, createAdminRouter, isAdminAccount } from './server/admin.ts';
+import { getIdCheck, readIdCheckDetails, saveIdCheck, toSubmissionSummary } from './server/idChecks.ts';
 import { createGuard, looksHostile, type Observed, type Queryable } from './server/guard.ts';
 import { createIdempotencyMiddleware } from './server/idempotency.ts';
 import {
@@ -749,6 +750,17 @@ export async function createServerApp(options: AppServerOptions = {}) {
     };
   }
 
+  /** The customer's own ID check, for the screens that show "being checked" / approved / declined. */
+  async function idCheckSummary(userId: string) {
+    if (!monitorStore) return null;
+    try {
+      return toSubmissionSummary(await getIdCheck(monitorStore, userId));
+    } catch (err) {
+      console.error('[kyc] ID check could not be read:', err instanceof Error ? err.message : err);
+      return null;
+    }
+  }
+
   async function buildSnapshot(user: StoredUser) {
     const freshUser = (await db.getUserById(user.id)) ?? user;
     const [
@@ -770,8 +782,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
     ]);
     return {
       user: publicUser,
-      // The app reads these on several screens; they stay empty until those features are built.
-      kycSubmission: null,
+      kycSubmission: await idCheckSummary(freshUser.id),
+      // The app reads this on several screens; it stays empty until linked banks are built.
       linkedBankAccounts: [],
       transactions: txPage.transactions,
       totalTransactions: txPage.total,
@@ -2476,18 +2488,54 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.status(409).json({ error: 'That phone number is already on another Anbarr Pay account.' });
       return;
     }
+    // Local practice without the monitoring tables keeps the old instant upgrade; a live app never
+    // does. Everywhere else the ID waits for an admin to look at it, and limits stay standard.
+    if (!monitorStore) {
+      if (IS_PROD) {
+        res.status(503).json({ error: 'We cannot take ID details right now. Please try again later.' });
+        return;
+      }
+      user.phone = validation.phone;
+      user.idReference = validation.idReference;
+      user.kycTier = 'verified';
+      await db.updateUserSecurityState(user);
+      await recordSecurityEvent(
+        user.id,
+        'kyc_verified',
+        'system',
+        'success',
+        `Verified KYC ID (${validation.idReference.slice(0, 4)}••••)`,
+      );
+      res.json({ snapshot: await buildSnapshot(user) });
+      return;
+    }
+    const current = await getIdCheck(monitorStore, user.id);
+    if (user.kycTier === 'verified' || current?.status === 'verified') {
+      res.status(409).json({ error: 'Your ID is already approved. To change it, contact Anbarr Pay support.' });
+      return;
+    }
     user.phone = validation.phone;
     user.idReference = validation.idReference;
-    user.kycTier = 'verified';
     await db.updateUserSecurityState(user);
+    await saveIdCheck(
+      monitorStore,
+      user.id,
+      readIdCheckDetails(req.body, sanitizeText, {
+        name: user.name,
+        phone: validation.phone,
+        idReference: validation.idReference,
+      }),
+      Date.now(),
+    );
     await recordSecurityEvent(
       user.id,
-      'kyc_verified',
+      'kyc_submitted',
       'system',
       'success',
-      `Verified KYC ID (${validation.idReference.slice(0, 4)}••••)`,
+      `ID sent for a check (${validation.idReference.slice(0, 4)}••••)`,
     );
-    res.json({ snapshot: await buildSnapshot(user) });
+    const snapshot = await buildSnapshot(user);
+    res.json({ snapshot, kycSubmission: snapshot.kycSubmission });
   }));
 
   app.get('/api/transactions', requireAuth, asyncHandler(async (req, res) => {
@@ -4761,6 +4809,13 @@ export async function createServerApp(options: AppServerOptions = {}) {
         unlockLimiter: pinVerifyLimiter,
         checkPin: verifyUserPinWithLockout,
         endSessions: (userId) => db.revokeAllUserSessions(userId),
+        setKycTier: async (userId, tier) => {
+          const target = await db.getUserById(userId);
+          if (!target) return false;
+          target.kycTier = tier;
+          await db.updateUserSecurityState(target);
+          return true;
+        },
         clientIp: extractClientIp,
       }),
     );

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import type { StoredUser } from './db.ts';
 import { guardId, UNITS, type Guard, type Queryable } from './guard.ts';
+import { decideIdCheck, getIdCheck, listIdChecks } from './idChecks.ts';
 
 /**
  * The owner's console. Who may enter is decided only here (isAdminAccount), and the person must
@@ -59,6 +60,8 @@ interface AdminDeps {
   unlockLimiter: (req: Request, res: Response, next: NextFunction) => void;
   checkPin: (user: StoredUser, pin: string) => Promise<{ ok: true } | { ok: false; status: number; error: string }>;
   endSessions: (userId: string) => Promise<void>;
+  /** Changes an account's limits through the app's own database layer. */
+  setKycTier: (userId: string, tier: 'standard' | 'verified') => Promise<boolean>;
   clientIp: (req: Request) => string;
 }
 
@@ -140,7 +143,7 @@ export function createAdminRouter(deps: AdminDeps): Router {
     const now = Date.now();
     const twoWeeks = new Date(now - 13 * DAY).toISOString().slice(0, 10);
     const dayAgo = new Date(now - DAY).toISOString();
-    const [users, signups, flows, pending, held, alerts, sweep, units] = await Promise.all([
+    const [users, signups, flows, pending, held, alerts, sweep, units, idWaiting] = await Promise.all([
       rows(
         `SELECT COUNT(*) AS total, SUM(CASE WHEN created_at >= $1 THEN 1 ELSE 0 END) AS today,
                 SUM(CASE WHEN role = 'merchant' THEN 1 ELSE 0 END) AS merchants,
@@ -166,6 +169,7 @@ export function createAdminRouter(deps: AdminDeps): Router {
       rows(`SELECT severity, COUNT(*) AS n FROM guard_alerts WHERE status <> 'closed' GROUP BY severity`),
       rows(`SELECT at FROM guard_state WHERE key = 'sweep'`),
       rows(`SELECT unit, COUNT(*) AS n FROM guard_alerts WHERE status <> 'closed' GROUP BY unit`),
+      rows(`SELECT COUNT(*) AS n FROM id_checks WHERE status = 'pending'`),
     ]);
     const days = Array.from({ length: 14 }, (_, i) => new Date(now - (13 - i) * DAY).toISOString().slice(0, 10));
     const open = Object.fromEntries(alerts.map((a) => [a.severity, num(a.n)]));
@@ -190,6 +194,7 @@ export function createAdminRouter(deps: AdminDeps): Router {
         id, ...unit, open: num(units.find((u) => u.unit === id)?.n),
       })),
       lastMoneyCheck: sweep[0] ? num(sweep[0].at) : null,
+      idChecksWaiting: num(idWaiting[0]?.n),
     });
   }));
 
@@ -269,8 +274,10 @@ export function createAdminRouter(deps: AdminDeps): Router {
       rows(`SELECT event_type, outcome, detail, created_at FROM security_events WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20`, [id]),
       rows(`SELECT a.*, NULL AS handle FROM guard_alerts a WHERE user_id = $1 ORDER BY last_at DESC LIMIT 20`, [id]),
     ]);
+    const idCheck = await getIdCheck(store, id);
     return res.json({
       account: toAccount(found[0]),
+      idCheck: idCheck ? { status: idCheck.status, note: idCheck.note, submittedAt: idCheck.submittedAt } : null,
       payments: payments.map(toPayment),
       events: events.map((e) => ({ type: e.event_type, outcome: e.outcome, detail: e.detail, createdAt: e.created_at })),
       alerts: alerts.map(toAlert),
@@ -306,8 +313,64 @@ export function createAdminRouter(deps: AdminDeps): Router {
   router.post('/accounts/:id/standard-limits', run(async (req, res) => {
     const id = text(req.params.id, 60);
     await store.query(`UPDATE users SET kyc_tier = 'standard' WHERE id = $1`, [id]);
+    await deps.setKycTier(id, 'standard');
+    await decideIdCheck(store, id, 'rejected', (res.locals.user as StoredUser).id, 'Returned to standard limits', Date.now());
     await log(req, res, 'limits_reduced', id, 'Returned to standard limits');
     res.json({ ok: true });
+  }));
+
+  // ---------------- ID checks: higher limits only after a person has looked at the ID ----------------
+
+  const closeIdAlert = async (userId: string, by: string, resolution: 'confirmed' | 'harmless') =>
+    store.query(
+      `UPDATE guard_alerts SET status = 'closed', resolution = $1, closed_at = $2, closed_by = $3
+        WHERE rule = 'id_waiting' AND subject = $4 AND status <> 'closed'`,
+      [resolution, Date.now(), by, userId],
+    );
+
+  router.get('/id-checks', run(async (_req, res) => {
+    const list = await listIdChecks(store, 'pending');
+    res.json({
+      checks: list.map((c) => ({
+        userId: c.userId,
+        handle: c.handle,
+        email: c.email,
+        fullLegalName: c.fullLegalName,
+        documentType: c.documentType,
+        idReference: c.idReference,
+        dateOfBirth: c.dateOfBirth,
+        nationality: c.nationality,
+        address: [c.addressLine, c.city].filter(Boolean).join(', '),
+        phone: c.phone,
+        submittedAt: c.submittedAt,
+      })),
+    });
+  }));
+
+  router.post('/id-checks/:id/approve', run(async (req, res) => {
+    const id = text(req.params.id, 60);
+    const admin = (res.locals.user as StoredUser).id;
+    if (!(await decideIdCheck(store, id, 'verified', admin, null, Date.now()))) {
+      return res.status(409).json({ error: 'This ID is not waiting for a check.' });
+    }
+    if (!(await deps.setKycTier(id, 'verified'))) return notFound(res);
+    await closeIdAlert(id, admin, 'harmless');
+    await log(req, res, 'id_approved', id, 'ID checked; higher limits on');
+    return res.json({ ok: true });
+  }));
+
+  router.post('/id-checks/:id/decline', run(async (req, res) => {
+    const id = text(req.params.id, 60);
+    const reason = text(req.body?.reason, 200);
+    if (reason.length < 4) return res.status(400).json({ error: 'Write why, so the customer knows what to fix.' });
+    const admin = (res.locals.user as StoredUser).id;
+    if (!(await decideIdCheck(store, id, 'rejected', admin, reason, Date.now()))) {
+      return res.status(409).json({ error: 'This ID is not waiting for a check.' });
+    }
+    await deps.setKycTier(id, 'standard');
+    await closeIdAlert(id, admin, 'confirmed');
+    await log(req, res, 'id_declined', id, reason);
+    return res.json({ ok: true });
   }));
 
   router.get('/payments', run(async (req, res) => {

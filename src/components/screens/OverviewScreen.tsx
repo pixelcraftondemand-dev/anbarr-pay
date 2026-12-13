@@ -894,7 +894,11 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
               <div className="py-2.5 flex justify-between gap-4">
                 <dt className="text-ink-muted">Verification</dt>
                 <dd className={user.kycTier === 'verified' ? 'text-success font-semibold' : 'text-ink font-medium'}>
-                  {user.kycTier === 'verified' ? 'Verified ID' : 'Standard Tier'}
+                  {user.kycTier === 'verified'
+                    ? 'Verified ID'
+                    : snapshot.kycSubmission?.status === 'pending'
+                    ? 'ID being checked'
+                    : 'Standard Tier'}
                 </dd>
               </div>
               <div className="py-2.5 flex justify-between gap-4">
@@ -1086,7 +1090,9 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                 }`}
               >
                 {user.kycTier === 'standard'
-                  ? 'Verify Identity (KYC)'
+                  ? snapshot.kycSubmission?.status === 'pending'
+                    ? 'ID being checked'
+                    : 'Verify Identity (KYC)'
                   : 'View Verified ID & Limits'}
               </button>
               <button
@@ -1237,9 +1243,15 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                     }}
                     className="w-full text-left p-3.5 rounded-2xl bg-primary-soft/70 border border-primary/20 space-y-1 cursor-pointer"
                   >
-                    <div className="text-xs font-bold text-primary">Complete Identity Verification (KYC)</div>
+                    <div className="text-xs font-bold text-primary">
+                      {snapshot.kycSubmission?.status === 'pending'
+                        ? 'Your ID is being checked'
+                        : 'Complete Identity Verification (KYC)'}
+                    </div>
                     <div className="text-xs text-ink-muted">
-                      Raise single transfers to SLE 250,000 and daily limits to SLE 1,000,000.
+                      {snapshot.kycSubmission?.status === 'pending'
+                        ? 'Your limits go up as soon as it’s approved.'
+                        : 'Raise single transfers to SLE 250,000 and daily limits to SLE 1,000,000.'}
                     </div>
                   </button>
                 )}

@@ -1972,6 +1972,8 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
                                     snapshot.user.idReference ||
                                     'ID on file'
                                   }`
+                                : snapshot.kycSubmission?.status === 'pending'
+                                ? 'Standard Tier · ID being checked'
                                 : 'Standard Tier · Verify ID to raise caps'}
                             </p>
                           </div>
@@ -1985,7 +1987,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
                               : 'bg-primary hover:bg-primary-hover text-on-primary'
                           }`}
                         >
-                          {isVerified ? 'View ID' : 'Verify Now'}
+                          {isVerified || snapshot.kycSubmission?.status === 'pending' ? 'View ID' : 'Verify Now'}
                         </button>
                       </div>
 

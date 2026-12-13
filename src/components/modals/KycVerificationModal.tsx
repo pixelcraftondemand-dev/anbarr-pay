@@ -51,7 +51,9 @@ export const KycVerificationModal: React.FC<KycVerificationModalProps> = ({
   onUpdated,
 }) => {
   const isVerified = user.kycTier === 'verified';
-  const [editing, setEditing] = useState(!isVerified);
+  const isPending = !isVerified && kycSubmission?.status === 'pending';
+  const isDeclined = !isVerified && kycSubmission?.status === 'rejected';
+  const [editing, setEditing] = useState(!isVerified && !isPending);
   const [step, setStep] = useState<1 | 2>(1);
 
   const [fullLegalName, setFullLegalName] = useState(kycSubmission?.fullLegalName || user.name);
@@ -71,7 +73,7 @@ export const KycVerificationModal: React.FC<KycVerificationModalProps> = ({
 
   useEffect(() => {
     if (!open) return;
-    setEditing(user.kycTier !== 'verified');
+    setEditing(user.kycTier !== 'verified' && kycSubmission?.status !== 'pending');
     setStep(1);
     setFullLegalName(kycSubmission?.fullLegalName || user.name);
     setDateOfBirth(kycSubmission?.dateOfBirth || '');
@@ -136,7 +138,12 @@ export const KycVerificationModal: React.FC<KycVerificationModalProps> = ({
         phone: phone.trim(),
         idReference: idReference.trim(),
       });
-      onUpdated(res.snapshot, 'Identity verified — tier limits upgraded');
+      onUpdated(
+        res.snapshot,
+        res.snapshot.user.kycTier === 'verified'
+          ? 'Identity verified — tier limits upgraded'
+          : 'ID sent. We’ll raise your limits as soon as it’s checked.',
+      );
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to complete verification.');
@@ -158,10 +165,12 @@ export const KycVerificationModal: React.FC<KycVerificationModalProps> = ({
         <div className="flex items-center justify-between pb-3 border-b border-border">
           <div>
             <h2 id="kyc-modal-title" className="font-display text-lg font-bold text-ink">
-              {isVerified && !editing ? 'Identity & Tier Limits' : 'Identity Verification (KYC)'}
+              {(isVerified || isPending) && !editing ? 'Identity & Tier Limits' : 'Identity Verification (KYC)'}
             </h2>
             <p className="text-xs text-ink-muted mt-0.5">
-              {isVerified && !editing
+              {isPending && !editing
+                ? 'Your ID is being checked'
+                : isVerified && !editing
                 ? 'Verified Tier active · Enhanced settlement & bank payout limits'
                 : `Step ${step} of 2 · ${step === 1 ? 'Personal & Contact Details' : 'Government ID Verification'}`}
             </p>
@@ -227,7 +236,57 @@ export const KycVerificationModal: React.FC<KycVerificationModalProps> = ({
           </div>
         </div>
 
-        {isVerified && !editing ? (
+        {isPending && !editing ? (
+          <div className="space-y-4">
+            <div className="rounded-2xl border border-warning/25 bg-warning-soft/50 p-4 flex items-start gap-3">
+              <span className="material-symbols-outlined text-[20px] text-warning shrink-0 mt-0.5">hourglass_top</span>
+              <div className="text-xs text-ink space-y-1">
+                <div className="font-bold">We’re checking your ID</div>
+                <p className="text-ink-muted">
+                  Your current limits stay on until it’s approved. Then single payments go up to SLE 250,000 and
+                  daily limits to SLE 1,000,000.
+                </p>
+              </div>
+            </div>
+            <dl className="divide-y divide-border text-sm border border-border rounded-2xl px-4">
+              <div className="py-3 flex justify-between gap-4">
+                <dt className="text-ink-muted">Document</dt>
+                <dd className="font-semibold text-ink text-right">
+                  {kycSubmission ? KYC_DOCUMENT_LABELS[kycSubmission.documentType] : 'National ID (NIN)'}
+                </dd>
+              </div>
+              <div className="py-3 flex justify-between gap-4">
+                <dt className="text-ink-muted">Reference</dt>
+                <dd className="font-mono font-semibold text-ink text-right tabular-nums">{kycSubmission?.idNumberMasked}</dd>
+              </div>
+              {kycSubmission?.submittedAt && (
+                <div className="py-3 flex justify-between gap-4">
+                  <dt className="text-ink-muted">Sent</dt>
+                  <dd className="text-ink text-right">{formatShortDate(kycSubmission.submittedAt)}</dd>
+                </div>
+              )}
+            </dl>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setEditing(true);
+                  setStep(1);
+                }}
+                className="flex-1 min-h-[44px] rounded-2xl border border-border hover:bg-surface-muted text-sm font-semibold text-ink cursor-pointer"
+              >
+                Fix a mistake
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="flex-1 min-h-[44px] rounded-2xl bg-primary hover:bg-primary-hover text-on-primary text-sm font-semibold cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        ) : isVerified && !editing ? (
           <div className="space-y-4">
             <div className="rounded-2xl border border-success/25 bg-success-soft/50 p-4 flex items-start gap-3">
               <span className="material-symbols-outlined text-[20px] text-success shrink-0 mt-0.5">
@@ -286,16 +345,18 @@ export const KycVerificationModal: React.FC<KycVerificationModalProps> = ({
             </dl>
 
             <div className="flex items-center gap-3">
-              <button
-                type="button"
-                onClick={() => {
-                  setEditing(true);
-                  setStep(1);
-                }}
-                className="flex-1 min-h-[44px] rounded-2xl border border-border hover:bg-surface-muted text-sm font-semibold text-ink cursor-pointer"
-              >
-                Update ID Details
-              </button>
+              {kycSubmission?.status !== 'verified' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditing(true);
+                    setStep(1);
+                  }}
+                  className="flex-1 min-h-[44px] rounded-2xl border border-border hover:bg-surface-muted text-sm font-semibold text-ink cursor-pointer"
+                >
+                  Update ID Details
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onClose}
@@ -307,6 +368,13 @@ export const KycVerificationModal: React.FC<KycVerificationModalProps> = ({
           </div>
         ) : (
           <>
+            {isDeclined && (
+              <div role="status" className="rounded-2xl bg-danger-soft border border-danger/20 p-3.5 text-xs text-ink space-y-1">
+                <div className="font-bold text-danger">We couldn’t approve your last ID</div>
+                {kycSubmission?.reviewNotes && <div>{kycSubmission.reviewNotes}</div>}
+                <div className="text-ink-muted">Check the details below and send it again.</div>
+              </div>
+            )}
             {!isVerified && (
               <div className="rounded-2xl bg-primary-soft/60 border border-primary/20 p-3.5 text-xs text-ink-muted space-y-1">
                 <div className="font-bold text-primary">Unlock Verified Tier Limits</div>

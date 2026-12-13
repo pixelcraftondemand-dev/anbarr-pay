@@ -176,6 +176,7 @@ export interface SecurityAuditEvent {
     | 'sca_authorized'
     | 'card_revealed'
     | 'kyc_verified'
+    | 'kyc_submitted'
     | 'sandbox_deposit'
     | 'gateway_key_created'
     | 'gateway_key_updated'

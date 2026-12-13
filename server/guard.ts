@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { holdUncheckedIds, ID_CHECK_SCHEMA } from './idChecks.ts';
 
 /**
  * Anbarr Pay's automated security team. Watchers look at every API request as it finishes, and a
@@ -54,9 +55,10 @@ export const GUARD_SCHEMA = [
      id TEXT PRIMARY KEY, admin_id TEXT NOT NULL, action TEXT NOT NULL, target TEXT,
      detail TEXT NOT NULL, ip TEXT NOT NULL, at BIGINT NOT NULL
    )`,
+  ...ID_CHECK_SCHEMA,
 ];
 
-const GUARD_TABLES = ['guard_signals', 'guard_alerts', 'guard_state', 'account_holds', 'guard_blocks', 'admin_log'];
+const GUARD_TABLES = ['guard_signals', 'guard_alerts', 'guard_state', 'account_holds', 'guard_blocks', 'admin_log', 'id_checks'];
 
 /** Adds the monitoring tables and keeps them out of Supabase's public REST roles. */
 export async function ensureGuardSchema(pool: Queryable): Promise<boolean> {
@@ -68,6 +70,10 @@ export async function ensureGuardSchema(pool: Queryable): Promise<boolean> {
       [GUARD_TABLES],
     );
     for (const row of open.rows) await pool.query(`ALTER TABLE public."${row.relname}" ENABLE ROW LEVEL SECURITY`);
+    // Accounts that got higher limits on a typed ID before checks existed wait for a check too.
+    await holdUncheckedIds(pool, Date.now()).catch((err) =>
+      console.error('[guard] unchecked IDs could not be held:', err instanceof Error ? err.message : err),
+    );
     return true;
   } catch (err) {
     console.error('[guard] monitoring tables are not ready:', err instanceof Error ? err.message : err);
@@ -511,18 +517,18 @@ export function createGuard({ db, perPaymentMax, notify, now = Date.now }: Guard
   }
 
   async function idUpgrade(o: Observed): Promise<void> {
-    const e = o.events.find((ev) => ev.type === 'kyc_verified');
+    const e = o.events.find((ev) => ev.type === 'kyc_submitted');
     if (!e) return;
     await raise({
       unit: 'fraud',
-      rule: 'id_not_checked',
+      rule: 'id_waiting',
       severity: 'medium',
       subject: e.userId,
       userId: e.userId,
-      title: 'Higher limits given on an unchecked ID',
-      detail: 'The customer typed an ID number and received verified limits. Nobody has checked the ID yet.',
-      advice: 'Ask to see the ID. If it does not match, return the account to standard limits.',
-      quietMs: 365 * DAY,
+      title: 'An ID is waiting for a check',
+      detail: 'The customer sent an ID for higher limits. They keep standard limits until an admin approves it.',
+      advice: 'Under ID checks on the overview, compare the details with the ID itself, then approve or decline.',
+      quietMs: 60_000,
     });
   }
 

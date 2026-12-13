@@ -72,10 +72,12 @@ interface Overview {
   days: Day[];
   team: Array<{ id: string; name: string; watches: string; open: number }>;
   lastMoneyCheck: number | null;
+  idChecksWaiting?: number;
 }
 
 interface AccountDetail {
   account: Account;
+  idCheck?: { status: 'pending' | 'verified' | 'rejected'; note: string | null; submittedAt: number } | null;
   payments: Payment[];
   events: Array<{ type: string; outcome: string; detail: string; createdAt: string }>;
   alerts: Alert[];
@@ -109,6 +111,8 @@ const words = (value: string) => value.replace(/_/g, ' ').replace(/^./, (c) => c
 const card = 'rounded-2xl border border-border bg-surface-card';
 const quietButton =
   'h-10 px-4 rounded-xl border border-border-strong text-sm font-semibold text-ink hover:bg-surface-muted cursor-pointer disabled:opacity-50';
+const primaryButton =
+  'h-10 px-4 rounded-xl bg-primary text-on-primary text-sm font-semibold hover:bg-primary-hover cursor-pointer disabled:opacity-50';
 const dangerButton =
   'h-10 px-4 rounded-xl bg-danger text-surface-card text-sm font-semibold hover:opacity-90 cursor-pointer disabled:opacity-50';
 
@@ -422,6 +426,8 @@ const AccountView: React.FC<{ call: Call; id: string; onBack: () => void }> = ({
     ['Email', a.email],
     ['Limits', a.tier === 'verified' ? 'Verified' : 'Standard'],
     ['ID number given', a.idReference ?? 'None'],
+    ['ID check', !data.idCheck ? 'None sent' : data.idCheck.status === 'pending' ? 'Waiting for you'
+      : data.idCheck.status === 'verified' ? 'Approved' : `Declined${data.idCheck.note ? `: ${data.idCheck.note}` : ''}`],
     ['Set aside', formatSLE(a.reserved)],
     ['Joined', when(a.createdAt)],
     ['Account ID', a.id],
@@ -648,8 +654,138 @@ const OverviewTab: React.FC<{ call: Call; onTab: (tab: Tab) => void }> = ({ call
         </ul>
       </section>
 
+      <IdChecks call={call} onChange={reload} />
+
       <ShutOut call={call} />
     </div>
+  );
+};
+
+interface IdCheck {
+  userId: string;
+  handle: string | null;
+  email: string | null;
+  fullLegalName: string;
+  documentType: string;
+  idReference: string;
+  dateOfBirth: string;
+  nationality: string;
+  address: string;
+  phone: string;
+  submittedAt: number;
+}
+
+const DOCUMENT_NAMES: Record<string, string> = {
+  nin: 'National ID (NIN)',
+  passport: 'Passport',
+  drivers_license: "Driver's licence",
+  business_reg: 'Business registration',
+};
+
+/** IDs customers sent for higher limits. Nothing goes up until an admin approves here. */
+const IdChecks: React.FC<{ call: Call; onChange: () => void }> = ({ call, onChange }) => {
+  const { data, error, reload } = useLoaded<{ checks: IdCheck[] }>(call, '/id-checks');
+  const [declining, setDeclining] = useState('');
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState('');
+  const [problem, setProblem] = useState('');
+
+  const decide = async (userId: string, action: 'approve' | 'decline') => {
+    setBusy(userId);
+    setProblem('');
+    try {
+      await call(`/id-checks/${encodeURIComponent(userId)}/${action}`, {
+        method: 'POST',
+        body: action === 'decline' ? { reason: reason.trim() } : undefined,
+      });
+      setDeclining('');
+      setReason('');
+      reload();
+      onChange();
+    } catch (err) {
+      setProblem((err as Error).message);
+    } finally {
+      setBusy('');
+    }
+  };
+
+  return (
+    <section className={card}>
+      <div className="border-b border-border px-5 py-4">
+        <h2 className="font-display text-lg font-semibold text-ink">ID checks</h2>
+        <p className="text-sm text-ink-muted">Customers keep standard limits until you approve their ID.</p>
+      </div>
+      {(problem || error) && <p role="alert" className="px-5 pt-3 text-sm text-danger">{problem || error}</p>}
+      {data && data.checks.length === 0 && <p className="px-5 py-4 text-sm text-ink-muted">No IDs waiting.</p>}
+      <ul className="divide-y divide-border">
+        {data?.checks.map((c) => (
+          <li key={c.userId} className="space-y-3 px-5 py-4">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-ink">{c.fullLegalName}</p>
+                <p className="text-sm text-ink-muted break-all">{[c.handle, c.email].filter(Boolean).join(' · ')}</p>
+              </div>
+              <p className="text-sm text-ink-subtle">Sent {when(c.submittedAt)}</p>
+            </div>
+            <dl className="grid grid-cols-1 gap-x-6 gap-y-1 text-sm sm:grid-cols-2">
+              {([
+                [DOCUMENT_NAMES[c.documentType] ?? 'ID', c.idReference || 'None given'],
+                ['Date of birth', c.dateOfBirth || 'Not given'],
+                ['Phone', c.phone || 'Not given'],
+                ['Nationality', c.nationality || 'Not given'],
+                ['Address', c.address || 'Not given'],
+              ] as Array<[string, string]>).map(([label, value]) => (
+                <div key={label} className="flex justify-between gap-3 sm:block">
+                  <dt className="text-ink-muted">{label}</dt>
+                  <dd className="font-medium text-ink break-all sm:mt-0.5">{value}</dd>
+                </div>
+              ))}
+            </dl>
+            {declining === c.userId ? (
+              <form
+                className="flex flex-col gap-2 sm:flex-row"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void decide(c.userId, 'decline');
+                }}
+              >
+                <input
+                  className="h-10 w-full min-w-0 flex-1 rounded-xl border border-border-strong bg-surface-card px-3 text-sm text-ink"
+                  value={reason}
+                  maxLength={200}
+                  aria-label="Why the ID is declined"
+                  placeholder="Why? The customer will see this"
+                  onChange={(e) => setReason(e.target.value)}
+                />
+                <button type="submit" className={dangerButton} disabled={busy === c.userId || reason.trim().length < 4}>
+                  Decline ID
+                </button>
+                <button type="button" className={quietButton} onClick={() => setDeclining('')}>
+                  Cancel
+                </button>
+              </form>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                <button type="button" className={primaryButton} disabled={busy === c.userId} onClick={() => void decide(c.userId, 'approve')}>
+                  Approve ID
+                </button>
+                <button
+                  type="button"
+                  className={quietButton}
+                  disabled={busy === c.userId}
+                  onClick={() => {
+                    setDeclining(c.userId);
+                    setReason('');
+                  }}
+                >
+                  Decline
+                </button>
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 };
 

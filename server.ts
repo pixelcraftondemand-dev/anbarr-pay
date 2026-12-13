@@ -3585,7 +3585,12 @@ export async function createServerApp(options: AppServerOptions = {}) {
   }));
 
   // ==================== VIRTUAL CARDS (ENCRYPTED AT REST, REDACTED BY DEFAULT, SCA REVEAL) ====================
-  app.post('/api/cards', walletSensitiveLimiter, requireAuth, idemp('card:create'), asyncHandler(async (req, res) => {
+  // No card company is connected yet, so a live app must not create cards or move money onto them.
+  // Unloading stays open, so any balance already on a card can always come back to the wallet.
+  const cardsNotLive = (_req: Request, res: Response, next: NextFunction) =>
+    IS_PROD ? void res.status(403).json({ error: 'Cards are coming soon.' }) : next();
+
+  app.post('/api/cards', cardsNotLive, walletSensitiveLimiter, requireAuth, idemp('card:create'), asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const label = sanitizeText(req.body?.label, 48);
     const monthlyLimit = parsePositiveAmount(req.body?.monthlyLimit, 1_000_000);
@@ -3687,7 +3692,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     });
   }));
 
-  app.post('/api/cards/:id/fund', walletSensitiveLimiter, requireAuth, idemp('card:fund'), asyncHandler(async (req, res) => {
+  app.post('/api/cards/:id/fund', cardsNotLive, walletSensitiveLimiter, requireAuth, idemp('card:fund'), asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const cardId = sanitizeText(req.params.id, 48);
     const amount = parsePositiveAmount(req.body?.amount, 1_000_000);

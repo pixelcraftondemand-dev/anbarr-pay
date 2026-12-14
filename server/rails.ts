@@ -29,7 +29,14 @@ async function sendEmail(to: string, subject: string, text: string) {
     }),
     signal: AbortSignal.timeout(8000),
   });
-  if (!res.ok) throw new Error(`Resend returned HTTP ${res.status}`);
+  if (!res.ok) {
+    // Resend says why (e.g. the domain is not verified yet); keep that in the server log.
+    const reason = await res
+      .json()
+      .then((body: { message?: unknown }) => (typeof body?.message === 'string' ? body.message.slice(0, 200) : ''))
+      .catch(() => '');
+    throw new Error(`Resend returned HTTP ${res.status}${reason ? `: ${reason}` : ''}`);
+  }
 }
 
 /** Emails a high or critical security alert to SECURITY_ALERT_EMAIL, when email sending is set up. */

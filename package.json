@@ -13,6 +13,10 @@
     "test": "tsx --test tests/*.test.ts"
   },
   "dependencies": {
+    "@fontsource-variable/inter": "^5",
+    "@fontsource-variable/jetbrains-mono": "^5",
+    "@fontsource-variable/outfit": "^5",
+    "@fontsource-variable/plus-jakarta-sans": "^5",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/pg": "^8.23.1",

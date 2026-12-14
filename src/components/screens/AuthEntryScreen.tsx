@@ -27,12 +27,16 @@ const LockIcon: React.FC<{ className?: string }> = ({ className = 'w-4 h-4' }) =
   </svg>
 );
 
-const Brand: React.FC<{ light?: boolean }> = ({ light }) => (
-  <div className="flex items-center gap-2.5">
-    <img src="/icon.svg" alt="" width="40" height="40" className="w-10 h-10" />
-    <span className={`font-display text-xl font-semibold ${light ? 'text-white' : 'text-ink'}`}>Anbarr Pay</span>
-  </div>
-);
+/** The logo and name. On phones it is the page's heading, since the wide-screen headline is hidden there. */
+const Brand: React.FC<{ light?: boolean; heading?: boolean }> = ({ light, heading }) => {
+  const Name = heading ? 'h1' : 'span';
+  return (
+    <div className="flex items-center gap-2.5">
+      <img src="/icon.svg" alt="" width="40" height="40" className="w-10 h-10" />
+      <Name className={`font-display text-xl font-semibold ${light ? 'text-white' : 'text-ink'}`}>Anbarr Pay</Name>
+    </div>
+  );
+};
 
 /** Standard fintech sign-in: brand panel on wide screens, one card for Sign in and Create account. */
 export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ pendingPayCode, onAuthSuccess }) => {
@@ -75,7 +79,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ pendingPayCode
       <div className="flex-1 flex flex-col bg-surface">
         <main className="flex-1 w-full max-w-md mx-auto px-4 sm:px-6 pt-8 pb-6 sm:pt-14 lg:pt-0 flex flex-col justify-center">
           <div className="lg:hidden mb-6 px-1">
-            <Brand />
+            <Brand heading />
           </div>
 
           {pendingPayCode && (

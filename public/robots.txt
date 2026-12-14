@@ -1,0 +1,5 @@
+# Anbarr Pay. The wallet itself is behind sign-in; the public pages are listed in the sitemap.
+User-agent: *
+Allow: /
+
+Sitemap: https://anbarrpay.com/sitemap.xml

@@ -12,12 +12,24 @@
         document.documentElement.classList.toggle('dark', dark);
       })();
     </script>
-    <title>Anbarr Pay</title>
-    <meta name="description" content="Independent digital wallet, instant transfers, virtual cards, and bill payments." />
-    <meta property="og:title" content="Anbarr Pay" />
-    <meta property="og:description" content="Independent digital wallet, instant transfers, virtual cards, and bill payments." />
+    <title>Anbarr Pay | Send Leones and cash out to mobile money</title>
+    <meta name="description" content="Pay anyone on Anbarr Pay for free, and move money to Orange Money or Afrimoney when you need cash. Sign in or create your account." />
+    <link rel="canonical" href="https://anbarrpay.com/" />
     <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Anbarr Pay" />
+    <meta property="og:title" content="Anbarr Pay | Send Leones and cash out to mobile money" />
+    <meta property="og:description" content="Pay anyone on Anbarr Pay for free, and move money to Orange Money or Afrimoney when you need cash. Sign in or create your account." />
+    <meta property="og:url" content="https://anbarrpay.com/" />
+    <meta property="og:image" content="https://anbarrpay.com/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Anbarr Pay: your Leones, ready to send and cash out" />
+    <meta property="og:locale" content="en_SL" />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Anbarr Pay | Send Leones and cash out to mobile money" />
+    <meta name="twitter:description" content="Pay anyone on Anbarr Pay for free, and move money to Orange Money or Afrimoney when you need cash. Sign in or create your account." />
+    <meta name="twitter:image" content="https://anbarrpay.com/og-image.png" />
+    <meta name="twitter:image:alt" content="Anbarr Pay: your Leones, ready to send and cash out" />
     <meta name="theme-color" content="#1C2A6E" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -25,10 +37,46 @@
     <meta name="apple-mobile-web-app-title" content="Anbarr Pay" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <!-- Text fonts are served by this site (src/main.tsx) and preloaded by the build. The icon font
+         comes from Google; the sign-in screen shows no icons, so it loads without holding up the
+         first paint, and index.css keeps each icon's space until it arrives. -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-    <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,300..600,0..1,0" rel="stylesheet" />
+    <script>
+      window.anbarrIconsLoaded = function (link) {
+        link.media = 'all';
+        var root = document.documentElement;
+        var ready = function () { root.classList.add('icons-ready'); };
+        if (!document.fonts || !document.fonts.load) return ready();
+        document.fonts.load('24px "Material Symbols Outlined"', 'home').then(ready, ready);
+      };
+    </script>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,400,0,0" media="print" onload="anbarrIconsLoaded(this)" onerror="document.documentElement.classList.add('icons-ready')" />
+    <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,400,0,0" /></noscript>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "Organization",
+            "@id": "https://anbarrpay.com/#organization",
+            "name": "Anbarr Pay",
+            "url": "https://anbarrpay.com/",
+            "logo": "https://anbarrpay.com/pwa-512x512.png",
+            "address": { "@type": "PostalAddress", "addressLocality": "Freetown", "addressCountry": "SL" },
+            "areaServed": { "@type": "Country", "name": "Sierra Leone" }
+          },
+          {
+            "@type": "WebSite",
+            "@id": "https://anbarrpay.com/#website",
+            "url": "https://anbarrpay.com/",
+            "name": "Anbarr Pay",
+            "inLanguage": "en",
+            "publisher": { "@id": "https://anbarrpay.com/#organization" }
+          }
+        ]
+      }
+    </script>
   </head>
   <body class="bg-surface text-ink antialiased">
     <div id="root"></div>

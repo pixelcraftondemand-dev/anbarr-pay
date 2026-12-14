@@ -27,9 +27,9 @@
   --color-danger: #b91c1c;
   --color-danger-soft: #fef2f2;
 
-  --font-display: "Outfit", sans-serif;
-  --font-sans: "Plus Jakarta Sans", sans-serif;
-  --font-mono: "JetBrains Mono", monospace;
+  --font-display: "Outfit Variable", "Outfit", sans-serif;
+  --font-sans: "Plus Jakarta Sans Variable", "Plus Jakarta Sans", sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", monospace;
 }
 
 .dark {
@@ -145,4 +145,17 @@
     background-color: #ffffff !important;
     color: #0e1329 !important;
   }
+}
+
+/* The icon stylesheet loads after the first paint (index.html). Until its font is ready, each
+   icon already takes the size Google's stylesheet gives it, and its name never shows as a word. */
+html:not(.icons-ready) .material-symbols-outlined {
+  display: inline-block;
+  font-size: 24px;
+  line-height: 1;
+  width: 1em;
+  height: 1em;
+  overflow: hidden;
+  white-space: nowrap;
+  color: transparent;
 }

@@ -227,7 +227,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
       className={`fixed inset-0 z-50 h-[100dvh] w-full overflow-hidden bg-[#FFFFFF] dark:bg-[#0B0F14] text-[#0B0F14] dark:text-[#F8FAFC] transition-opacity duration-[220ms] motion-reduce:transition-none ${
         fadingOut ? 'opacity-0 pointer-events-none' : 'opacity-100'
       }`}
-      style={{ fontFamily: '"Inter", system-ui, -apple-system, BlinkMacSystemFont, sans-serif' }}
+      style={{ fontFamily: '"Inter Variable", "Inter", system-ui, -apple-system, BlinkMacSystemFont, sans-serif' }}
     >
       <div className="mx-auto h-full w-full max-w-[430px] min-w-[320px] px-6 pb-safe flex flex-col justify-between">
         {/* Top section (~35% height): 48px top space, 48px logo, greeting, helper, PIN dots */}

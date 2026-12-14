@@ -1,6 +1,14 @@
 import React, { useEffect } from 'react';
 import { COMPANY, hasSupportContact } from '../../config/company';
-import { INFO_PAGE_TITLES as TITLES, INFO_PAGES, infoPagePath, type InfoPageId } from '../../lib/infoPages';
+import {
+  INFO_PAGE_META,
+  INFO_PAGE_TITLES as TITLES,
+  INFO_PAGES,
+  infoPagePath,
+  pageUrl,
+  type InfoPageId,
+  type PageMeta,
+} from '../../lib/infoPages';
 
 // ---------------- small building blocks ----------------
 
@@ -333,18 +341,44 @@ const PrivacyPage: React.FC = () => (
 
 // ---------------- the page ----------------
 
+/**
+ * Puts a page's title, description and address in the document head, so a page opened from
+ * inside the app reads the same as one loaded directly (the build writes those tags into
+ * help.html, terms.html and privacy.html). Returns a function that puts the previous ones back.
+ */
+function applyPageMeta(meta: PageMeta): () => void {
+  const url = pageUrl(meta.path);
+  const targets: Array<[string, 'content' | 'href', string]> = [
+    ['meta[name="description"]', 'content', meta.description],
+    ['meta[property="og:title"]', 'content', meta.title],
+    ['meta[property="og:description"]', 'content', meta.description],
+    ['meta[property="og:url"]', 'content', url],
+    ['meta[name="twitter:title"]', 'content', meta.title],
+    ['meta[name="twitter:description"]', 'content', meta.description],
+    ['link[rel="canonical"]', 'href', url],
+  ];
+  const previousTitle = document.title;
+  const previous = targets.map(([selector, attribute]) => document.head.querySelector(selector)?.getAttribute(attribute));
+  document.title = meta.title;
+  targets.forEach(([selector, attribute, value]) => document.head.querySelector(selector)?.setAttribute(attribute, value));
+  return () => {
+    document.title = previousTitle;
+    targets.forEach(([selector, attribute], i) => {
+      const value = previous[i];
+      if (value != null) document.head.querySelector(selector)?.setAttribute(attribute, value);
+    });
+  };
+}
+
 export const InfoPage: React.FC<{ page: InfoPageId; onClose: () => void; onOpen: (page: InfoPageId) => void }> = ({
   page,
   onClose,
   onOpen,
 }) => {
   useEffect(() => {
-    const previous = document.title;
-    document.title = `${TITLES[page]} · Anbarr Pay`;
+    const restore = applyPageMeta(INFO_PAGE_META[page]);
     window.scrollTo({ top: 0, behavior: 'instant' });
-    return () => {
-      document.title = previous;
-    };
+    return restore;
   }, [page]);
 
   return (

@@ -899,75 +899,57 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
         </div>
       </div>
 
-      {/* Sub-navigation Tabs */}
-      <div className="inline-flex items-center gap-1 p-1 bg-surface-muted rounded-xl overflow-x-auto max-w-full">
-        <button
-          type="button"
-          onClick={() => setTab('bills')}
-          className={`px-4 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-            tab === 'bills'
-              ? 'bg-surface-card text-ink shadow-xs'
-              : 'text-ink-muted hover:text-ink'
-          }`}
-        >
-          Bills
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('fundraisers')}
-          className={`px-4 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-            tab === 'fundraisers'
-              ? 'bg-surface-card text-ink shadow-xs'
-              : 'text-ink-muted hover:text-ink'
-          }`}
-        >
-          Fundraisers
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('banking')}
-          className={`px-4 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-            tab === 'banking'
-              ? 'bg-surface-card text-ink shadow-xs'
-              : 'text-ink-muted hover:text-ink'
-          }`}
-        >
-          Banking &amp; ID
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('links')}
-          className={`px-4 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-            tab === 'links'
-              ? 'bg-surface-card text-ink shadow-xs'
-              : 'text-ink-muted hover:text-ink'
-          }`}
-        >
-          Payment Links {snapshot ? `(${snapshot.paymentRequests.length})` : ''}
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('escrow')}
-          className={`px-4 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-            tab === 'escrow'
-              ? 'bg-surface-card text-ink shadow-xs'
-              : 'text-ink-muted hover:text-ink'
-          }`}
-        >
-          Escrow {snapshot ? `(${snapshot.orders.length})` : ''}
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('gateway')}
-          className={`px-4 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-            tab === 'gateway'
-              ? 'bg-surface-card text-ink shadow-xs'
-              : 'text-ink-muted hover:text-ink'
-          }`}
-        >
-          API &amp; Webhooks {gatewayKeys.length + webhooks.length > 0 ? `(${gatewayKeys.length + webhooks.length})` : ''}
-        </button>
-      </div>
+      {/* Services: one icon tile each, with a short label under it. */}
+      <nav aria-label="Services" className="grid grid-cols-3 sm:grid-cols-6 gap-2.5 sm:gap-3">
+        {(
+          [
+            { id: 'bills', icon: 'receipt_long', label: 'Bills', soon: false, count: 0 },
+            { id: 'fundraisers', icon: 'volunteer_activism', label: 'Fundraisers', soon: !FEATURES.fundraisers, count: 0 },
+            { id: 'banking', icon: 'account_balance', label: 'Bank & ID', soon: false, count: 0 },
+            { id: 'links', icon: 'link', label: 'Pay links', soon: false, count: snapshot?.paymentRequests.length ?? 0 },
+            { id: 'escrow', icon: 'handshake', label: 'Escrow', soon: false, count: snapshot?.orders.length ?? 0 },
+            { id: 'gateway', icon: 'code', label: 'API', soon: false, count: gatewayKeys.length + webhooks.length },
+          ] as { id: ServiceTab; icon: string; label: string; soon: boolean; count: number }[]
+        ).map((item) => {
+          const active = tab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setTab(item.id)}
+              aria-current={active ? 'page' : undefined}
+              className={`relative flex flex-col items-center justify-center gap-1.5 min-h-[88px] px-1 py-3 rounded-2xl transition-colors cursor-pointer ${
+                active
+                  ? 'bg-primary-soft ring-2 ring-primary'
+                  : 'bg-surface-muted hover:bg-primary-soft'
+              }`}
+            >
+              <span
+                className={`w-11 h-11 rounded-full flex items-center justify-center ${
+                  item.soon
+                    ? 'bg-surface-card text-ink-subtle'
+                    : active
+                      ? 'bg-primary text-on-primary'
+                      : 'bg-surface-card text-primary'
+                }`}
+              >
+                <span className="material-symbols-outlined text-[22px]" aria-hidden="true">
+                  {item.icon}
+                </span>
+              </span>
+              <span className={`text-sm font-semibold leading-tight text-center ${item.soon ? 'text-ink-subtle' : 'text-ink'}`}>
+                {item.label}
+              </span>
+              {item.soon && <span className="text-[11px] font-semibold text-ink-subtle leading-none">Soon</span>}
+              {item.count > 0 && (
+                <span className="absolute top-2 right-2 min-w-[20px] h-5 px-1.5 rounded-full bg-coral text-on-coral text-[11px] font-bold flex items-center justify-center tabular-nums">
+                  {item.count}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </nav>
 
       {/* TAB 1: Payment Links & Requests */}
       {tab === 'links' && (
@@ -1076,7 +1058,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
               {/* Mobile Airtime & Data Top-Up Card */}
               {!FEATURES.airtimeTopUp ? (
-                <ComingSoon title="Airtime and data" className="lg:col-span-6 order-last">
+                <ComingSoon title="Airtime and data" icon="smartphone" className="lg:col-span-6 order-last">
                   Top up Orange, Africell and QCell numbers straight from your wallet.
                 </ComingSoon>
               ) : (
@@ -1283,7 +1265,9 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
                       <div key={m.id} className="py-3 flex items-center justify-between gap-3">
                         <div className="flex items-center gap-3 min-w-0">
                           <span className="w-9 h-9 rounded-full bg-primary-soft text-primary flex items-center justify-center shrink-0">
-                            <span className="material-symbols-outlined text-[18px]">bolt</span>
+                            <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                              {m.provider === 'GUMA' ? 'water_drop' : m.provider === 'NRA' ? 'account_balance' : m.provider === 'Airtime' ? 'smartphone' : 'bolt'}
+                            </span>
                           </span>
                           <div className="min-w-0">
                             <div className="text-sm font-semibold text-ink truncate">
@@ -1317,7 +1301,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
 
       {/* TAB: GoFundMe-Style Community Fundraisers */}
       {tab === 'fundraisers' && !FEATURES.fundraisers && (
-        <ComingSoon title="Fundraisers">
+        <ComingSoon title="Fundraisers" icon="volunteer_activism">
           Raise money for medical care, school fees or a community project, and receive it in your wallet.
         </ComingSoon>
       )}
@@ -1768,7 +1752,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
               {/* Linked Bank Accounts Card */}
               {!FEATURES.linkedBanks ? (
-                <ComingSoon title="Linked bank accounts" className="lg:col-span-7 order-last">
+                <ComingSoon title="Linked bank accounts" icon="account_balance" className="lg:col-span-7 order-last">
                   Connect your bank to add money to your wallet and cash out.
                 </ComingSoon>
               ) : (

@@ -450,7 +450,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
           <span className="material-symbols-outlined text-[20px]">arrow_back</span>
           Back to cards
         </button>
-        <ComingSoon title="New cards">
+        <ComingSoon title="New cards" icon="add_card">
           Virtual cards in Leones and dollars, and physical cards you can carry.
         </ComingSoon>
       </div>
@@ -1241,7 +1241,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
         <div className="lg:col-span-5 space-y-5">
           {!activeCard && !FEATURES.newCards ? (
             /* Cards are not on sale yet: say so here, instead of a button that opens an empty page. */
-            <ComingSoon title="Anbarr Pay cards">
+            <ComingSoon title="Anbarr Pay cards" icon="credit_card">
               Virtual cards in Leones and dollars, and physical cards you can carry. Until then, send money
               and pay bills straight from your wallet.
             </ComingSoon>

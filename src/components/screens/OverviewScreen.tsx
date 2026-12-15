@@ -471,7 +471,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
           </div>
 
           {/* Core Quick Actions: Send, Request, Withdraw */}
-          <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
+          <div className="grid grid-cols-4 gap-2 sm:gap-3">
             <button
               type="button"
               onClick={() => onNavigate('send')}
@@ -503,6 +503,17 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                 <span className="material-symbols-outlined text-[20px]">account_balance</span>
               </span>
               <span className="text-sm font-semibold text-ink whitespace-nowrap">Cash out</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onNavigate('services')}
+              className="flex flex-col items-center justify-center gap-1.5 py-3.5 rounded-2xl bg-surface-muted hover:bg-primary-soft transition-colors cursor-pointer min-h-[84px]"
+            >
+              <span className="w-10 h-10 rounded-full bg-surface-card text-primary flex items-center justify-center">
+                <span className="material-symbols-outlined text-[20px]">receipt_long</span>
+              </span>
+              <span className="text-sm font-semibold text-ink whitespace-nowrap">Bills</span>
             </button>
           </div>
 

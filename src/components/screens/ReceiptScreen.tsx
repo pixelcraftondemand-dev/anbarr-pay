@@ -127,7 +127,11 @@ export const ReceiptScreen: React.FC<ReceiptScreenProps> = ({
                   ? 'hourglass_top'
                   : transaction.status === 'refunded'
                     ? 'undo'
-                    : 'check_circle'}
+                    : transaction.status === 'pending'
+                      ? 'schedule'
+                      : transaction.status === 'failed'
+                        ? 'error'
+                        : 'check_circle'}
               </span>
               <span
                 className={
@@ -135,14 +139,22 @@ export const ReceiptScreen: React.FC<ReceiptScreenProps> = ({
                     ? 'text-warning'
                     : transaction.status === 'refunded'
                       ? 'text-ink-muted'
-                      : 'text-success'
+                      : transaction.status === 'pending'
+                        ? 'text-warning'
+                        : transaction.status === 'failed'
+                          ? 'text-danger'
+                          : 'text-success'
                 }
               >
                 {transaction.status === 'in_escrow'
                   ? 'Held in Escrow'
                   : transaction.status === 'refunded'
                     ? 'Refunded'
-                    : 'Completed'}
+                    : transaction.status === 'pending'
+                      ? 'Sending, not arrived yet'
+                      : transaction.status === 'failed'
+                        ? 'Did not go through'
+                        : 'Completed'}
               </span>
             </div>
             <div className="text-xs text-ink-subtle mt-1">

@@ -4,6 +4,7 @@ import test from 'node:test';
 import { createServerApp } from '../server';
 import { hashSha256 } from '../server/security';
 import {
+  RailRefusedError,
   RailUnavailableError,
   signMonimeBody,
   verifyMonimeSignature,
@@ -24,7 +25,9 @@ class FakeRail implements MobileMoneyRail {
   constructor(readonly live = false) {}
   collections: CollectionRequest[] = [];
   payouts: PayoutRequest[] = [];
-  payoutAnswer: 'processing' | 'completed' | 'unreachable' = 'processing';
+  payoutAnswer: 'processing' | 'completed' | 'unreachable' | 'refused' = 'processing';
+  /** What the rail says when asked about a payout later. */
+  laterStatus: PayoutResult['status'] = 'processing';
   private n = 0;
   networks(): Network[] {
     return ['orange', 'africell'];
@@ -36,7 +39,11 @@ class FakeRail implements MobileMoneyRail {
   async payout(req: PayoutRequest): Promise<PayoutResult> {
     this.payouts.push(req);
     if (this.payoutAnswer === 'unreachable') throw new RailUnavailableError('timeout');
+    if (this.payoutAnswer === 'refused') throw new RailRefusedError('HTTP 403');
     return { providerRef: `pyt-${++this.n}`, status: this.payoutAnswer };
+  }
+  async payoutStatus(providerRef: string): Promise<PayoutResult> {
+    return { providerRef, status: this.laterStatus };
   }
 }
 
@@ -209,6 +216,23 @@ test('withdraw: debited first, reversed only when the payout fails, resent with 
     const before = (await balanceOf(app.memDb, user.userId)).balance;
     assert.ok(before < 60.01 && before >= 59.59, `debited 40 + 1% fee, got ${before}`);
     await monime(app.baseUrl, 'payout.failed', app.rail.payouts[0] ? 'pyt-2' : 'x', { failureDetail: { code: 'provider_account_blocked' } });
+    assert.equal((await balanceOf(app.memDb, user.userId)).balance, 100);
+
+    // Refused outright: nothing was sent, so the money is back at once and the customer is told.
+    app.rail.payoutAnswer = 'refused';
+    const refused = (await (await withdraw(20, 'withdraw-key-refused')).json()) as { movement: { status: string; failureReason: string } };
+    assert.equal(refused.movement.status, 'failed');
+    assert.match(refused.movement.failureReason, /back in your wallet/);
+    assert.equal((await balanceOf(app.memDb, user.userId)).balance, 100);
+
+    // Accepted, but its webhook never comes: asking about it finds the failure and returns the money once.
+    app.rail.payoutAnswer = 'processing';
+    const silent = (await (await withdraw(20, 'withdraw-key-silent')).json()) as { movement: { id: string; status: string } };
+    const look = async () => ((await (await fetch(`${app.baseUrl}/api/wallet/movements/${silent.movement.id}`, { headers: { Authorization: `Bearer ${user.token}` } })).json()) as { movement: { status: string } }).movement.status;
+    assert.equal(await look(), 'processing');
+    app.rail.laterStatus = 'failed';
+    assert.equal(await look(), 'failed');
+    assert.equal(await look(), 'failed');
     assert.equal((await balanceOf(app.memDb, user.userId)).balance, 100);
 
     // The rail does not answer: stays debited, never refunded blind; the sweep resends with the same key.

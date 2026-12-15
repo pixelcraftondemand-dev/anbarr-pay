@@ -11,7 +11,7 @@ import {
   type StoredUser,
   type WebhookEventType,
 } from './db.ts';
-import { RailUnavailableError, type MobileMoneyRail, type Network } from './monime.ts';
+import { RailRefusedError, RailUnavailableError, type MobileMoneyRail, type Network } from './monime.ts';
 
 /**
  * Money between Anbarr Pay and a mobile-money phone, through the configured rail (Monime).
@@ -261,12 +261,16 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     if (!m) return (await db.getRailMovementByKey('withdrawal', user.id, input.idempotencyKey))!;
     await deps.recordSecurityEvent(user.id, 'mobile_money_withdrawal', 'system', 'success',
       `Withdrawal ${m.id} of SLE ${input.amount.toFixed(2)} to ${maskPhone(phone)}`).catch(() => {});
-    await sendPayout(m);
+    await sendPayout(m, true);
     return (await db.getRailMovement(m.id))!;
   }
 
-  /** Asks the rail to pay; on no answer the movement stays processing for the sweep. */
-  async function sendPayout(m: StoredRailMovement): Promise<void> {
+  /**
+   * Asks the rail to pay; on no answer the movement stays processing for the sweep. A withdrawal
+   * refused on its very first try moved nothing, so its money goes straight back. A refusal on a
+   * later try proves nothing about an earlier one that got no answer, so that one stays put.
+   */
+  async function sendPayout(m: StoredRailMovement, firstTry = false): Promise<void> {
     if (!deps.rail) return;
     try {
       const result = await deps.rail.payout({
@@ -288,6 +292,15 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
       }
     } catch (err) {
       if (!(err instanceof RailUnavailableError)) throw err;
+      if (firstTry && m.kind === 'withdrawal' && err instanceof RailRefusedError) {
+        console.error(`[mobile-money] payout ${m.id} refused and returned to the wallet: ${err.message}`);
+        await applyPayoutOutcome(
+          () => db.getRailMovement(m.id, { forUpdate: true }),
+          'failed',
+          'The mobile-money network did not accept this cash-out. Your money is back in your wallet.',
+        );
+        return;
+      }
       const fresh = (await db.getRailMovement(m.id))!;
       fresh.updatedAt = now();
       await db.updateRailMovement(fresh);
@@ -297,8 +310,16 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
 
   /** Applies a payout outcome. Returns false when the reference is not one of ours. */
   async function settlePayout(providerRef: string, status: 'completed' | 'failed', failureReason?: string): Promise<boolean> {
+    return applyPayoutOutcome(() => db.getRailMovementByProviderRef(providerRef, { forUpdate: true }), status, failureReason);
+  }
+
+  async function applyPayoutOutcome(
+    load: () => Promise<StoredRailMovement | null>,
+    status: 'completed' | 'failed',
+    failureReason?: string,
+  ): Promise<boolean> {
     const result = await db.runInTransaction(async () => {
-      const m = await db.getRailMovementByProviderRef(providerRef, { forUpdate: true });
+      const m = await load();
       if (!m || (m.kind !== 'withdrawal' && m.kind !== 'refund_payout')) return { found: false as const };
       if (m.status !== 'processing') return { found: true as const, changed: false, m };
       m.updatedAt = now();
@@ -731,6 +752,22 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     return stuck.length;
   }
 
+  /** Asks the rail about payouts still waiting, in case their webhook never arrived. Sends nothing. */
+  async function checkWaitingPayouts(only?: StoredRailMovement): Promise<number> {
+    if (!deps.rail?.payoutStatus) return 0;
+    let settled = 0;
+    for (const m of only ? [only] : await db.listWaitingPayouts()) {
+      if (m.status !== 'processing' || !m.providerRef) continue;
+      try {
+        const r = await deps.rail.payoutStatus(m.providerRef);
+        if (r.status !== 'processing' && (await settlePayout(m.providerRef, r.status, r.failureReason))) settled += 1;
+      } catch (err) {
+        console.warn(`[mobile-money] could not check payout ${m.id}:`, err instanceof Error ? err.message : err);
+      }
+    }
+    return settled;
+  }
+
   return {
     available: () => Boolean(deps.rail),
     live: () => Boolean(deps.rail?.live),
@@ -744,6 +781,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     releaseEscrow,
     startRefundPayout,
     sweepUnsentPayouts,
+    checkWaitingPayouts,
     idempotencyKeyFrom: (raw: unknown) => {
       const key = String(raw ?? '').trim();
       if (key.length < 8 || key.length > 128) {

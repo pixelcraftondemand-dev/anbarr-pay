@@ -2613,10 +2613,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
   // The user's own top-ups and withdrawals (status polling after "Dial *715*…").
   app.get('/api/wallet/movements/:id', requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
-    const m = await db.getRailMovement(sanitizeText(req.params.id, 48).toUpperCase());
+    const id = sanitizeText(req.params.id, 48).toUpperCase();
+    let m = await db.getRailMovement(id);
     if (!m || m.userId !== user.id || (m.kind !== 'deposit' && m.kind !== 'withdrawal')) {
       res.status(404).json({ error: 'Not found.' });
       return;
+    }
+    if (m.kind === 'withdrawal' && m.status === 'processing' && (await mobileMoney.checkWaitingPayouts(m)) > 0) {
+      m = (await db.getRailMovement(id))!;
     }
     res.json({ movement: publicMovement(m) });
   }));
@@ -2698,9 +2702,10 @@ export async function createServerApp(options: AppServerOptions = {}) {
     next();
   };
   app.all('/api/internal/rail-sweep', requireCronSecret, asyncHandler(async (_req, res) => {
+    const settled = await mobileMoney.checkWaitingPayouts();
     const resent = await mobileMoney.sweepUnsentPayouts();
     await guard?.sweep().catch((err) => console.error('[guard] daily check failed:', err));
-    res.json({ resent });
+    res.json({ resent, settled });
   }));
   // Operator check of the Monime connection. Never returns the token, Space id or secret.
   app.get('/api/internal/rail-status', requireCronSecret, asyncHandler(async (_req, res) => {

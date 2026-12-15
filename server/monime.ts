@@ -47,6 +47,11 @@ export interface PayoutResult {
 /** Thrown when the rail did not accept (or could not be asked): nothing moved; safe to retry the same key. */
 export class RailUnavailableError extends Error {}
 
+/** The rail answered and said no (bad request, no permission…): this request moved nothing. */
+export class RailRefusedError extends RailUnavailableError {}
+
+const REFUSED = new Set([400, 401, 403, 404, 422]);
+
 export interface MobileMoneyRail {
   readonly name: string;
   /** True for real money (a live Monime token). */
@@ -54,6 +59,8 @@ export interface MobileMoneyRail {
   networks(): Network[];
   collect(req: CollectionRequest): Promise<{ providerRef: string; instruction?: string }>;
   payout(req: PayoutRequest): Promise<PayoutResult>;
+  /** Where a payout stands now, for when its webhook never came. */
+  payoutStatus?(providerRef: string): Promise<PayoutResult>;
   /** How long a payment code stays usable. */
   readonly codeTtlMs?: number;
   /** 'm17' → 'orange', for reading who paid an open code. */
@@ -160,6 +167,11 @@ export function durationMs(text: string): number {
   return total > 0 ? total : 10 * 60_000;
 }
 
+function payoutResult(providerRef: string, result: Record<string, unknown>): PayoutResult {
+  const status = result.status === 'completed' ? 'completed' : result.status === 'failed' ? 'failed' : 'processing';
+  return { providerRef, status, failureReason: status === 'failed' ? failureText(result.failureDetail) : undefined };
+}
+
 export class MonimeRail implements MobileMoneyRail {
   readonly name = 'monime';
   readonly live: boolean;
@@ -201,7 +213,8 @@ export class MonimeRail implements MobileMoneyRail {
     if (!res.ok) {
       // Never log request headers: they carry the access token.
       console.error(`[monime] ${path} refused: HTTP ${res.status} ${text.slice(0, 300)}`);
-      throw new RailUnavailableError(`Monime did not accept the request (HTTP ${res.status}).`);
+      const message = `Monime did not accept the request (HTTP ${res.status}).`;
+      throw REFUSED.has(res.status) ? new RailRefusedError(message) : new RailUnavailableError(message);
     }
     try {
       const parsed = JSON.parse(text) as { result?: Record<string, unknown> };
@@ -285,11 +298,25 @@ export class MonimeRail implements MobileMoneyRail {
     const result = await this.post('/v1/payouts', body, req.idempotencyKey);
     const id = String(result.id ?? '');
     if (!id) throw new RailUnavailableError('Monime returned no payout id.');
-    const status = result.status === 'completed' ? 'completed' : result.status === 'failed' ? 'failed' : 'processing';
-    return {
-      providerRef: id,
-      status,
-      failureReason: status === 'failed' ? failureText(result.failureDetail) : undefined,
-    };
+    return payoutResult(id, result);
+  }
+
+  async payoutStatus(providerRef: string): Promise<PayoutResult> {
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${this.config.baseUrl}/v1/payouts/${encodeURIComponent(providerRef)}`, {
+        headers: {
+          Authorization: `Bearer ${this.config.accessToken}`,
+          'Monime-Space-Id': this.config.spaceId,
+          'Monime-Version': this.config.apiVersion,
+        },
+        signal: AbortSignal.timeout(this.config.timeoutMs),
+      });
+    } catch {
+      throw new RailUnavailableError('Monime could not be reached.');
+    }
+    if (!res.ok) throw new RailUnavailableError(`Monime could not report the payout (HTTP ${res.status}).`);
+    const body = (await res.json().catch(() => ({}))) as { result?: Record<string, unknown> };
+    return payoutResult(providerRef, body.result ?? {});
   }
 }

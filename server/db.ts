@@ -626,6 +626,27 @@ export class AnbarrDatabase {
     }
   }
 
+  /** Payouts the rail accepted but has not reported finished. */
+  public async listWaitingPayouts(limit = 50): Promise<StoredRailMovement[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(railMovements)
+        .where(
+          and(
+            inArray(railMovements.kind, ['withdrawal', 'refund_payout']),
+            eq(railMovements.status, 'processing'),
+            isNotNull(railMovements.providerRef),
+          ),
+        )
+        .orderBy(asc(railMovements.createdAt))
+        .limit(limit);
+      return rows.map((r) => this.mapRailMovementRow(r));
+    } catch (err) {
+      this.wrapDbError('listWaitingPayouts', err);
+    }
+  }
+
   /** True the first time a rail webhook event id is seen. */
   public async claimRailWebhookEvent(provider: string, eventId: string): Promise<boolean> {
     try {

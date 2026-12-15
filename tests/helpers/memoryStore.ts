@@ -202,6 +202,13 @@ export class MemoryAnbarrDatabase {
       .map((m) => clone(m));
   }
 
+  public async listWaitingPayouts(limit = 50): Promise<StoredRailMovement[]> {
+    return Array.from(this.railMovements.values())
+      .filter((m) => (m.kind === 'withdrawal' || m.kind === 'refund_payout') && m.status === 'processing' && m.providerRef)
+      .slice(0, limit)
+      .map((m) => clone(m));
+  }
+
   public async claimRailWebhookEvent(provider: string, eventId: string): Promise<boolean> {
     const key = `${provider}:${eventId}`;
     if (this.railEvents.has(key)) return false;

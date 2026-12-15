@@ -787,6 +787,10 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                               <span className="text-warning">In Escrow</span>
                             ) : tx.status === 'refunded' ? (
                               <span className="text-ink-muted">Refunded</span>
+                            ) : tx.status === 'pending' ? (
+                              <span className="text-warning">Sending, not arrived yet</span>
+                            ) : tx.status === 'failed' ? (
+                              <span className="text-danger">Did not go through</span>
                             ) : (
                               <span className="text-ink-subtle">{channelLabel(tx.channel)}</span>
                             )}

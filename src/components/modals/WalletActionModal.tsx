@@ -171,7 +171,9 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
             onUpdated(
               res.snapshot,
               res.movement
-                ? `${formatSLE(numeric)} is on its way to ${dest}`
+                ? res.movement.status === 'completed'
+                  ? `${formatSLE(numeric)} sent to ${dest}`
+                  : `Sending ${formatSLE(numeric)} to ${dest}. It has not arrived yet.`
                 : `Withdrew ${formatSLE(numeric)} to ${dest}`,
             );
             onClose();

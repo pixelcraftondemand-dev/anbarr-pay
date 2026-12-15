@@ -64,7 +64,7 @@ export type TransactionType =
   | 'fundraiser_payout'
   | 'gateway_checkout';
 
-export type TransactionStatus = 'completed' | 'in_escrow' | 'refunded';
+export type TransactionStatus = 'completed' | 'in_escrow' | 'refunded' | 'pending' | 'failed';
 
 export interface MerchantGatewayKey {
   id: string;

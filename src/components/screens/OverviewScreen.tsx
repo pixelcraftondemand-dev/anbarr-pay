@@ -132,6 +132,23 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
   const [bioGateError, setBioGateError] = useState<string | null>(null);
   const [savingPin, setSavingPin] = useState(false);
   const [securityEvents, setSecurityEvents] = useState<SecurityAuditEvent[]>([]);
+  // A one-time offer on the wallet screen to unlock with the phone's fingerprint instead of the PIN.
+  const fingerprintOfferKey = `anbarr.fingerprintOffer.${snapshot?.user.id ?? ''}`;
+  const [fingerprintOfferHidden, setFingerprintOfferHidden] = useState(() => {
+    try {
+      return localStorage.getItem(fingerprintOfferKey) === 'hidden';
+    } catch {
+      return false;
+    }
+  });
+  const hideFingerprintOffer = () => {
+    setFingerprintOfferHidden(true);
+    try {
+      localStorage.setItem(fingerprintOfferKey, 'hidden');
+    } catch {
+      // Private browsing: the offer simply comes back next time.
+    }
+  };
 
   useEffect(() => {
     isPlatformBiometricsSupported().then(setBiometricsSupported);
@@ -273,8 +290,11 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
     if (!snapshot) return;
     setBioGateError(null);
     setSavingPin(true);
+    // The PIN window closes once the PIN is right; later errors belong on the screen behind it.
+    let pinWindowOpen = true;
     try {
       await api.verifyPin(pin);
+      pinWindowOpen = false;
       setShowBioPinGate(false);
       setEnrollingBio(true);
       const reg = await registerBiometricCredential();
@@ -286,7 +306,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to enable fingerprint unlock.';
-      if (showBioPinGate) {
+      if (pinWindowOpen) {
         setBioGatePin('');
         setBioGateError(msg);
       } else {
@@ -517,6 +537,47 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
               <span className="text-sm font-semibold text-ink whitespace-nowrap">Bills</span>
             </button>
           </div>
+
+          {biometricsSupported && user.hasPin && !user.biometricsEnabled && !fingerprintOfferHidden && (
+            <section
+              aria-labelledby="fingerprint-offer-title"
+              className="bg-surface-card border border-border rounded-3xl p-5 flex items-start gap-4"
+            >
+              <span className="w-11 h-11 shrink-0 rounded-full bg-primary-soft text-primary flex items-center justify-center">
+                <span className="material-symbols-outlined text-[24px]" aria-hidden="true">fingerprint</span>
+              </span>
+              <div className="min-w-0 flex-1 space-y-2.5">
+                <div>
+                  <h2 id="fingerprint-offer-title" className="font-display text-base font-bold text-ink">
+                    Unlock with your fingerprint
+                  </h2>
+                  <p className="text-sm text-ink-muted mt-0.5">
+                    Open your wallet with a touch instead of typing your PIN. Your PIN still works.
+                  </p>
+                </div>
+                {bioError && !showAccountSheet && (
+                  <p role="alert" className="text-xs font-medium text-danger">{bioError}</p>
+                )}
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={enrollingBio}
+                    onClick={() => void handleToggleFingerprint()}
+                    className="h-10 px-4 rounded-full bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold cursor-pointer"
+                  >
+                    {enrollingBio ? 'Waiting for your finger…' : 'Turn on'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={hideFingerprintOffer}
+                    className="h-10 px-4 rounded-full text-sm font-semibold text-ink-muted hover:text-ink hover:bg-surface-muted cursor-pointer"
+                  >
+                    Not now
+                  </button>
+                </div>
+              </div>
+            </section>
+          )}
 
           {activeEscrowOrders.length > 0 && (
             <section className="bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-3">

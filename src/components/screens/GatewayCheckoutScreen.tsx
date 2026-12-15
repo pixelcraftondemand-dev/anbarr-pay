@@ -250,13 +250,23 @@ export const GatewayCheckoutScreen: React.FC = () => {
                   </button>
                 </div>
               ) : session.status !== 'open' ? (
-                <div className="p-4 rounded-2xl bg-surface-muted text-xs text-ink-muted text-center">
-                  {session.status === 'expired'
-                    ? 'This checkout has expired.'
-                    : session.status === 'refunded'
-                      ? 'This order was paid and then refunded.'
-                      : 'This order has already been paid.'}{' '}
-                  Go back to {session.merchantName} to start a new order.
+                <div className="space-y-4">
+                  <div className="p-4 rounded-2xl bg-surface-muted text-xs text-ink-muted text-center">
+                    {session.status === 'expired'
+                      ? `This checkout has expired. Go back to ${session.merchantName} to pay again.`
+                      : session.status === 'refunded'
+                        ? 'This order was paid and then refunded.'
+                        : 'This order has already been paid.'}
+                  </div>
+                  {session.returnUrl && (
+                    <button
+                      type="button"
+                      onClick={() => window.location.assign(session.returnUrl!)}
+                      className="w-full h-11 rounded-2xl bg-primary hover:bg-primary-hover text-on-primary text-sm font-semibold cursor-pointer"
+                    >
+                      Back to {session.merchantName}
+                    </button>
+                  )}
                 </div>
               ) : !snapshot ? (
                 <div className="space-y-3">

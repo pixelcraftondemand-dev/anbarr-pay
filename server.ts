@@ -1138,6 +1138,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
       }
     }
 
+    // The first try follows at once; this time only counts if the server stops before it is made.
+    const ifFirstTryIsLost = new Date(Date.now() + 60_000).toISOString();
     const deliveries: StoredWebhookDelivery[] = [];
     for (const ep of endpoints) {
       const d: StoredWebhookDelivery = {
@@ -1151,6 +1153,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         status: 'retrying',
         attemptCount: 0,
         maxAttempts: 4,
+        nextRetryAt: ifFirstTryIsLost,
         payloadJson,
         createdAt,
       };
@@ -1170,6 +1173,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         status: 'retrying',
         attemptCount: 0,
         maxAttempts: 4,
+        nextRetryAt: ifFirstTryIsLost,
         payloadJson,
         createdAt,
       };
@@ -1177,11 +1181,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
       deliveries.push(d);
     }
 
-    for (const d of deliveries) {
-      void executeWebhookDeliveryAttempt(d).catch((e) =>
-        console.error('Webhook delivery attempt error:', e),
-      );
-    }
+    // A shop hears about a payment only through these, so the instance stays up until they are out.
+    keepAlive(
+      Promise.all(
+        deliveries.map((d) =>
+          executeWebhookDeliveryAttempt(d).catch((e) => console.error('Webhook delivery attempt error:', e)),
+        ),
+      ),
+    );
     return deliveries;
   }
 
@@ -1241,6 +1248,33 @@ export async function createServerApp(options: AppServerOptions = {}) {
       sessionRecord.id,
     );
     return sessionRecord;
+  }
+
+  /**
+   * Closes an unpaid checkout under the same row lock a payment takes, so closing can never
+   * overwrite a payment that lands at the same moment. Returns the session as it now stands:
+   * the caller sees `paid` when the payment won. With `onlyIfLate` a checkout that still has
+   * time left is returned untouched.
+   */
+  async function closeOpenSession(sessionId: string, onlyIfLate = false): Promise<{ session: StoredCheckoutSession | null; closed: boolean }> {
+    const result = await db.runInTransaction(async () => {
+      const current = await db.getCheckoutSessionById(sessionId, { forUpdate: true });
+      if (!current || current.status !== 'open' || (onlyIfLate && Date.now() <= Date.parse(current.expiresAt))) {
+        return { session: current, closed: false };
+      }
+      current.status = 'expired';
+      await db.updateCheckoutSession(current);
+      return { session: current, closed: true };
+    });
+    if (result.closed && result.session) {
+      await dispatchMerchantWebhookEvent(
+        result.session.merchantId,
+        'checkout.session.expired',
+        { sessionId: result.session.id, reference: result.session.reference || null },
+        result.session.id,
+      );
+    }
+    return result;
   }
 
   async function executeGatewayRefund(
@@ -2689,7 +2723,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
   }));
 
-  // Resends payouts the rail never answered. Hosts without a long-running process call this
+  // Resends payouts the rail never answered and messages shops never got. Hosts without a long-running process call this
   // on a schedule with Authorization: Bearer $CRON_SECRET.
   const requireCronSecret = (req: Request, res: Response, next: NextFunction) => {
     const secret = process.env.CRON_SECRET?.trim() || '';
@@ -2704,8 +2738,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
   app.all('/api/internal/rail-sweep', requireCronSecret, asyncHandler(async (_req, res) => {
     const settled = await mobileMoney.checkWaitingPayouts();
     const resent = await mobileMoney.sweepUnsentPayouts();
+    const webhooks = await db.claimDueWebhookDeliveries(50);
+    await Promise.all(
+      webhooks.map((d) =>
+        executeWebhookDeliveryAttempt(d).catch((err) => console.error('Webhook retry delivery error:', err)),
+      ),
+    );
     await guard?.sweep().catch((err) => console.error('[guard] daily check failed:', err));
-    res.json({ resent, settled });
+    res.json({ resent, settled, webhooks: webhooks.length });
   }));
   // Operator check of the Monime connection. Never returns the token, Space id or secret.
   app.get('/api/internal/rail-status', requireCronSecret, asyncHandler(async (_req, res) => {
@@ -4222,24 +4262,17 @@ export async function createServerApp(options: AppServerOptions = {}) {
   app.post('/api/integrations/sessions/:sessionId/expire', requireAuth, idemp('integrations:session:expire'), asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
-    const sessionRecord = await db.getCheckoutSessionById(cleanId);
-    if (!sessionRecord || sessionRecord.merchantId !== user.id) {
+    const existing = await db.getCheckoutSessionById(cleanId);
+    if (!existing || existing.merchantId !== user.id) {
       res.status(404).json({ error: 'Checkout session not found.' });
       return;
     }
-    if (sessionRecord.status !== 'open') {
-      res.status(400).json({ error: `Cannot expire session with status "${sessionRecord.status}".` });
+    const { session, closed } = await closeOpenSession(cleanId);
+    if (!closed || !session) {
+      res.status(400).json({ error: `Cannot expire session with status "${session?.status}".` });
       return;
     }
-    sessionRecord.status = 'expired';
-    await db.updateCheckoutSession(sessionRecord);
-    await dispatchMerchantWebhookEvent(
-      user.id,
-      'checkout.session.expired',
-      { sessionId: sessionRecord.id, reference: sessionRecord.reference || null },
-      sessionRecord.id,
-    );
-    res.json({ session: toPublicSession(sessionRecord) });
+    res.json({ session: toPublicSession(session) });
   }));
 
   app.post('/api/integrations/sessions/:sessionId/refund', walletSensitiveLimiter, requireAuth, idemp('integrations:session:refund'), asyncHandler(async (req, res) => {
@@ -4339,20 +4372,13 @@ export async function createServerApp(options: AppServerOptions = {}) {
   app.get('/api/v1/checkout/sessions/:sessionId', requireSecretApiKey, asyncHandler(async (req, res) => {
     const merchant = res.locals.merchantUser as StoredUser;
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
-    const sessionRecord = await db.getCheckoutSessionById(cleanId);
+    let sessionRecord = await db.getCheckoutSessionById(cleanId);
     if (!sessionRecord || sessionRecord.merchantId !== merchant.id) {
       res.status(404).json({ error: 'Checkout session not found.' });
       return;
     }
     if (sessionRecord.status === 'open' && Date.now() > Date.parse(sessionRecord.expiresAt)) {
-      sessionRecord.status = 'expired';
-      await db.updateCheckoutSession(sessionRecord);
-      await dispatchMerchantWebhookEvent(
-        merchant.id,
-        'checkout.session.expired',
-        { sessionId: sessionRecord.id, reference: sessionRecord.reference || null },
-        sessionRecord.id,
-      );
+      sessionRecord = (await closeOpenSession(cleanId, true)).session ?? sessionRecord;
     }
     const attempts = await db.listRailMovementsForSession(sessionRecord.id);
     const latest = attempts.filter((m) => m.kind === 'checkout_collection').pop();
@@ -4400,24 +4426,17 @@ export async function createServerApp(options: AppServerOptions = {}) {
   app.post('/api/v1/checkout/sessions/:sessionId/expire', requireSecretApiKey, idemp('v1:checkout:expire'), asyncHandler(async (req, res) => {
     const merchant = res.locals.merchantUser as StoredUser;
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
-    const sessionRecord = await db.getCheckoutSessionById(cleanId);
-    if (!sessionRecord || sessionRecord.merchantId !== merchant.id) {
+    const existing = await db.getCheckoutSessionById(cleanId);
+    if (!existing || existing.merchantId !== merchant.id) {
       res.status(404).json({ error: 'Checkout session not found.' });
       return;
     }
-    if (sessionRecord.status !== 'open') {
-      res.status(400).json({ error: `Cannot expire session with status "${sessionRecord.status}".` });
+    const { session, closed } = await closeOpenSession(cleanId);
+    if (!closed || !session) {
+      res.status(400).json({ error: `Cannot expire session with status "${session?.status}".` });
       return;
     }
-    sessionRecord.status = 'expired';
-    await db.updateCheckoutSession(sessionRecord);
-    await dispatchMerchantWebhookEvent(
-      merchant.id,
-      'checkout.session.expired',
-      { sessionId: sessionRecord.id, reference: sessionRecord.reference || null },
-      sessionRecord.id,
-    );
-    res.json({ session: toPublicSession(sessionRecord) });
+    res.json({ session: toPublicSession(session) });
   }));
 
   app.get('/api/v1/payments/:transactionId', requireSecretApiKey, asyncHandler(async (req, res) => {
@@ -4589,20 +4608,13 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
   app.get('/api/gateway/sessions/:sessionId', publicLookupLimiter, asyncHandler(async (req, res) => {
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
-    const sessionRecord = await db.getCheckoutSessionById(cleanId);
+    let sessionRecord = await db.getCheckoutSessionById(cleanId);
     if (!sessionRecord) {
       res.status(404).json({ error: 'Checkout session not found.' });
       return;
     }
     if (sessionRecord.status === 'open' && Date.now() > Date.parse(sessionRecord.expiresAt)) {
-      sessionRecord.status = 'expired';
-      await db.updateCheckoutSession(sessionRecord);
-      await dispatchMerchantWebhookEvent(
-        sessionRecord.merchantId,
-        'checkout.session.expired',
-        { sessionId: sessionRecord.id, reference: sessionRecord.reference || null },
-        sessionRecord.id,
-      );
+      sessionRecord = (await closeOpenSession(cleanId, true)).session ?? sessionRecord;
     }
     res.json({ session: toPublicGatewayCheckoutView(sessionRecord) });
   }));
@@ -4620,8 +4632,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
     if (Date.now() > Date.parse(sessionRecord.expiresAt)) {
-      sessionRecord.status = 'expired';
-      await db.updateCheckoutSession(sessionRecord);
+      await closeOpenSession(cleanId, true);
       res.status(400).json({ error: 'Checkout session expired.' });
       return;
     }
@@ -4721,8 +4732,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
         const merchant = lockedUsers.get(sessionRecord.merchantId);
         if (!merchant) throw new Error('NOT_FOUND:Merchant wallet unavailable.');
 
-        // Hold 15% in merchant refund reserve so partial/dispute refunds remain liquid
-        const reserveMinor = Math.round((amountMinor * RESERVE_BPS) / 10_000);
+        // DealGuard holds the whole payment until the merchant releases it. Otherwise hold 15%
+        // in the merchant refund reserve so partial/dispute refunds remain liquid.
+        const reserveMinor = sessionRecord.escrow ? amountMinor : Math.round((amountMinor * RESERVE_BPS) / 10_000);
         const merchantAvailableMinor = amountMinor - reserveMinor;
 
         const nowIso = new Date().toISOString();
@@ -4751,14 +4763,16 @@ export async function createServerApp(options: AppServerOptions = {}) {
           id: newId('TXN'),
           userId: merchant.id,
           type: 'gateway_checkout',
-          status: 'completed',
+          status: sessionRecord.escrow ? 'in_escrow' : 'completed',
           amount: sessionRecord.amount,
           fee: 0,
           direction: 'credit',
           channel: 'anbarr',
           counterpartyName: freshPayer.name,
           counterpartyHandle: '@' + freshPayer.handle,
-          note: `Gateway checkout · ${sessionRecord.title} (15% reserve SLE ${fromMinor(reserveMinor).toFixed(2)})`,
+          note: sessionRecord.escrow
+            ? `Gateway checkout · ${sessionRecord.title} (held by DealGuard until released)`
+            : `Gateway checkout · ${sessionRecord.title} (15% reserve SLE ${fromMinor(reserveMinor).toFixed(2)})`,
           orderId: sessionRecord.id,
           createdAt: nowIso,
           balanceAfter: merchant.balance,
@@ -4781,6 +4795,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
         const proofSignature = signGatewayPayload(proofPayload, signingSecret);
 
         sessionRecord.status = 'paid';
+        sessionRecord.paidVia = 'wallet';
+        if (sessionRecord.escrow) sessionRecord.escrowStatus = 'held';
         sessionRecord.reservedAmount = fromMinor(reserveMinor);
         sessionRecord.payerId = freshPayer.id;
         sessionRecord.payerHandle = '@' + freshPayer.handle;

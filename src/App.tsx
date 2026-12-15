@@ -23,6 +23,7 @@ import {
 } from './lib/pinCrypto';
 import { LedgerTransaction, ScreenId, WorkspaceSnapshot } from './types';
 import { infoPageFor, infoPagePath, type InfoPageId } from './lib/infoPages';
+import { closeTopmost, isNativeApp, tellAppTheme } from './lib/nativeApp';
 
 const OverviewScreen = lazy(() =>
   import('./components/screens/OverviewScreen').then((m) => ({ default: m.OverviewScreen })),
@@ -123,6 +124,7 @@ export default function App() {
     if (metaTheme) {
       metaTheme.setAttribute('content', theme === 'dark' ? '#0B1A1B' : '#0E6E6B');
     }
+    tellAppTheme(theme);
   }, [theme]);
 
   useEffect(() => {
@@ -301,6 +303,34 @@ export default function App() {
     window.history.pushState({}, '', page ? infoPagePath(page) : '/');
     setInfoPage(page);
   };
+
+  // The phone app's Back button: close what is open, then step back to the accounts screen.
+  useEffect(() => {
+    if (!isNativeApp()) return;
+    window.anbarrBack = () => {
+      if (infoPage) {
+        openInfoPage(null);
+        return true;
+      }
+      if (closeTopmost()) return true;
+      if (publicFundraiserId) {
+        window.location.assign('/');
+        return true;
+      }
+      if (snapshot && !isLocked && isAdminOpen) {
+        showAdmin(false);
+        return true;
+      }
+      if (snapshot && !isLocked && currentScreen !== 'overview') {
+        handleNavigate('overview');
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      delete window.anbarrBack;
+    };
+  });
 
   const showAdmin = (open: boolean) => {
     window.history.replaceState({}, '', open ? '/admin' : '/');

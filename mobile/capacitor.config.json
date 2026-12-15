@@ -1,0 +1,25 @@
+{
+  "appId": "com.anbarrpay.app",
+  "appName": "Anbarr Pay",
+  "webDir": "www",
+  "appendUserAgent": "AnbarrPayApp/1.0",
+  "backgroundColor": "#F4F8F7",
+  "loggingBehavior": "debug",
+  "server": {
+    "url": "https://anbarrpay.com",
+    "errorPath": "offline.html"
+  },
+  "android": {
+    "backgroundColor": "#F4F8F7"
+  },
+  "ios": {
+    "scheme": "Anbarr Pay",
+    "contentInset": "never",
+    "limitsNavigationsToAppBoundDomains": true
+  },
+  "plugins": {
+    "SystemBars": {
+      "insetsHandling": "disable"
+    }
+  }
+}

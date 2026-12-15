@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api, formatSLE, networkForPhone, ussdCodeIn, type MobileMoneyMovement } from '../../lib/api';
+import { cannotDialCodes, dialHref } from '../../lib/nativeApp';
 import type { FundraiserCampaign, FundraiserContribution, FundraiserUpdate, LedgerTransaction, WorkspaceSnapshot } from '../../types';
 import { SecurityChallengeContext, SecurityChallengeModal } from '../SecurityChallengeModal';
 import {
@@ -611,9 +612,10 @@ const DonateSheet: React.FC<{
             <div className="p-4 rounded-xl bg-primary-soft text-center">
               <div className="text-xs font-semibold text-ink">On that phone, dial</div>
               <div className="font-mono text-2xl font-bold text-primary tracking-wide mt-1 select-all">{code}</div>
-              <p className="text-xs text-ink-muted mt-1.5">then approve the payment with your {networkName} PIN.</p>
+              <p className="text-xs text-ink-muted mt-1.5">then approve the payment with your {networkName} PIN.{cannotDialCodes() ? ' Dial now copies the code, ready to paste in your Phone app.' : ''}</p>
               <a
-                href={`tel:${code.replace(/#/g, '%23')}`}
+                href={dialHref(code)}
+                onClick={() => cannotDialCodes() && void navigator.clipboard?.writeText(code).catch(() => {})}
                 className="mt-3 inline-flex h-12 items-center justify-center px-5 rounded-full bg-primary text-on-primary text-sm font-semibold"
               >
                 Dial now

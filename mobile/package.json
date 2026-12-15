@@ -1,0 +1,15 @@
+{
+  "name": "anbarr-pay-app",
+  "private": true,
+  "version": "1.0.0",
+  "description": "The Anbarr Pay phone app: Android and iPhone shells around anbarrpay.com.",
+  "scripts": {
+    "sync": "cap sync"
+  },
+  "dependencies": {
+    "@capacitor/android": "9.2.0",
+    "@capacitor/cli": "9.2.0",
+    "@capacitor/core": "9.2.0",
+    "@capacitor/ios": "9.2.0"
+  }
+}

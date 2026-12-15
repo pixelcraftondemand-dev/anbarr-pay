@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Anbarr Pay</title>
+    <style>
+      :root { --page: #f4f8f7; --ink: #10282a; --muted: #4d6366; --button: #0e6e6b; --on: #fff; }
+      @media (prefers-color-scheme: dark) {
+        :root { --page: #0b1a1b; --ink: #eaf4f3; --muted: #a3bdbb; --button: #3cc1b8; --on: #06201f; }
+      }
+      body { margin: 0; min-height: 100vh; box-sizing: border-box; padding: 24px; display: flex; flex-direction: column;
+        align-items: center; justify-content: center; text-align: center; background: var(--page); color: var(--ink);
+        font: 17px/1.5 system-ui, sans-serif; }
+      svg { width: 72px; height: 72px; }
+      h1 { margin: 24px 0 8px; font-size: 24px; line-height: 1.25; }
+      p { margin: 0; max-width: 300px; color: var(--muted); }
+      a { margin-top: 32px; width: 100%; max-width: 300px; height: 56px; line-height: 56px; border-radius: 28px;
+        background: var(--button); color: var(--on); font-weight: 600; text-decoration: none; }
+    </style>
+  </head>
+  <body>
+    <svg viewBox="0 0 512 512" fill="none" aria-hidden="true">
+      <rect width="512" height="512" rx="116" fill="#0E6E6B" />
+      <g transform="translate(0 -18)" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M150 384 256 128 362 384" stroke="#fff" stroke-width="54" />
+        <path d="M200 300h112" stroke="#fff" stroke-width="40" />
+        <path d="M168 430h176" stroke="#FF8A6B" stroke-width="34" />
+      </g>
+    </svg>
+    <h1>We can't reach Anbarr Pay</h1>
+    <p>Check your internet connection, then try again.</p>
+    <a href="https://anbarrpay.com/">Try again</a>
+    <script>
+      addEventListener('online', function () { location.replace('https://anbarrpay.com/'); });
+    </script>
+  </body>
+</html>

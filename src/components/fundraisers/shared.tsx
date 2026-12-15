@@ -1,5 +1,6 @@
 import React from 'react';
 import { formatSLE } from '../../lib/api';
+import { shareSheet } from '../../lib/nativeApp';
 import type { FundraiserCampaign, FundraiserCategory } from '../../types';
 
 export const CATEGORIES: Array<{ id: FundraiserCategory; icon: string }> = [
@@ -150,7 +151,7 @@ export const ShareButtons: React.FC<{ campaign: FundraiserCampaign; onCopied?: (
   const url = shareUrlFor(campaign);
   const text = shareText(campaign);
   const [copied, setCopied] = React.useState(false);
-  const canShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+  const share = shareSheet();
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(url);
@@ -175,10 +176,10 @@ export const ShareButtons: React.FC<{ campaign: FundraiserCampaign; onCopied?: (
         </svg>
         WhatsApp
       </a>
-      {canShare && (
+      {share && (
         <button
           type="button"
-          onClick={() => void navigator.share({ title: campaign.title, text, url }).catch(() => {})}
+          onClick={() => void share({ title: campaign.title, text, url }).catch(() => {})}
           className={small}
           aria-label="Share"
         >

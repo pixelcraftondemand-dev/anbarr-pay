@@ -1,0 +1,15 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls",
+      "delegate_permission/common.get_login_creds"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.anbarrpay.app",
+      "sha256_cert_fingerprints": [
+        "FD:AF:A7:07:7C:8D:35:3D:DD:D8:5B:7B:DE:B9:76:AD:53:79:36:40:53:2D:70:64:48:63:C9:1D:7F:11:CB:6E"
+      ]
+    }
+  }
+]

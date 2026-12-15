@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api, formatSLE, ussdCodeIn, type MobileMoneyMovement } from '../../lib/api';
+import { cannotDialCodes, dialHref } from '../../lib/nativeApp';
 import type { UserProfile, WorkspaceSnapshot } from '../../types';
 
 type Step = 'choose' | 'amount' | 'code' | 'done';
@@ -340,14 +341,17 @@ const CodeStep: React.FC<{
 
       {code && (
         <a
-          href={`tel:${code.replace(/#/g, '%23')}`}
+          href={dialHref(code)}
+          onClick={() => cannotDialCodes() && void copy()}
           className="mt-10 w-full h-14 rounded-full bg-primary hover:bg-primary-hover text-on-primary text-lg font-semibold flex items-center justify-center"
         >
           Pay
         </a>
       )}
       <p className="mt-4 text-sm text-ink-muted max-w-xs">
-        Tap Pay or dial the code on your Orange Money or Afrimoney phone, then approve with your PIN.
+        {cannotDialCodes()
+          ? 'Tap Pay to copy the code, paste it in your Phone app and call, then approve with your PIN.'
+          : 'Tap Pay or dial the code on your Orange Money or Afrimoney phone, then approve with your PIN.'}
       </p>
 
       <div className="mt-6 flex items-center gap-2 text-sm text-ink-muted" role="status" aria-live="polite">

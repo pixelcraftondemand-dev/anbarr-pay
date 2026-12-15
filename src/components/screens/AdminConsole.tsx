@@ -94,7 +94,7 @@ interface LogEntry {
 
 type Call = <T>(path: string, init?: { method: string; body?: unknown }) => Promise<T>;
 
-const TABS = ['Overview', 'Alerts', 'Accounts', 'Payments', 'Log'] as const;
+const TABS = ['Overview', 'Alerts', 'Accounts', 'Payments', 'Fundraisers', 'Log'] as const;
 type Tab = (typeof TABS)[number];
 
 const SEVERITY: Record<Severity, { label: string; icon: LucideIcon; tone: string }> = {
@@ -272,6 +272,162 @@ const Alerts: React.FC<{ call: Call; onOpenAccount: (id: string) => void }> = ({
       <ul className="divide-y divide-border">
         {data?.alerts.map((a) => (
           <AlertRow key={a.id} alert={a} call={call} onChanged={reload} onOpenAccount={onOpenAccount} />
+        ))}
+      </ul>
+    </section>
+  );
+};
+
+// ---------------- fundraisers ----------------
+
+interface AdminFundraiser {
+  id: string;
+  organiserId: string;
+  creatorName: string;
+  creatorHandle: string;
+  title: string;
+  story: string;
+  status: 'active' | 'paused' | 'completed' | 'taken_down';
+  goalAmount: number;
+  raisedAmount: number;
+  availableBalance: number;
+  contributorCount: number;
+  reportCount: number;
+  takedownReason: string | null;
+  sharePath: string;
+  createdAt: string;
+}
+
+interface FundraiserReport {
+  id: string;
+  reason: string;
+  details: string;
+  status: 'open' | 'closed';
+  createdAt: string;
+}
+
+const FundraiserRow: React.FC<{ f: AdminFundraiser; call: Call; onChanged: () => void; onOpenAccount: (id: string) => void }> = ({
+  f,
+  call,
+  onChanged,
+  onOpenAccount,
+}) => {
+  const [open, setOpen] = useState(false);
+  const [reports, setReports] = useState<FundraiserReport[] | null>(null);
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const act = async (action: 'pause' | 'take-down' | 'restore') => {
+    setBusy(true);
+    setError('');
+    try {
+      await call(`/fundraisers/${f.id}/${action}`, { method: 'POST', body: { reason } });
+      setReason('');
+      onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'That did not work.');
+    } finally {
+      setBusy(false);
+    }
+  };
+  const toggle = async () => {
+    setOpen((o) => !o);
+    if (!reports) {
+      try {
+        setReports((await call<{ reports: FundraiserReport[] }>(`/fundraisers/${f.id}/reports`)).reports);
+      } catch {
+        setReports([]);
+      }
+    }
+  };
+  const tone =
+    f.status === 'taken_down' ? 'bg-danger-soft text-danger' : f.status === 'paused' ? 'bg-warning-soft text-warning' : f.status === 'active' ? 'bg-success-soft text-success' : 'bg-surface-muted text-ink-muted';
+  return (
+    <li className="px-5 py-4">
+      <button type="button" onClick={() => void toggle()} className="w-full text-left flex items-start justify-between gap-3 cursor-pointer">
+        <span className="min-w-0">
+          <span className="block text-sm font-semibold text-ink truncate">{f.title}</span>
+          <span className="block mt-0.5 text-xs text-ink-subtle">
+            {f.creatorHandle} · {formatSLE(f.raisedAmount)} of {formatSLE(f.goalAmount)} · holds {formatSLE(f.availableBalance)} · {f.contributorCount} donations · {when(f.createdAt)}
+          </span>
+        </span>
+        <span className="flex items-center gap-2 shrink-0">
+          {f.reportCount > 0 && <span className="rounded-full bg-danger-soft px-2 py-0.5 text-xs font-semibold text-danger">{f.reportCount} reports</span>}
+          <span className={`rounded-full px-2 py-0.5 text-xs font-semibold ${tone}`}>{words(f.status)}</span>
+          <ChevronRight className={`h-4 w-4 text-ink-subtle transition-transform ${open ? 'rotate-90' : ''}`} aria-hidden="true" />
+        </span>
+      </button>
+      {open && (
+        <div className="mt-3 space-y-3">
+          <p className="text-sm text-ink whitespace-pre-line line-clamp-6">{f.story}</p>
+          <div className="flex flex-wrap gap-2 text-xs">
+            <a href={f.sharePath} target="_blank" rel="noopener noreferrer" className="text-primary font-semibold">Open public page</a>
+            <button type="button" className="text-primary font-semibold cursor-pointer" onClick={() => onOpenAccount(f.organiserId)}>Organiser's account</button>
+          </div>
+          {f.takedownReason && <p className="text-xs text-danger">Taken down: {f.takedownReason}</p>}
+          <div>
+            <p className="text-xs font-semibold text-ink-muted mb-1">Reports</p>
+            {!reports ? (
+              <p className="text-xs text-ink-subtle">Loading…</p>
+            ) : reports.length === 0 ? (
+              <p className="text-xs text-ink-subtle">No reports.</p>
+            ) : (
+              <ul className="space-y-1.5">
+                {reports.map((r) => (
+                  <li key={r.id} className="text-xs text-ink">
+                    <strong>{words(r.reason)}</strong> · {when(r.createdAt)}{r.status === 'closed' ? ' · closed' : ''}
+                    {r.details && <span className="block text-ink-muted">{r.details}</span>}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              maxLength={200}
+              placeholder="Why (the organiser sees this when taken down)"
+              className="h-10 min-w-0 flex-1 rounded-xl border border-border-strong bg-surface-card px-3 text-sm text-ink"
+            />
+            {f.status === 'active' && (
+              <button type="button" className={quietButton} disabled={busy} onClick={() => void act('pause')}>Pause</button>
+            )}
+            {f.status !== 'taken_down' ? (
+              <button type="button" className={dangerButton} disabled={busy || reason.trim().length < 4} onClick={() => void act('take-down')}>Take down</button>
+            ) : (
+              <button type="button" className={primaryButton} disabled={busy} onClick={() => void act('restore')}>Restore (paused)</button>
+            )}
+          </div>
+          {error && <p className="text-xs text-danger">{error}</p>}
+        </div>
+      )}
+    </li>
+  );
+};
+
+const Fundraisers: React.FC<{ call: Call; onOpenAccount: (id: string) => void }> = ({ call, onOpenAccount }) => {
+  const [filter, setFilter] = useState<'reported' | 'all' | 'taken_down'>('reported');
+  const { data, error, reload } = useLoaded<{ fundraisers: AdminFundraiser[] }>(call, `/fundraisers?filter=${filter}`);
+  return (
+    <section className={card}>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-4">
+        <h2 className="font-display text-lg font-semibold text-ink">Fundraisers</h2>
+        <div className="flex gap-2">
+          {(['reported', 'all', 'taken_down'] as const).map((f) => (
+            <button key={f} type="button" className={filter === f ? primaryButton : quietButton} onClick={() => setFilter(f)}>
+              {f === 'reported' ? 'Reported' : f === 'all' ? 'All' : 'Taken down'}
+            </button>
+          ))}
+        </div>
+      </div>
+      {error && <Empty>{error}</Empty>}
+      {data && data.fundraisers.length === 0 && (
+        <Empty>{filter === 'reported' ? 'Nobody has reported a fundraiser.' : 'No fundraisers here.'}</Empty>
+      )}
+      <ul className="divide-y divide-border">
+        {data?.fundraisers.map((f) => (
+          <FundraiserRow key={f.id} f={f} call={call} onChanged={reload} onOpenAccount={onOpenAccount} />
         ))}
       </ul>
     </section>
@@ -1033,6 +1189,7 @@ export const AdminConsole: React.FC<{ onExit: () => void }> = ({ onExit }) => {
           ? <AccountView key={accountId} call={call} id={accountId} onBack={() => setAccountId(null)} />
           : <Accounts call={call} onOpenAccount={openAccount} />)}
         {tab === 'Payments' && <Payments call={call} onOpenAccount={openAccount} />}
+        {tab === 'Fundraisers' && <Fundraisers call={call} onOpenAccount={openAccount} />}
         {tab === 'Log' && <Log call={call} />}
       </main>
     </div>

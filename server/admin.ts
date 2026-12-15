@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import type { StoredUser } from './db.ts';
+import type { fundraiserAdmin } from './fundraisers.ts';
 import { guardId, UNITS, type Guard, type Queryable } from './guard.ts';
 import { decideIdCheck, getIdCheck, listIdChecks } from './idChecks.ts';
 
@@ -63,6 +64,8 @@ interface AdminDeps {
   /** Changes an account's limits through the app's own database layer. */
   setKycTier: (userId: string, tier: 'standard' | 'verified') => Promise<boolean>;
   clientIp: (req: Request) => string;
+  /** Fundraisers: list, read reports, pause or take one down. */
+  fundraisers?: ReturnType<typeof fundraiserAdmin>;
 }
 
 export async function accountIsHeld(store: Queryable, userId: string): Promise<boolean> {
@@ -433,6 +436,34 @@ export function createAdminRouter(deps: AdminDeps): Router {
     await guard.sweep();
     await log(req, res, 'money_check', null, 'Ran the money check');
     res.json({ ok: true });
+  }));
+
+  // ---------------- fundraisers: pause or take down one that people reported ----------------
+
+  router.get('/fundraisers', run(async (req, res) => {
+    if (!deps.fundraisers) return res.json({ fundraisers: [] });
+    const filter = req.query.filter === 'reported' || req.query.filter === 'taken_down' ? req.query.filter : 'all';
+    return res.json({ fundraisers: await deps.fundraisers.list(filter) });
+  }));
+
+  router.get('/fundraisers/:id/reports', run(async (req, res) => {
+    if (!deps.fundraisers) return notFound(res);
+    return res.json({ reports: await deps.fundraisers.reports(text(req.params.id, 40).toUpperCase()) });
+  }));
+
+  router.post('/fundraisers/:id/:action', run(async (req, res) => {
+    if (!deps.fundraisers) return notFound(res);
+    const id = text(req.params.id, 40).toUpperCase();
+    const action = req.params.action;
+    if (action !== 'pause' && action !== 'take-down' && action !== 'restore') return notFound(res);
+    const reason = text(req.body?.reason, 200);
+    if (action === 'take-down' && reason.length < 4) {
+      return res.status(400).json({ error: 'Write why you are taking this fundraiser down. The organiser sees it.' });
+    }
+    const done = await deps.fundraisers.setStatus(id, action === 'take-down' ? 'take_down' : action, reason);
+    if (!done) return notFound(res);
+    await log(req, res, `fundraiser_${action.replace('-', '_')}`, id, reason || action);
+    return res.json({ ok: true });
   }));
 
   router.get('/log', run(async (_req, res) => {

@@ -60,6 +60,7 @@ export type TransactionType =
   | 'card_unload'
   | 'bill_payment'
   | 'fundraiser_contribution'
+  | 'fundraiser_payout'
   | 'gateway_checkout';
 
 export type TransactionStatus = 'completed' | 'in_escrow' | 'refunded';
@@ -411,13 +412,16 @@ export type FundraiserCategory =
   | 'Education'
   | 'Emergency'
   | 'Community'
-  | 'Business';
+  | 'Business'
+  | 'Faith'
+  | 'Funeral'
+  | 'Other';
 
-export type FundraiserStatus = 'active' | 'paused' | 'completed';
+/** completed: closed by the organiser. taken_down: stopped by Anbarr Pay after a report. */
+export type FundraiserStatus = 'active' | 'paused' | 'completed' | 'taken_down';
 
 export interface FundraiserCampaign {
   id: string;
-  creatorId: string;
   creatorName: string;
   creatorHandle: string;
   title: string;
@@ -427,11 +431,21 @@ export interface FundraiserCampaign {
   story: string;
   goalAmount: number;
   raisedAmount: number;
+  /** Completed donations. */
   contributorCount: number;
   status: FundraiserStatus;
   deadlineAt?: string;
+  photoUrl: string | null;
+  acceptingDonations: boolean;
+  ended: boolean;
+  sharePath: string;
   createdAt: string;
   updatedAt: string;
+  /** Only for the organiser. */
+  isOwner?: boolean;
+  availableBalance?: number;
+  withdrawnAmount?: number;
+  takedownReason?: string | null;
 }
 
 export interface FundraiserContribution {
@@ -441,7 +455,13 @@ export interface FundraiserContribution {
   donorHandle?: string;
   isAnonymous: boolean;
   amount: number;
-  message: string;
+  message?: string;
+  createdAt: string;
+}
+
+export interface FundraiserUpdate {
+  id: string;
+  body: string;
   createdAt: string;
 }
 

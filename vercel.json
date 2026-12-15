@@ -4,6 +4,7 @@
   "regions": ["cdg1"],
   "rewrites": [
     { "source": "/api/(.*)", "destination": "/api" },
+    { "source": "/f/(.*)", "destination": "/api" },
     { "source": "/help", "destination": "/help.html" },
     { "source": "/terms", "destination": "/terms.html" },
     { "source": "/privacy", "destination": "/privacy.html" },

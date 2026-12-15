@@ -89,16 +89,15 @@ async function authorizeSca(
   return data.scaToken;
 }
 
-test('GoFundMe-style fundraiser creation, pause/resume, ACID contributions, anonymity, and standard payout fees', { skip: 'Not built yet: fundraisers are not built yet' }, async () => {
+test('GoFundMe-style fundraiser creation, pause/resume, ACID contributions, anonymity, and standard payout fees', async () => {
   const { baseUrl, stop } = await startTestApp();
   try {
-    // 1. Seeded community fundraisers are listed on GET /api/fundraisers
+    // 1. Fundraisers are listed on GET /api/fundraisers (only ones taking donations; none are made up)
     const initialListRes = await fetch(`${baseUrl}/api/fundraisers`);
     assert.equal(initialListRes.status, 200);
     const initialList = (await initialListRes.json()) as {
       campaigns: Array<{ id: string; status: string; category: string }>;
     };
-    assert.ok(initialList.campaigns.length >= 3);
     assert.ok(initialList.campaigns.every((c) => c.status === 'active'));
 
     // Removed charity endpoint returns 404
@@ -336,7 +335,38 @@ test('GoFundMe-style fundraiser creation, pause/resume, ACID contributions, anon
     });
     assert.equal(selfContrib.status, 400);
 
-    // 8. Organizer received SLE 350 directly in wallet and withdraws SLE 200 via Orange Money -> standard 0.5% fee (SLE 1.00)
+    // 8. Donations are held on the fundraiser; the organiser moves SLE 350 into their wallet,
+    //    then cashes out SLE 200 to Orange Money at the standard 1% fee (SLE 2.00).
+    const payoutSca = await authorizeSca(
+      baseUrl,
+      organizer.token,
+      '4829',
+      'withdraw',
+      `fundraiser:${campaign.id.toLowerCase()}`,
+      350,
+    );
+    const payoutRes = await fetch(`${baseUrl}/api/fundraisers/${campaign.id}/withdraw`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${organizer.token}`,
+        'Idempotency-Key': 'fnd-payout-1',
+      },
+      body: JSON.stringify({ amount: 350, scaToken: payoutSca }),
+    });
+    assert.equal(payoutRes.status, 201);
+    const payoutJson = (await payoutRes.json()) as {
+      transaction: { type: string; amount: number; fee: number; balanceAfter: number };
+      campaign: { raisedAmount: number; availableBalance: number; withdrawnAmount: number };
+      snapshot: { user: { balance: number } };
+    };
+    assert.equal(payoutJson.transaction.type, 'fundraiser_payout');
+    assert.equal(payoutJson.transaction.fee, 0);
+    assert.equal(payoutJson.snapshot.user.balance, 350);
+    assert.equal(payoutJson.campaign.raisedAmount, 350);
+    assert.equal(payoutJson.campaign.availableBalance, 0);
+    assert.equal(payoutJson.campaign.withdrawnAmount, 350);
+
     const withdrawSca = await authorizeSca(
       baseUrl,
       organizer.token,
@@ -364,9 +394,9 @@ test('GoFundMe-style fundraiser creation, pause/resume, ACID contributions, anon
       transaction: { fee: number; balanceAfter: number };
       snapshot: { user: { balance: number } };
     };
-    assert.equal(withdrawJson.transaction.fee, 1);
-    assert.equal(withdrawJson.transaction.balanceAfter, 149);
-    assert.equal(withdrawJson.snapshot.user.balance, 149);
+    assert.equal(withdrawJson.transaction.fee, 2);
+    assert.equal(withdrawJson.transaction.balanceAfter, 148);
+    assert.equal(withdrawJson.snapshot.user.balance, 148);
 
     // 9. Completing a fundraiser stops further contributions
     const completeRes = await fetch(`${baseUrl}/api/fundraisers/${campaign.id}`, {

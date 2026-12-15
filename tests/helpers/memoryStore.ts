@@ -4,6 +4,10 @@ import type {
   ScaAuthRecord,
   StoredCard,
   StoredCheckoutSession,
+  StoredFundraiser,
+  StoredFundraiserDonation,
+  StoredFundraiserReport,
+  StoredFundraiserUpdate,
   StoredListing,
   StoredMerchantKey,
   StoredMeter,
@@ -81,6 +85,11 @@ export class MemoryAnbarrDatabase {
   private idempotency = new Map<string, MemoryIdempotencyRow>();
   private railMovements = new Map<string, StoredRailMovement>();
   private railEvents = new Set<string>();
+  private fundraisers = new Map<string, StoredFundraiser>();
+  private fundraiserDonations = new Map<string, StoredFundraiserDonation>();
+  private fundraiserUpdates: StoredFundraiserUpdate[] = [];
+  private fundraiserReports: StoredFundraiserReport[] = [];
+  private fundraiserPhotos = new Map<string, { mime: string; dataBase64: string }>();
 
   private txQueue: Promise<void> = Promise.resolve();
   private inTransaction = false;
@@ -99,6 +108,8 @@ export class MemoryAnbarrDatabase {
       cards: clone(Array.from(this.cards.entries())),
       checkoutSessions: clone(Array.from(this.checkoutSessions.entries())),
       railMovements: clone(Array.from(this.railMovements.entries())),
+      fundraisers: clone(Array.from(this.fundraisers.entries())),
+      fundraiserDonations: clone(Array.from(this.fundraiserDonations.entries())),
       scaAuths: clone(Array.from(this.scaAuths.entries())),
       pinResetOtps: clone(Array.from(this.pinResetOtps.entries())),
       pinResetTokens: clone(Array.from(this.pinResetTokens.entries())),
@@ -115,6 +126,8 @@ export class MemoryAnbarrDatabase {
     this.cards = new Map(snap.cards);
     this.checkoutSessions = new Map(snap.checkoutSessions);
     this.railMovements = new Map(snap.railMovements);
+    this.fundraisers = new Map(snap.fundraisers);
+    this.fundraiserDonations = new Map(snap.fundraiserDonations);
     this.scaAuths = new Map(snap.scaAuths);
     this.pinResetOtps = new Map(snap.pinResetOtps);
     this.pinResetTokens = new Map(snap.pinResetTokens);
@@ -203,6 +216,95 @@ export class MemoryAnbarrDatabase {
   /** Test helper: every rail movement. */
   public allRailMovements(): StoredRailMovement[] {
     return Array.from(this.railMovements.values()).map((m) => clone(m));
+  }
+
+  // ---------------- fundraisers ----------------
+
+  public async insertFundraiser(f: StoredFundraiser): Promise<void> {
+    this.fundraisers.set(f.id, clone(f));
+  }
+
+  public async updateFundraiser(f: StoredFundraiser): Promise<void> {
+    if (this.fundraisers.has(f.id)) this.fundraisers.set(f.id, clone(f));
+  }
+
+  public async getFundraiserById(id: string): Promise<StoredFundraiser | null> {
+    const f = this.fundraisers.get(id);
+    return f ? clone(f) : null;
+  }
+
+  public async listFundraisers(opts: { status?: StoredFundraiser['status']; organiserId?: string; limit?: number } = {}): Promise<StoredFundraiser[]> {
+    return Array.from(this.fundraisers.values())
+      .filter((f) => (!opts.status || f.status === opts.status) && (!opts.organiserId || f.organiserId === opts.organiserId))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, Math.min(200, opts.limit ?? 50))
+      .map((f) => clone(f));
+  }
+
+  public async insertFundraiserDonation(d: StoredFundraiserDonation): Promise<void> {
+    this.fundraiserDonations.set(d.id, clone(d));
+  }
+
+  public async updateFundraiserDonation(d: StoredFundraiserDonation): Promise<void> {
+    const existing = this.fundraiserDonations.get(d.id);
+    if (existing) this.fundraiserDonations.set(d.id, { ...existing, status: d.status, transactionId: d.transactionId });
+  }
+
+  public async getFundraiserDonationByMovement(railMovementId: string): Promise<StoredFundraiserDonation | null> {
+    const d = Array.from(this.fundraiserDonations.values()).find((x) => x.railMovementId === railMovementId);
+    return d ? clone(d) : null;
+  }
+
+  public async listFundraiserDonations(fundraiserId: string, limit = 20): Promise<StoredFundraiserDonation[]> {
+    return Array.from(this.fundraiserDonations.values())
+      .filter((d) => d.fundraiserId === fundraiserId && d.status === 'completed')
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, limit)
+      .map((d) => clone(d));
+  }
+
+  public async insertFundraiserUpdate(u: StoredFundraiserUpdate): Promise<void> {
+    this.fundraiserUpdates.push(clone(u));
+  }
+
+  public async listFundraiserUpdates(fundraiserId: string, limit = 20): Promise<StoredFundraiserUpdate[]> {
+    return this.fundraiserUpdates
+      .filter((u) => u.fundraiserId === fundraiserId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, limit)
+      .map((u) => clone(u));
+  }
+
+  public async insertFundraiserReport(r: StoredFundraiserReport): Promise<void> {
+    this.fundraiserReports.push(clone(r));
+  }
+
+  public async listFundraiserReports(fundraiserId?: string, limit = 50): Promise<StoredFundraiserReport[]> {
+    return this.fundraiserReports
+      .filter((r) => !fundraiserId || r.fundraiserId === fundraiserId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, limit)
+      .map((r) => clone(r));
+  }
+
+  public async closeFundraiserReports(fundraiserId: string): Promise<void> {
+    for (const r of this.fundraiserReports) if (r.fundraiserId === fundraiserId) r.status = 'closed';
+  }
+
+  public async saveFundraiserPhoto(fundraiserId: string, mime: string, dataBase64: string): Promise<void> {
+    this.fundraiserPhotos.set(fundraiserId, { mime, dataBase64 });
+  }
+
+  public async getFundraiserPhoto(fundraiserId: string): Promise<{ mime: string; dataBase64: string } | null> {
+    return this.fundraiserPhotos.get(fundraiserId) ?? null;
+  }
+
+  public async getFundraiserPayoutsSince(userId: string, sinceIso: string): Promise<number> {
+    let minor = 0;
+    for (const tx of this.transactions.values()) {
+      if (tx.userId === userId && tx.type === 'fundraiser_payout' && tx.createdAt >= sinceIso) minor += Math.round(tx.amount * 100);
+    }
+    return minor / 100;
   }
 
   public async runInTransaction<T>(fn: () => Promise<T>): Promise<T> {

@@ -51,6 +51,16 @@ const GatewayCheckoutScreen = lazy(() =>
   })),
 );
 
+const PublicFundraiser = lazy(() =>
+  import('./components/fundraisers/PublicFundraiser').then((m) => ({ default: m.PublicFundraiser })),
+);
+
+/** anbarrpay.com/f/FND-1A2B3C4D → "FND-1A2B3C4D". */
+function fundraiserIdInPath(): string | null {
+  const match = window.location.pathname.match(/^\/f\/([A-Za-z0-9-]{4,32})\/?$/);
+  return match ? match[1].toUpperCase() : null;
+}
+
 const ScreenFallback: React.FC = () => (
   <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8 py-6 space-y-5">
     <div className="h-44 rounded-3xl bg-surface-muted animate-pulse" />
@@ -80,6 +90,8 @@ export default function App() {
   const [isBackgroundHidden, setIsBackgroundHidden] = useState(false);
   const [selectedTx, setSelectedTx] = useState<LedgerTransaction | null>(null);
   const [pendingPayCode, setPendingPayCode] = useState<string | null>(null);
+  const [publicFundraiserId] = useState<string | null>(() => fundraiserIdInPath());
+  const [pendingFundraiserId, setPendingFundraiserId] = useState<string | null>(null);
   const [isGatewayMode, setIsGatewayMode] = useState(() => {
     if (typeof window === 'undefined') return false;
     return new URLSearchParams(window.location.search).get('mode') === 'gateway';
@@ -119,6 +131,11 @@ export default function App() {
     const payCode = params.get('pay');
     if (payCode) {
       setPendingPayCode(payCode);
+      setCurrentScreen('services');
+    }
+    const fundraiserId = params.get('fundraiser');
+    if (fundraiserId && /^[A-Za-z0-9-]{4,32}$/.test(fundraiserId)) {
+      setPendingFundraiserId(fundraiserId.toUpperCase());
       setCurrentScreen('services');
     }
   }, []);
@@ -291,6 +308,14 @@ export default function App() {
     setIsAdminOpen(open);
   };
 
+  const clearFundraiser = () => {
+    setPendingFundraiserId(null);
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has('fundraiser')) return;
+    url.searchParams.delete('fundraiser');
+    window.history.replaceState({}, '', url.toString());
+  };
+
   const clearPayCode = () => {
     setPendingPayCode(null);
     const url = new URL(window.location.href);
@@ -302,6 +327,18 @@ export default function App() {
     return (
       <Suspense fallback={<ScreenFallback />}>
         <InfoPage page={infoPage} onClose={() => openInfoPage(null)} onOpen={openInfoPage} />
+      </Suspense>
+    );
+  }
+
+  if (publicFundraiserId) {
+    return (
+      <Suspense fallback={<ScreenFallback />}>
+        <PublicFundraiser
+          fundraiserId={publicFundraiserId}
+          snapshot={snapshot && !isLocked ? snapshot : null}
+          onSnapshotUpdate={handleSnapshotUpdate}
+        />
       </Suspense>
     );
   }
@@ -419,6 +456,8 @@ export default function App() {
                 snapshot={snapshot}
                 pendingPayCode={pendingPayCode}
                 onClearPayCode={clearPayCode}
+                pendingFundraiserId={pendingFundraiserId}
+                onClearFundraiser={clearFundraiser}
                 onAuthSuccess={handleAuthSuccess}
                 onSnapshotUpdate={handleSnapshotUpdate}
                 onNavigate={handleNavigate}

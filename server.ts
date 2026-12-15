@@ -27,6 +27,8 @@ import {
   type WebhookEventType,
 } from './server/db.ts';
 import { ACCOUNT_HELD_MESSAGE, accountIsHeld, createAdminRouter, isAdminAccount } from './server/admin.ts';
+import { createFundraiserRouter, fundraiserAdmin, fundraiserIdFrom } from './server/fundraisers.ts';
+import { loadIndexTemplate, renderFundraiserHtml } from './server/fundraiserShare.ts';
 import { getIdCheck, readIdCheckDetails, saveIdCheck, toSubmissionSummary } from './server/idChecks.ts';
 import { createGuard, looksHostile, type Observed, type Queryable } from './server/guard.ts';
 import { createIdempotencyMiddleware } from './server/idempotency.ts';
@@ -2584,12 +2586,13 @@ export async function createServerApp(options: AppServerOptions = {}) {
   );
   const mobileMoneyOpenToAll = () =>
     Boolean(mobileMoneyRail?.live) && process.env.MONIME_OPEN_TO_ALL?.trim() === 'true';
+  const mayUseMobileMoney = (user: StoredUser | null | undefined) =>
+    !IS_PROD || mobileMoneyOpenToAll() || (Boolean(user?.email) && monimeAllowedUsers().has(user!.email.toLowerCase()));
   const mobileMoney = createMobileMoney({
     db,
     rail: mobileMoneyRail,
     reserveBps: RESERVE_BPS,
-    mayUse: (user) =>
-      !IS_PROD || mobileMoneyOpenToAll() || (Boolean(user?.email) && monimeAllowedUsers().has(user!.email.toLowerCase())),
+    mayUse: mayUseMobileMoney,
     newId,
     recordSecurityEvent,
     checkOutflowLimits,
@@ -3141,6 +3144,23 @@ export async function createServerApp(options: AppServerOptions = {}) {
       const msg = err instanceof Error ? err.message : 'Transfer failed.';
       res.status(msg.includes('No Anbarr Pay account') ? 404 : 400).json({ error: msg });
     }
+  }));
+
+  // ==================== FUNDRAISERS ====================
+  app.use('/api/fundraisers', createFundraiserRouter({
+    db,
+    mobileMoney,
+    phoneGivingFor: (organiser) => mobileMoney.available() && mayUseMobileMoney(organiser),
+    requireAuth,
+    getSessionUser,
+    idemp,
+    walletSensitiveLimiter,
+    consumeAndVerifySca,
+    checkOutflowLimits,
+    checkBalanceCap,
+    buildSnapshot,
+    newId,
+    sendMobileMoneyError,
   }));
 
   // ==================== MARKETPLACE & ESCROW ====================
@@ -4822,6 +4842,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
           return true;
         },
         clientIp: extractClientIp,
+        fundraisers: fundraiserAdmin(db),
       }),
     );
   }
@@ -4872,6 +4893,27 @@ export async function createServerApp(options: AppServerOptions = {}) {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
+  // A fundraiser's public page: the web app, with that fundraiser's title, story and photo in
+  // the HTML head so shared links show a proper preview. (On Vercel, vercel.json sends /f/* here.)
+  let devIndexHtml: ((url: string) => Promise<string>) | null = null;
+  app.get('/f/:id', asyncHandler(async (req, res, next) => {
+    const host = (req.get('host') || 'anbarrpay.com').split(',')[0].trim();
+    const proto = /^(localhost|127\.0\.0\.1)(:|$)/.test(host) ? 'http' : 'https';
+    // Link previews always name the real site, whatever Host header a request carries.
+    const origin = IS_PROD ? (process.env.PUBLIC_SITE_URL?.trim() || 'https://anbarrpay.com') : `${proto}://${host}`;
+    const template = devIndexHtml ? await devIndexHtml(req.originalUrl) : await loadIndexTemplate(`${proto}://${host}`);
+    if (!template) {
+      next();
+      return;
+    }
+    const fundraiser = await db.getFundraiserById(fundraiserIdFrom(req.params.id));
+    const found = Boolean(fundraiser && (fundraiser.status === 'active' || fundraiser.status === 'completed'));
+    res.status(found ? 200 : 404);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=60');
+    res.send(renderFundraiserHtml(template, fundraiser, origin));
+  }));
+
   if (options.attachVite !== false) {
     if (!IS_PROD) {
       const { createServer: createViteServer } = await import('vite');
@@ -4879,6 +4921,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         server: { middlewareMode: true, hmr: false, ws: false },
         appType: 'spa',
       });
+      devIndexHtml = (url) => vite.transformIndexHtml(url, fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf8'));
       app.use(vite.middlewares);
     } else {
       const distDir = path.resolve(process.cwd(), 'dist');

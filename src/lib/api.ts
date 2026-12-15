@@ -8,6 +8,7 @@ import type {
   FundraiserCategory,
   FundraiserContribution,
   FundraiserStatus,
+  FundraiserUpdate,
   GatewayCheckoutSession,
   IntegrationOverview,
   KycDocumentType,
@@ -582,17 +583,20 @@ export const api = {
     return request<{
       campaign: FundraiserCampaign;
       contributions: FundraiserContribution[];
+      updates: FundraiserUpdate[];
+      /** Whether visitors can give from an Orange Money or Afrimoney phone. */
+      mobileMoney: boolean;
     }>(`/api/fundraisers/${encodeURIComponent(id)}`);
   },
 
   createFundraiser(payload: {
     title: string;
-    beneficiaryName: string;
-    location: string;
+    beneficiaryName?: string;
+    location?: string;
     category: FundraiserCategory;
     goalAmount: number;
     story: string;
-    deadlineAt?: string;
+    endsAt?: string;
   }) {
     return request<{ campaign: FundraiserCampaign; snapshot: WorkspaceSnapshot }>(
       '/api/fundraisers',
@@ -603,15 +607,40 @@ export const api = {
   updateFundraiser(
     id: string,
     payload: {
-      status?: FundraiserStatus;
+      status?: Exclude<FundraiserStatus, 'taken_down'>;
       goalAmount?: number;
       title?: string;
       story?: string;
+      endsAt?: string | null;
     },
   ) {
     return request<{ campaign: FundraiserCampaign; snapshot: WorkspaceSnapshot }>(
       `/api/fundraisers/${encodeURIComponent(id)}`,
       { method: 'PATCH', body: JSON.stringify(payload) },
+    );
+  },
+
+  uploadFundraiserPhoto(id: string, photo: Blob) {
+    return request<{ campaign: FundraiserCampaign }>(`/api/fundraisers/${encodeURIComponent(id)}/photo`, {
+      method: 'PUT',
+      headers: { 'Content-Type': photo.type || 'image/jpeg' },
+      body: photo,
+    });
+  },
+
+  postFundraiserUpdate(id: string, body: string) {
+    return request<{ update: FundraiserUpdate }>(`/api/fundraisers/${encodeURIComponent(id)}/updates`, {
+      method: 'POST',
+      body: JSON.stringify({ body }),
+    });
+  },
+
+  /** Moves money the fundraiser holds into the organiser's own wallet. */
+  withdrawFromFundraiser(id: string, payload: { amount: number; scaToken: string; idempotencyKey: string }) {
+    const { idempotencyKey, ...body } = payload;
+    return request<{ transaction: LedgerTransaction; campaign: FundraiserCampaign; snapshot: WorkspaceSnapshot }>(
+      `/api/fundraisers/${encodeURIComponent(id)}/withdraw`,
+      { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify(body) },
     );
   },
 
@@ -635,6 +664,40 @@ export const api = {
       method: 'POST',
       headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
       body: JSON.stringify(body),
+    });
+  },
+
+  /** A gift from an Orange Money or Afrimoney phone: the answer is the code to dial. */
+  donateWithMobileMoney(
+    id: string,
+    payload: {
+      amount: number;
+      phone: string;
+      channel?: 'orange' | 'africell';
+      donorName?: string;
+      message?: string;
+      isAnonymous?: boolean;
+      idempotencyKey: string;
+    },
+  ) {
+    const { idempotencyKey, ...body } = payload;
+    return request<{ movement: MobileMoneyMovement }>(`/api/fundraisers/${encodeURIComponent(id)}/donate`, {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify(body),
+    });
+  },
+
+  getFundraiserDonation(id: string, movementId: string) {
+    return request<{ movement: MobileMoneyMovement }>(
+      `/api/fundraisers/${encodeURIComponent(id)}/donations/${encodeURIComponent(movementId)}`,
+    );
+  },
+
+  reportFundraiser(id: string, payload: { reason: string; details?: string }) {
+    return request<{ ok: true }>(`/api/fundraisers/${encodeURIComponent(id)}/report`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   },
 
@@ -1007,6 +1070,8 @@ export function txTypeLabel(type: TransactionType): string {
       return 'Bills & Top-Up';
     case 'fundraiser_contribution':
       return 'Fundraiser';
+    case 'fundraiser_payout':
+      return 'Fundraiser payout';
     case 'gateway_checkout':
       return 'Gateway Checkout';
   }

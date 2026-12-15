@@ -29,6 +29,11 @@ import {
   railMovements,
   railWebhookEvents,
   pinResetTokens,
+  fundraisers,
+  fundraiserDonations,
+  fundraiserPhotos,
+  fundraiserReports,
+  fundraiserUpdates,
   recipients,
   sandboxWebhookInbox,
   scaAuthorizations,
@@ -98,7 +103,9 @@ export interface StoredTransaction {
     | 'card_load'
     | 'card_unload'
     | 'bill_payment'
-    | 'gateway_checkout';
+    | 'gateway_checkout'
+    | 'fundraiser_contribution'
+    | 'fundraiser_payout';
   /** pending: a withdrawal sent to the rail and not yet confirmed; failed: it was reversed. */
   status: 'completed' | 'in_escrow' | 'refunded' | 'pending' | 'failed';
   amount: number;
@@ -302,7 +309,7 @@ export interface StoredCheckoutSession {
   payerNetwork?: string;
 }
 
-export type RailMovementKind = 'deposit' | 'withdrawal' | 'checkout_collection' | 'refund_payout';
+export type RailMovementKind = 'deposit' | 'withdrawal' | 'checkout_collection' | 'refund_payout' | 'fundraiser_donation';
 export type RailMovementStatus = 'pending' | 'processing' | 'completed' | 'failed';
 
 /** Money between Anbarr Pay and a mobile-money phone (see server/mobileMoney.ts). */
@@ -325,6 +332,66 @@ export interface StoredRailMovement {
   failureReason?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export type FundraiserStatus = 'active' | 'paused' | 'completed' | 'taken_down';
+
+/** A fundraiser. Donations are held in `balance` until the organiser withdraws them. */
+export interface StoredFundraiser {
+  id: string;
+  organiserId: string;
+  organiserName: string;
+  organiserHandle: string;
+  title: string;
+  story: string;
+  beneficiaryName: string;
+  location: string;
+  category: string;
+  goalAmount: number;
+  raisedAmount: number;
+  balance: number;
+  withdrawnAmount: number;
+  donationCount: number;
+  photoVersion: number;
+  endsAt?: string;
+  status: FundraiserStatus;
+  takedownReason?: string;
+  reportCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StoredFundraiserDonation {
+  id: string;
+  fundraiserId: string;
+  donorUserId?: string;
+  donorName: string;
+  donorHandle?: string;
+  isAnonymous: boolean;
+  message?: string;
+  amount: number;
+  channel: 'anbarr' | 'orange' | 'africell';
+  /** pending: waiting for the phone to approve (mobile money). */
+  status: 'pending' | 'completed' | 'failed';
+  railMovementId?: string;
+  transactionId?: string;
+  createdAt: string;
+}
+
+export interface StoredFundraiserUpdate {
+  id: string;
+  fundraiserId: string;
+  body: string;
+  createdAt: string;
+}
+
+export interface StoredFundraiserReport {
+  id: string;
+  fundraiserId: string;
+  reason: string;
+  details: string;
+  status: 'open' | 'closed';
+  createdAt: string;
 }
 
 export interface StoredSecurityEvent {
@@ -580,6 +647,282 @@ export class AnbarrDatabase {
         .where(and(eq(railWebhookEvents.provider, provider), eq(railWebhookEvents.eventId, eventId)));
     } catch (err) {
       this.wrapDbError('releaseRailWebhookEvent', err);
+    }
+  }
+
+  // ---------------- fundraisers ----------------
+
+  private mapFundraiserRow(row: typeof fundraisers.$inferSelect): StoredFundraiser {
+    return {
+      id: row.id,
+      organiserId: row.organiserId,
+      organiserName: row.organiserName,
+      organiserHandle: row.organiserHandle,
+      title: row.title,
+      story: row.story,
+      beneficiaryName: row.beneficiaryName,
+      location: row.location,
+      category: row.category,
+      goalAmount: fromMinor(Number(row.goalMinor)),
+      raisedAmount: fromMinor(Number(row.raisedMinor)),
+      balance: fromMinor(Number(row.balanceMinor)),
+      withdrawnAmount: fromMinor(Number(row.withdrawnMinor)),
+      donationCount: Number(row.donationCount),
+      photoVersion: Number(row.photoVersion),
+      endsAt: row.endsAt ?? undefined,
+      status: row.status as FundraiserStatus,
+      takedownReason: row.takedownReason ?? undefined,
+      reportCount: Number(row.reportCount),
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    };
+  }
+
+  private fundraiserValues(f: StoredFundraiser) {
+    return {
+      organiserName: f.organiserName,
+      organiserHandle: f.organiserHandle,
+      title: f.title,
+      story: f.story,
+      beneficiaryName: f.beneficiaryName,
+      location: f.location,
+      category: f.category,
+      goalMinor: toMinor(f.goalAmount),
+      raisedMinor: toMinor(f.raisedAmount),
+      balanceMinor: toMinor(f.balance),
+      withdrawnMinor: toMinor(f.withdrawnAmount),
+      donationCount: f.donationCount,
+      photoVersion: f.photoVersion,
+      endsAt: f.endsAt ?? null,
+      status: f.status,
+      takedownReason: f.takedownReason ?? null,
+      reportCount: f.reportCount,
+      updatedAt: f.updatedAt,
+    };
+  }
+
+  public async insertFundraiser(f: StoredFundraiser): Promise<void> {
+    try {
+      await this.conn.insert(fundraisers).values({
+        id: f.id,
+        organiserId: f.organiserId,
+        createdAt: f.createdAt,
+        ...this.fundraiserValues(f),
+      });
+    } catch (err) {
+      this.wrapDbError('insertFundraiser', err);
+    }
+  }
+
+  public async updateFundraiser(f: StoredFundraiser): Promise<void> {
+    try {
+      await this.conn.update(fundraisers).set(this.fundraiserValues(f)).where(eq(fundraisers.id, f.id));
+    } catch (err) {
+      this.wrapDbError('updateFundraiser', err);
+    }
+  }
+
+  public async getFundraiserById(id: string, opts: { forUpdate?: boolean } = {}): Promise<StoredFundraiser | null> {
+    try {
+      const base = this.conn.select().from(fundraisers).where(eq(fundraisers.id, id));
+      const rows = opts.forUpdate && this.txStorage.getStore() ? await base.for('update') : await base;
+      return rows[0] ? this.mapFundraiserRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getFundraiserById', err);
+    }
+  }
+
+  /** Newest first. `status` filters; `organiserId` lists one person's fundraisers. */
+  public async listFundraisers(opts: { status?: FundraiserStatus; organiserId?: string; limit?: number } = {}): Promise<StoredFundraiser[]> {
+    try {
+      const conditions = [
+        opts.status ? eq(fundraisers.status, opts.status) : undefined,
+        opts.organiserId ? eq(fundraisers.organiserId, opts.organiserId) : undefined,
+      ].filter((c) => c !== undefined);
+      const rows = await this.conn
+        .select()
+        .from(fundraisers)
+        .where(conditions.length ? and(...conditions) : undefined)
+        .orderBy(desc(fundraisers.createdAt))
+        .limit(Math.min(200, opts.limit ?? 50));
+      return rows.map((r) => this.mapFundraiserRow(r));
+    } catch (err) {
+      this.wrapDbError('listFundraisers', err);
+    }
+  }
+
+  private mapDonationRow(row: typeof fundraiserDonations.$inferSelect): StoredFundraiserDonation {
+    return {
+      id: row.id,
+      fundraiserId: row.fundraiserId,
+      donorUserId: row.donorUserId ?? undefined,
+      donorName: row.donorName,
+      donorHandle: row.donorHandle ?? undefined,
+      isAnonymous: row.isAnonymous,
+      message: row.message ?? undefined,
+      amount: fromMinor(Number(row.amountMinor)),
+      channel: row.channel as StoredFundraiserDonation['channel'],
+      status: row.status as StoredFundraiserDonation['status'],
+      railMovementId: row.railMovementId ?? undefined,
+      transactionId: row.transactionId ?? undefined,
+      createdAt: row.createdAt,
+    };
+  }
+
+  public async insertFundraiserDonation(d: StoredFundraiserDonation): Promise<void> {
+    try {
+      await this.conn.insert(fundraiserDonations).values({
+        id: d.id,
+        fundraiserId: d.fundraiserId,
+        donorUserId: d.donorUserId ?? null,
+        donorName: d.donorName,
+        donorHandle: d.donorHandle ?? null,
+        isAnonymous: d.isAnonymous,
+        message: d.message ?? null,
+        amountMinor: toMinor(d.amount),
+        channel: d.channel,
+        status: d.status,
+        railMovementId: d.railMovementId ?? null,
+        transactionId: d.transactionId ?? null,
+        createdAt: d.createdAt,
+      });
+    } catch (err) {
+      this.wrapDbError('insertFundraiserDonation', err);
+    }
+  }
+
+  public async updateFundraiserDonation(d: StoredFundraiserDonation): Promise<void> {
+    try {
+      await this.conn
+        .update(fundraiserDonations)
+        .set({ status: d.status, transactionId: d.transactionId ?? null })
+        .where(eq(fundraiserDonations.id, d.id));
+    } catch (err) {
+      this.wrapDbError('updateFundraiserDonation', err);
+    }
+  }
+
+  public async getFundraiserDonationByMovement(railMovementId: string): Promise<StoredFundraiserDonation | null> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(fundraiserDonations)
+        .where(eq(fundraiserDonations.railMovementId, railMovementId));
+      return rows[0] ? this.mapDonationRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getFundraiserDonationByMovement', err);
+    }
+  }
+
+  /** Completed donations, newest first. */
+  public async listFundraiserDonations(fundraiserId: string, limit = 20): Promise<StoredFundraiserDonation[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(fundraiserDonations)
+        .where(and(eq(fundraiserDonations.fundraiserId, fundraiserId), eq(fundraiserDonations.status, 'completed')))
+        .orderBy(desc(fundraiserDonations.createdAt))
+        .limit(Math.min(100, limit));
+      return rows.map((r) => this.mapDonationRow(r));
+    } catch (err) {
+      this.wrapDbError('listFundraiserDonations', err);
+    }
+  }
+
+  public async insertFundraiserUpdate(u: StoredFundraiserUpdate): Promise<void> {
+    try {
+      await this.conn.insert(fundraiserUpdates).values(u);
+    } catch (err) {
+      this.wrapDbError('insertFundraiserUpdate', err);
+    }
+  }
+
+  public async listFundraiserUpdates(fundraiserId: string, limit = 20): Promise<StoredFundraiserUpdate[]> {
+    try {
+      return await this.conn
+        .select()
+        .from(fundraiserUpdates)
+        .where(eq(fundraiserUpdates.fundraiserId, fundraiserId))
+        .orderBy(desc(fundraiserUpdates.createdAt))
+        .limit(Math.min(100, limit));
+    } catch (err) {
+      this.wrapDbError('listFundraiserUpdates', err);
+    }
+  }
+
+  public async insertFundraiserReport(r: StoredFundraiserReport): Promise<void> {
+    try {
+      await this.conn.insert(fundraiserReports).values(r);
+    } catch (err) {
+      this.wrapDbError('insertFundraiserReport', err);
+    }
+  }
+
+  public async listFundraiserReports(fundraiserId?: string, limit = 50): Promise<StoredFundraiserReport[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(fundraiserReports)
+        .where(fundraiserId ? eq(fundraiserReports.fundraiserId, fundraiserId) : undefined)
+        .orderBy(desc(fundraiserReports.createdAt))
+        .limit(Math.min(200, limit));
+      return rows.map((r) => ({ ...r, status: r.status as StoredFundraiserReport['status'] }));
+    } catch (err) {
+      this.wrapDbError('listFundraiserReports', err);
+    }
+  }
+
+  public async closeFundraiserReports(fundraiserId: string): Promise<void> {
+    try {
+      await this.conn
+        .update(fundraiserReports)
+        .set({ status: 'closed' })
+        .where(eq(fundraiserReports.fundraiserId, fundraiserId));
+    } catch (err) {
+      this.wrapDbError('closeFundraiserReports', err);
+    }
+  }
+
+  public async saveFundraiserPhoto(fundraiserId: string, mime: string, dataBase64: string): Promise<void> {
+    try {
+      const updatedAt = new Date().toISOString();
+      await this.conn
+        .insert(fundraiserPhotos)
+        .values({ fundraiserId, mime, dataBase64, updatedAt })
+        .onConflictDoUpdate({ target: fundraiserPhotos.fundraiserId, set: { mime, dataBase64, updatedAt } });
+    } catch (err) {
+      this.wrapDbError('saveFundraiserPhoto', err);
+    }
+  }
+
+  public async getFundraiserPhoto(fundraiserId: string): Promise<{ mime: string; dataBase64: string } | null> {
+    try {
+      const rows = await this.conn
+        .select({ mime: fundraiserPhotos.mime, dataBase64: fundraiserPhotos.dataBase64 })
+        .from(fundraiserPhotos)
+        .where(eq(fundraiserPhotos.fundraiserId, fundraiserId));
+      return rows[0] ?? null;
+    } catch (err) {
+      this.wrapDbError('getFundraiserPhoto', err);
+    }
+  }
+
+  /** What one person moved from their fundraisers into their wallet since `sinceIso`. */
+  public async getFundraiserPayoutsSince(userId: string, sinceIso: string): Promise<number> {
+    try {
+      const rows = await this.conn
+        .select({ total: sql<string>`COALESCE(SUM(${transactions.amountMinor}), 0)` })
+        .from(transactions)
+        .where(
+          and(
+            eq(transactions.userId, userId),
+            eq(transactions.type, 'fundraiser_payout'),
+            gte(transactions.createdAt, sinceIso),
+          ),
+        );
+      return fromMinor(Number(rows[0]?.total ?? 0));
+    } catch (err) {
+      this.wrapDbError('getFundraiserPayoutsSince', err);
     }
   }
 

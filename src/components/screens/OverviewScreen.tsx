@@ -66,6 +66,7 @@ function txIconName(tx: LedgerTransaction): string {
     case 'bill_payment':
       return 'bolt';
     case 'fundraiser_contribution':
+    case 'fundraiser_payout':
       return 'volunteer_activism';
     case 'card_load':
     case 'card_unload':

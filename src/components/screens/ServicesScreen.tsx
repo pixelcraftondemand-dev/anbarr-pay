@@ -6,10 +6,6 @@ import { SecurityChallengeContext, SecurityChallengeModal } from '../SecurityCha
 import type { WalletModalType } from '../modals/WalletActionModal';
 import { api, formatShortDate, formatSLE } from '../../lib/api';
 import {
-  FundraiserCampaign,
-  FundraiserCategory,
-  FundraiserContribution,
-  FundraiserStatus,
   GatewayCheckoutSession,
   LedgerTransaction,
   LinkedBankAccount,
@@ -25,6 +21,9 @@ import {
   WorkspaceSnapshot,
 } from '../../types';
 
+const FundraisersHome = lazy(() =>
+  import('../fundraisers/FundraisersHome').then((m) => ({ default: m.FundraisersHome })),
+);
 const WalletActionModal = lazy(() =>
   import('../modals/WalletActionModal').then((m) => ({ default: m.WalletActionModal })),
 );
@@ -39,6 +38,9 @@ interface ServicesScreenProps {
   snapshot: WorkspaceSnapshot | null;
   pendingPayCode: string | null;
   onClearPayCode: () => void;
+  /** A fundraiser to open (the person followed its link and signed in to give). */
+  pendingFundraiserId?: string | null;
+  onClearFundraiser?: () => void;
   onAuthSuccess: (snapshot: WorkspaceSnapshot) => void;
   onSnapshotUpdate: (snapshot: WorkspaceSnapshot, toast?: string) => void;
   onNavigate: (screen: ScreenId) => void;
@@ -46,14 +48,6 @@ interface ServicesScreenProps {
 }
 
 type ServiceTab = 'bills' | 'fundraisers' | 'banking' | 'links' | 'escrow' | 'gateway';
-
-const FUNDRAISER_CATEGORIES: FundraiserCategory[] = [
-  'Medical',
-  'Education',
-  'Emergency',
-  'Community',
-  'Business',
-];
 
 const TOPUP_CARRIERS: Array<{ id: MobileTopUpCarrier; label: string; hint: string }> = [
   { id: 'Orange', label: 'Orange', hint: 'Airtime & Data' },
@@ -67,12 +61,16 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
   snapshot,
   pendingPayCode,
   onClearPayCode,
+  pendingFundraiserId = null,
+  onClearFundraiser,
   onAuthSuccess,
   onSnapshotUpdate,
   onNavigate,
   onSelectTransaction,
 }) => {
-  const [tab, setTab] = useState<ServiceTab>(pendingPayCode ? 'links' : 'bills');
+  const [tab, setTab] = useState<ServiceTab>(
+    pendingPayCode ? 'links' : pendingFundraiserId && FEATURES.fundraisers ? 'fundraisers' : 'bills',
+  );
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [walletModal, setWalletModal] = useState<WalletModalType>(null);
   const [walletInitialChannel, setWalletInitialChannel] = useState<PaymentChannel | undefined>(undefined);
@@ -91,32 +89,6 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
   const [pendingVerifyBank, setPendingVerifyBank] = useState<LinkedBankAccount | null>(null);
   const [confirmUnlinkId, setConfirmUnlinkId] = useState<string | null>(null);
   const [bankActionId, setBankActionId] = useState<string | null>(null);
-
-  // Community Fundraisers (GoFundMe-style)
-  const [fundraisers, setFundraisers] = useState<FundraiserCampaign[]>([]);
-  const [myFundraisers, setMyFundraisers] = useState<FundraiserCampaign[]>([]);
-  const [loadingFundraisers, setLoadingFundraisers] = useState(false);
-  const [fundraiserCategoryFilter, setFundraiserCategoryFilter] = useState<'All' | FundraiserCategory>('All');
-  const [fundraiserError, setFundraiserError] = useState<string | null>(null);
-  const [showCreateFundraiser, setShowCreateFundraiser] = useState(false);
-  const [fndTitle, setFndTitle] = useState('');
-  const [fndBeneficiary, setFndBeneficiary] = useState(snapshot?.user.name || '');
-  const [fndLocation, setFndLocation] = useState('Freetown, Sierra Leone');
-  const [fndCategory, setFndCategory] = useState<FundraiserCategory>('Medical');
-  const [fndGoal, setFndGoal] = useState('5000');
-  const [fndDeadline, setFndDeadline] = useState('');
-  const [fndStory, setFndStory] = useState('');
-  const [creatingFundraiser, setCreatingFundraiser] = useState(false);
-  const [busyFundraiserId, setBusyFundraiserId] = useState<string | null>(null);
-
-  const [activeFundraiser, setActiveFundraiser] = useState<FundraiserCampaign | null>(null);
-  const [activeContributions, setActiveContributions] = useState<FundraiserContribution[]>([]);
-  const [loadingContributions, setLoadingContributions] = useState(false);
-  const [contributeAmount, setContributeAmount] = useState('50');
-  const [contributeMessage, setContributeMessage] = useState('');
-  const [contributeAnonymous, setContributeAnonymous] = useState(false);
-  const [contributeError, setContributeError] = useState<string | null>(null);
-  const [contributing, setContributing] = useState(false);
 
   // Pay by Code
   const [codeInput, setCodeInput] = useState('');
@@ -192,30 +164,11 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
     }
   }, [snapshot]);
 
-  const loadFundraisers = useCallback(async () => {
-    setLoadingFundraisers(true);
-    try {
-      const res = await api.listFundraisers();
-      setFundraisers(res.campaigns);
-      setMyFundraisers(res.myCampaigns);
-    } catch {
-      // keep existing state
-    } finally {
-      setLoadingFundraisers(false);
-    }
-  }, []);
-
   useEffect(() => {
     if (snapshot && tab === 'gateway') {
       void loadGatewayOverview();
     }
   }, [snapshot, tab, loadGatewayOverview]);
-
-  useEffect(() => {
-    if (tab === 'fundraisers' && FEATURES.fundraisers) {
-      void loadFundraisers();
-    }
-  }, [tab, loadFundraisers]);
 
   const lookupPayCode = useCallback(async (code: string) => {
     const clean = code.trim().toUpperCase();
@@ -274,150 +227,6 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
     } finally {
       setBuyingTopup(false);
     }
-  };
-
-  const openFundraiserDetail = async (campaign: FundraiserCampaign) => {
-    setActiveFundraiser(campaign);
-    setContributeError(null);
-    setContributeAmount('50');
-    setContributeMessage('');
-    setContributeAnonymous(false);
-    setActiveContributions([]);
-    setLoadingContributions(true);
-    try {
-      const res = await api.getFundraiser(campaign.id);
-      setActiveFundraiser(res.campaign);
-      setActiveContributions(res.contributions);
-    } catch {
-      // show campaign summary even if detail refresh fails
-    } finally {
-      setLoadingContributions(false);
-    }
-  };
-
-  const handleCreateFundraiser = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!snapshot) {
-      setShowAuthModal(true);
-      return;
-    }
-    setFundraiserError(null);
-    const goalNum = Number(fndGoal);
-    if (!Number.isFinite(goalNum) || goalNum < 10) {
-      setFundraiserError('Set a fundraising goal of at least SLE 10.00.');
-      return;
-    }
-    setCreatingFundraiser(true);
-    try {
-      const res = await api.createFundraiser({
-        title: fndTitle.trim(),
-        beneficiaryName: fndBeneficiary.trim(),
-        location: fndLocation.trim(),
-        category: fndCategory,
-        goalAmount: goalNum,
-        story: fndStory.trim(),
-        deadlineAt: fndDeadline.trim() || undefined,
-      });
-      setShowCreateFundraiser(false);
-      setFndTitle('');
-      setFndStory('');
-      setFndDeadline('');
-      await loadFundraisers();
-      onSnapshotUpdate(res.snapshot, `Launched "${res.campaign.title}"`);
-    } catch (err) {
-      setFundraiserError(err instanceof Error ? err.message : 'Unable to launch fundraiser.');
-    } finally {
-      setCreatingFundraiser(false);
-    }
-  };
-
-  const handleUpdateFundraiserStatus = async (
-    campaign: FundraiserCampaign,
-    nextStatus: FundraiserStatus,
-  ) => {
-    if (!snapshot) return;
-    setFundraiserError(null);
-    setBusyFundraiserId(campaign.id);
-    try {
-      const res = await api.updateFundraiser(campaign.id, { status: nextStatus });
-      if (activeFundraiser?.id === campaign.id) {
-        setActiveFundraiser(res.campaign);
-      }
-      await loadFundraisers();
-      const statusVerb =
-        nextStatus === 'paused'
-          ? 'Paused'
-          : nextStatus === 'completed'
-            ? 'Completed'
-            : 'Reopened';
-      onSnapshotUpdate(res.snapshot, `${statusVerb} "${res.campaign.title}"`);
-    } catch (err) {
-      setFundraiserError(err instanceof Error ? err.message : 'Unable to update fundraiser.');
-    } finally {
-      setBusyFundraiserId(null);
-    }
-  };
-
-  const handleConfirmContribute = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!activeFundraiser) return;
-    if (!snapshot) {
-      setActiveFundraiser(null);
-      setShowAuthModal(true);
-      return;
-    }
-    setContributeError(null);
-    const num = Number(contributeAmount);
-    if (!Number.isFinite(num) || num <= 0) {
-      setContributeError('Enter a valid contribution amount greater than zero.');
-      return;
-    }
-    if (num > snapshot.user.balance) {
-      setContributeError(
-        `Amount exceeds available wallet balance (${formatSLE(snapshot.user.balance)}).`,
-      );
-      return;
-    }
-
-    const targetCampaign = activeFundraiser;
-    const messageToSend = contributeMessage.trim();
-    const anonFlag = contributeAnonymous;
-
-    setScaContext({
-      mode: 'action-sca',
-      identifier: snapshot.user.handle,
-      displayName: snapshot.user.name,
-      biometricsEnrolled: snapshot.user.biometricsEnabled,
-      action: 'transfer',
-      target: targetCampaign.id.toLowerCase(),
-      amount: num,
-      title: `Contribute ${formatSLE(num)}`,
-      subtitle: `Support "${targetCampaign.title}"`,
-      onAuthorized: async (scaToken) => {
-        setContributing(true);
-        try {
-          const res = await api.contributeToFundraiser(targetCampaign.id, {
-            amount: num,
-            message: messageToSend || undefined,
-            isAnonymous: anonFlag,
-            scaToken,
-          });
-          setActiveFundraiser(null);
-          setContributeMessage('');
-          await loadFundraisers();
-          onSnapshotUpdate(
-            res.snapshot,
-            `Contributed ${formatSLE(num)} to ${targetCampaign.title}`,
-          );
-          onSelectTransaction(res.transaction);
-          onNavigate('receipt');
-        } catch (err) {
-          setContributeError(err instanceof Error ? err.message : 'Contribution failed.');
-        } finally {
-          setContributing(false);
-        }
-      },
-    });
   };
 
   const handleSetPrimaryBank = async (bank: LinkedBankAccount) => {
@@ -1299,7 +1108,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
         </div>
       )}
 
-      {/* TAB: GoFundMe-Style Community Fundraisers */}
+      {/* TAB: Fundraisers */}
       {tab === 'fundraisers' && !FEATURES.fundraisers && (
         <ComingSoon title="Fundraisers" icon="volunteer_activism">
           Raise money for medical care, school fees or a community project, and receive it in your wallet.
@@ -1307,426 +1116,16 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
       )}
 
       {tab === 'fundraisers' && FEATURES.fundraisers && (
-        <div className="space-y-5">
-          {fundraiserError && (
-            <div className="p-3.5 rounded-2xl bg-danger-soft border border-danger/25 text-danger text-xs font-medium">
-              {fundraiserError}
-            </div>
-          )}
-
-          {/* Hero Banner */}
-          <section className="rounded-3xl bg-hero text-on-hero p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="space-y-1.5 max-w-xl">
-              <div className="text-sm font-semibold text-white/85">
-                Crowdfunding · Direct to Organizer Wallets
-              </div>
-              <h2 className="font-display text-xl sm:text-2xl font-bold tracking-tight">
-                Community Fundraisers
-              </h2>
-              <p className="text-xs sm:text-sm text-white/80">
-                Start a campaign for medical care, tuition, emergencies, or community projects and receive contributions straight into your Anbarr Pay wallet.
-              </p>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => {
-                if (!snapshot) {
-                  setShowAuthModal(true);
-                } else {
-                  setShowCreateFundraiser((prev) => !prev);
-                }
-              }}
-              className="min-h-[44px] px-5 rounded-full bg-coral text-on-coral hover:brightness-105 text-sm font-bold cursor-pointer whitespace-nowrap shrink-0"
-            >
-              {showCreateFundraiser ? 'Hide Campaign Form' : 'Start a Fundraiser'}
-            </button>
-          </section>
-
-          {/* Create Fundraiser Form */}
-          {showCreateFundraiser && snapshot && (
-            <section className="bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-4">
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <h3 className="font-display text-base font-bold text-ink">
-                    Launch a Fundraiser
-                  </h3>
-                  <p className="text-xs text-ink-muted mt-0.5">
-                    Every contribution updates your progress bar in real time and settles directly into your wallet.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setShowCreateFundraiser(false)}
-                  className="text-xs font-semibold text-ink-muted hover:text-ink cursor-pointer"
-                >
-                  Cancel
-                </button>
-              </div>
-
-              <form onSubmit={handleCreateFundraiser} className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                <div className="sm:col-span-2">
-                  <label htmlFor="fnd-title" className="block text-xs font-semibold text-ink mb-1">
-                    Campaign Title
-                  </label>
-                  <input
-                    id="fnd-title"
-                    type="text"
-                    required
-                    value={fndTitle}
-                    onChange={(e) => setFndTitle(e.target.value)}
-                    placeholder="e.g. Support Musu's Medical Recovery & Clinic Bills"
-                    className="w-full h-11 px-3 rounded-xl border border-border bg-surface text-sm text-ink focus:outline-none focus:border-primary"
-                  />
-                </div>
-
-                <div>
-                  <label htmlFor="fnd-beneficiary" className="block text-xs font-semibold text-ink mb-1">
-                    Beneficiary Name
-                  </label>
-                  <input
-                    id="fnd-beneficiary"
-                    type="text"
-                    required
-                    value={fndBeneficiary}
-                    onChange={(e) => setFndBeneficiary(e.target.value)}
-                    placeholder="Who will benefit from these funds?"
-                    className="w-full h-11 px-3 rounded-xl border border-border bg-surface text-sm text-ink focus:outline-none focus:border-primary"
-                  />
-                </div>
-
-                <div>
-                  <label htmlFor="fnd-location" className="block text-xs font-semibold text-ink mb-1">
-                    City or Community
-                  </label>
-                  <input
-                    id="fnd-location"
-                    type="text"
-                    required
-                    value={fndLocation}
-                    onChange={(e) => setFndLocation(e.target.value)}
-                    placeholder="e.g. Bo, Kenema, or Freetown"
-                    className="w-full h-11 px-3 rounded-xl border border-border bg-surface text-sm text-ink focus:outline-none focus:border-primary"
-                  />
-                </div>
-
-                <div>
-                  <label htmlFor="fnd-category" className="block text-xs font-semibold text-ink mb-1">
-                    Category
-                  </label>
-                  <select
-                    id="fnd-category"
-                    value={fndCategory}
-                    onChange={(e) => setFndCategory(e.target.value as FundraiserCategory)}
-                    className="w-full h-11 px-3 rounded-xl border border-border bg-surface text-sm text-ink focus:outline-none focus:border-primary"
-                  >
-                    {FUNDRAISER_CATEGORIES.map((cat) => (
-                      <option key={cat} value={cat}>
-                        {cat}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label htmlFor="fnd-goal" className="block text-xs font-semibold text-ink mb-1">
-                    Fundraising Goal (SLE)
-                  </label>
-                  <input
-                    id="fnd-goal"
-                    type="number"
-                    step="0.01"
-                    min="10"
-                    required
-                    value={fndGoal}
-                    onChange={(e) => setFndGoal(e.target.value)}
-                    className="w-full h-11 px-3 rounded-xl border border-border bg-surface font-mono text-sm font-semibold text-ink tabular-nums focus:outline-none focus:border-primary"
-                  />
-                </div>
-
-                <div className="sm:col-span-2">
-                  <label htmlFor="fnd-deadline" className="block text-xs font-semibold text-ink mb-1">
-                    Target End Date (Optional)
-                  </label>
-                  <input
-                    id="fnd-deadline"
-                    type="date"
-                    value={fndDeadline}
-                    onChange={(e) => setFndDeadline(e.target.value)}
-                    className="w-full sm:w-64 h-11 px-3 rounded-xl border border-border bg-surface text-sm text-ink focus:outline-none focus:border-primary"
-                  />
-                </div>
-
-                <div className="sm:col-span-2">
-                  <label htmlFor="fnd-story" className="block text-xs font-semibold text-ink mb-1">
-                    Campaign Story
-                  </label>
-                  <textarea
-                    id="fnd-story"
-                    rows={3}
-                    required
-                    value={fndStory}
-                    onChange={(e) => setFndStory(e.target.value)}
-                    placeholder="Explain what happened, who you are raising money for, and how contributions will be spent."
-                    className="w-full p-3 rounded-xl border border-border bg-surface text-sm text-ink focus:outline-none focus:border-primary"
-                  />
-                </div>
-
-                <div className="sm:col-span-2 flex justify-end">
-                  <button
-                    type="submit"
-                    disabled={creatingFundraiser}
-                    className="min-h-[44px] px-6 rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold cursor-pointer"
-                  >
-                    {creatingFundraiser ? 'Launching...' : 'Launch Fundraiser'}
-                  </button>
-                </div>
-              </form>
-            </section>
-          )}
-
-          {/* Organizer's Own Campaigns */}
-          {snapshot && myFundraisers.length > 0 && (
-            <section className="bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div>
-                  <h3 className="font-display text-base font-bold text-ink">
-                    Your Fundraisers
-                  </h3>
-                  <p className="text-xs text-ink-muted">
-                    Contributions land directly in your Anbarr Pay balance so you can spend or withdraw anytime.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setWalletInitialChannel('orange');
-                    setWalletModal('withdraw');
-                  }}
-                  className="min-h-[40px] px-4 rounded-xl border border-border hover:bg-surface-muted text-xs font-semibold text-ink cursor-pointer self-start sm:self-auto whitespace-nowrap"
-                >
-                  Withdraw Funds
-                </button>
-              </div>
-
-              <div className="divide-y divide-border">
-                {myFundraisers.map((camp) => {
-                  const pct = camp.goalAmount > 0
-                    ? Math.min(100, Math.round((camp.raisedAmount / camp.goalAmount) * 100))
-                    : 0;
-                  const busy = busyFundraiserId === camp.id;
-                  return (
-                    <div
-                      key={camp.id}
-                      className="py-4 first:pt-1 last:pb-1 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
-                    >
-                      <div className="space-y-1.5 min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                          <span className="text-sm font-bold text-ink">{camp.title}</span>
-                          <span
-                            className={`text-xs font-semibold ${
-                              camp.status === 'active'
-                                ? 'text-success'
-                                : camp.status === 'completed'
-                                  ? 'text-primary'
-                                  : 'text-warning'
-                            }`}
-                          >
-                            ·{' '}
-                            {camp.status === 'active'
-                              ? 'Active'
-                              : camp.status === 'completed'
-                                ? 'Completed'
-                                : 'Paused'}
-                          </span>
-                        </div>
-                        <div className="text-xs text-ink-muted font-mono tabular-nums">
-                          {formatSLE(camp.raisedAmount)} raised of {formatSLE(camp.goalAmount)} ({pct}%)
-                          {' · '}
-                          {camp.contributorCount} {camp.contributorCount === 1 ? 'supporter' : 'supporters'}
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => void openFundraiserDetail(camp)}
-                          className="min-h-[40px] px-3.5 rounded-xl border border-border hover:bg-surface-muted text-xs font-semibold text-ink cursor-pointer whitespace-nowrap"
-                        >
-                          View Story
-                        </button>
-                        {camp.status !== 'paused' && camp.status !== 'completed' && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => void handleUpdateFundraiserStatus(camp, 'paused')}
-                            className="min-h-[40px] px-3.5 rounded-xl border border-border hover:bg-surface-muted disabled:opacity-50 text-xs font-semibold text-ink cursor-pointer whitespace-nowrap"
-                          >
-                            {busy ? 'Saving...' : 'Pause'}
-                          </button>
-                        )}
-                        {camp.status === 'paused' && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => void handleUpdateFundraiserStatus(camp, 'active')}
-                            className="min-h-[40px] px-3.5 rounded-xl bg-primary hover:bg-primary-hover disabled:opacity-50 text-on-primary text-xs font-semibold cursor-pointer whitespace-nowrap"
-                          >
-                            {busy ? 'Saving...' : 'Resume'}
-                          </button>
-                        )}
-                        {camp.status !== 'completed' && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => void handleUpdateFundraiserStatus(camp, 'completed')}
-                            className="min-h-[40px] px-3.5 rounded-xl border border-border hover:bg-surface-muted disabled:opacity-50 text-xs font-semibold text-ink cursor-pointer whitespace-nowrap"
-                          >
-                            Mark Complete
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-          )}
-
-          {/* Discover Community Fundraisers */}
-          <section className="space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h3 className="font-display text-base font-bold text-ink">
-                  Discover Fundraisers
-                </h3>
-                <p className="text-xs text-ink-muted">
-                  Back medical, education, emergency, and local community goals across Sierra Leone
-                </p>
-              </div>
-
-              <div className="flex items-center gap-1 p-1 bg-surface-muted rounded-xl overflow-x-auto max-w-full">
-                {(['All', ...FUNDRAISER_CATEGORIES] as const).map((cat) => (
-                  <button
-                    key={cat}
-                    type="button"
-                    onClick={() => setFundraiserCategoryFilter(cat)}
-                    className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-                      fundraiserCategoryFilter === cat
-                        ? 'bg-surface-card text-ink shadow-xs'
-                        : 'text-ink-muted hover:text-ink'
-                    }`}
-                  >
-                    {cat}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {(() => {
-              const visible = fundraisers.filter(
-                (c) =>
-                  c.status !== 'paused' &&
-                  (fundraiserCategoryFilter === 'All' || c.category === fundraiserCategoryFilter),
-              );
-              if (loadingFundraisers && fundraisers.length === 0) {
-                return (
-                  <div className="bg-surface-card border border-border rounded-3xl p-8 text-center text-xs text-ink-muted">
-                    Loading community fundraisers...
-                  </div>
-                );
-              }
-              if (visible.length === 0) {
-                return (
-                  <div className="bg-surface-card border border-border rounded-3xl p-8 text-center text-xs text-ink-muted">
-                    No active fundraisers match this category yet.
-                  </div>
-                );
-              }
-              return (
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                  {visible.map((camp) => {
-                    const isOwn = snapshot?.user.id === camp.creatorId;
-                    const pct = camp.goalAmount > 0
-                      ? Math.min(100, Math.round((camp.raisedAmount / camp.goalAmount) * 100))
-                      : 0;
-                    return (
-                      <article
-                        key={camp.id}
-                        className="bg-surface-card border border-border rounded-3xl p-5 flex flex-col justify-between gap-4"
-                      >
-                        <div className="space-y-3">
-                          <div className="flex items-center justify-between gap-2 text-xs text-ink-muted">
-                            <span className="font-semibold text-primary">
-                              {camp.category} · {camp.location}
-                            </span>
-                            {camp.status === 'completed' && (
-                              <span className="font-semibold text-success">Completed</span>
-                            )}
-                          </div>
-
-                          <div>
-                            <h4 className="font-display text-base font-bold text-ink leading-snug">
-                              {camp.title}
-                            </h4>
-                            <div className="text-xs text-ink-muted mt-1">
-                              By {camp.creatorName} · For {camp.beneficiaryName}
-                            </div>
-                          </div>
-
-                          <p className="text-xs text-ink-muted leading-relaxed line-clamp-3">
-                            {camp.story}
-                          </p>
-                        </div>
-
-                        <div className="space-y-3 pt-3 border-t border-border">
-                          <div className="space-y-1.5">
-                            <div className="w-full h-2 rounded-full bg-surface-muted overflow-hidden">
-                              <div
-                                className="h-full rounded-full bg-primary transition-all"
-                                style={{ width: `${pct}%` }}
-                              />
-                            </div>
-                            <div className="flex items-baseline justify-between gap-2 text-xs">
-                              <div className="font-mono tabular-nums">
-                                <strong className="text-ink font-bold">
-                                  {formatSLE(camp.raisedAmount)}
-                                </strong>{' '}
-                                <span className="text-ink-muted">
-                                  of {formatSLE(camp.goalAmount)}
-                                </span>
-                              </div>
-                              <span className="text-ink-subtle font-mono tabular-nums">
-                                {camp.contributorCount}{' '}
-                                {camp.contributorCount === 1 ? 'supporter' : 'supporters'}
-                              </span>
-                            </div>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={() => void openFundraiserDetail(camp)}
-                            className={`w-full min-h-[44px] rounded-2xl text-xs sm:text-sm font-semibold cursor-pointer ${
-                              isOwn || camp.status !== 'active'
-                                ? 'border border-border hover:bg-surface-muted text-ink'
-                                : 'bg-primary hover:bg-primary-hover text-on-primary'
-                            }`}
-                          >
-                            {isOwn
-                              ? 'View Campaign Details'
-                              : camp.status === 'completed'
-                                ? 'View Completed Campaign'
-                                : 'Contribute Now'}
-                          </button>
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
-              );
-            })()}
-          </section>
-        </div>
+        <Suspense fallback={<div className="h-64 rounded-3xl bg-surface-muted animate-pulse" />}>
+        <FundraisersHome
+          snapshot={snapshot}
+          initialFundraiserId={pendingFundraiserId}
+          onInitialOpened={onClearFundraiser}
+          onSnapshotUpdate={onSnapshotUpdate}
+          onSelectTransaction={onSelectTransaction}
+          onSignIn={() => setShowAuthModal(true)}
+        />
+        </Suspense>
       )}
 
       {/* TAB: Banking & Identity Verification (Moved from Home Page) */}
@@ -2776,212 +2175,6 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
                 {payingBill ? 'Processing...' : 'Pay & Save Receipt'}
               </button>
             </form>
-          </div>
-        </div>
-      )}
-
-      {/* Modal: Campaign Story, Supporter Feed & Contribute */}
-      {activeFundraiser && (
-        <div
-          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
-          role="dialog"
-          aria-modal="true"
-        >
-          <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto bg-surface-card border border-border rounded-t-3xl sm:rounded-3xl p-6 shadow-2xl space-y-5">
-            <div className="flex items-start justify-between gap-3 pb-3 border-b border-border">
-              <div className="min-w-0 space-y-1">
-                <div className="text-xs font-semibold text-primary">
-                  {activeFundraiser.category} · {activeFundraiser.location}
-                </div>
-                <h2 className="font-display text-lg font-bold text-ink leading-snug">
-                  {activeFundraiser.title}
-                </h2>
-                <p className="text-xs text-ink-muted">
-                  Organized by {activeFundraiser.creatorName} ({activeFundraiser.creatorHandle})
-                  {' · '}For {activeFundraiser.beneficiaryName}
-                </p>
-              </div>
-              <button
-                type="button"
-                aria-label="Close"
-                onClick={() => setActiveFundraiser(null)}
-                className="w-9 h-9 rounded-full flex items-center justify-center text-ink-subtle hover:bg-surface-muted cursor-pointer shrink-0"
-              >
-                <span className="material-symbols-outlined text-[18px]">close</span>
-              </button>
-            </div>
-
-            {/* Progress Summary */}
-            {(() => {
-              const pct = activeFundraiser.goalAmount > 0
-                ? Math.min(100, Math.round((activeFundraiser.raisedAmount / activeFundraiser.goalAmount) * 100))
-                : 0;
-              return (
-                <div className="p-4 rounded-2xl bg-surface-muted space-y-2.5">
-                  <div className="flex items-baseline justify-between gap-2">
-                    <div className="font-mono tabular-nums">
-                      <span className="text-lg font-bold text-ink">
-                        {formatSLE(activeFundraiser.raisedAmount)}
-                      </span>{' '}
-                      <span className="text-xs text-ink-muted">
-                        raised of {formatSLE(activeFundraiser.goalAmount)} goal
-                      </span>
-                    </div>
-                    <span className="text-xs font-mono font-semibold text-primary tabular-nums">
-                      {pct}%
-                    </span>
-                  </div>
-                  <div className="w-full h-2.5 rounded-full bg-surface overflow-hidden">
-                    <div
-                      className="h-full rounded-full bg-primary transition-all"
-                      style={{ width: `${pct}%` }}
-                    />
-                  </div>
-                  <div className="flex items-center justify-between text-xs text-ink-muted">
-                    <span className="font-mono tabular-nums">
-                      {activeFundraiser.contributorCount}{' '}
-                      {activeFundraiser.contributorCount === 1 ? 'supporter' : 'supporters'}
-                    </span>
-                    {activeFundraiser.deadlineAt && (
-                      <span>Ends {formatShortDate(activeFundraiser.deadlineAt)}</span>
-                    )}
-                  </div>
-                </div>
-              );
-            })()}
-
-            {/* Campaign Story */}
-            <div className="space-y-1.5">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-subtle">
-                Story
-              </h3>
-              <p className="text-sm text-ink leading-relaxed whitespace-pre-line">
-                {activeFundraiser.story}
-              </p>
-            </div>
-
-            {/* Contribute Form */}
-            {snapshot?.user.id !== activeFundraiser.creatorId &&
-              activeFundraiser.status === 'active' && (
-                <form onSubmit={handleConfirmContribute} className="space-y-3.5 pt-3 border-t border-border">
-                  {contributeError && (
-                    <div className="p-3 rounded-xl bg-danger-soft text-danger text-xs font-medium">
-                      {contributeError}
-                    </div>
-                  )}
-
-                  <div>
-                    <div className="flex items-center justify-between mb-1.5">
-                      <label htmlFor="fnd-donate-amt" className="text-xs font-semibold text-ink">
-                        Contribution Amount (SLE)
-                      </label>
-                      {snapshot && (
-                        <span className="text-xs font-mono text-ink-subtle tabular-nums">
-                          Balance: {formatSLE(snapshot.user.balance)}
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="grid grid-cols-4 gap-2 mb-2">
-                      {[25, 50, 100, 250].map((preset) => (
-                        <button
-                          key={preset}
-                          type="button"
-                          onClick={() => setContributeAmount(String(preset))}
-                          className={`min-h-[38px] rounded-xl border font-mono text-xs font-semibold tabular-nums cursor-pointer transition-colors ${
-                            Number(contributeAmount) === preset
-                              ? 'border-primary bg-primary-soft text-primary'
-                              : 'border-border bg-surface text-ink hover:bg-surface-muted'
-                          }`}
-                        >
-                          {preset}
-                        </button>
-                      ))}
-                    </div>
-
-                    <input
-                      id="fnd-donate-amt"
-                      type="number"
-                      step="0.01"
-                      min="1"
-                      required
-                      value={contributeAmount}
-                      onChange={(e) => setContributeAmount(e.target.value)}
-                      className="w-full h-11 px-3 rounded-xl border border-border bg-surface font-mono text-base font-semibold text-ink tabular-nums focus:outline-none focus:border-primary"
-                    />
-                  </div>
-
-                  <div>
-                    <label htmlFor="fnd-donate-msg" className="block text-xs font-semibold text-ink mb-1.5">
-                      Words of Support (Optional)
-                    </label>
-                    <input
-                      id="fnd-donate-msg"
-                      type="text"
-                      value={contributeMessage}
-                      onChange={(e) => setContributeMessage(e.target.value)}
-                      placeholder="Leave an encouraging note for the organizer"
-                      className="w-full h-11 px-3 rounded-xl border border-border bg-surface text-sm text-ink focus:outline-none focus:border-primary"
-                    />
-                  </div>
-
-                  <label className="flex items-center gap-2.5 text-xs text-ink cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={contributeAnonymous}
-                      onChange={(e) => setContributeAnonymous(e.target.checked)}
-                      className="accent-primary w-4 h-4"
-                    />
-                    <span>Contribute anonymously on the public supporter feed</span>
-                  </label>
-
-                  <button
-                    type="submit"
-                    disabled={contributing}
-                    className="w-full min-h-[44px] rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold cursor-pointer"
-                  >
-                    {contributing ? 'Processing...' : 'Continue to Contribute'}
-                  </button>
-                </form>
-              )}
-
-            {/* Recent Supporters Feed */}
-            <div className="space-y-2.5 pt-3 border-t border-border">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-subtle">
-                Recent Supporters
-              </h3>
-              {loadingContributions ? (
-                <p className="text-xs text-ink-muted">Loading supporter activity...</p>
-              ) : activeContributions.length === 0 ? (
-                <p className="text-xs text-ink-muted">
-                  Be the first to back this fundraiser and leave a message.
-                </p>
-              ) : (
-                <div className="divide-y divide-border">
-                  {activeContributions.slice(0, 8).map((c) => (
-                    <div key={c.id} className="py-2.5 first:pt-0 last:pb-0 space-y-0.5">
-                      <div className="flex items-center justify-between gap-2 text-xs">
-                        <span className="font-semibold text-ink">
-                          {c.isAnonymous ? 'Anonymous' : c.donorName}
-                          {!c.isAnonymous && c.donorHandle ? (
-                            <span className="text-ink-subtle font-normal"> · {c.donorHandle}</span>
-                          ) : null}
-                        </span>
-                        <span className="font-mono font-semibold text-ink tabular-nums">
-                          {formatSLE(c.amount)}
-                        </span>
-                      </div>
-                      {c.message && (
-                        <p className="text-xs text-ink-muted">&ldquo;{c.message}&rdquo;</p>
-                      )}
-                      <div className="text-[11px] text-ink-subtle">
-                        {formatShortDate(c.createdAt)}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
           </div>
         </div>
       )}

@@ -409,3 +409,92 @@ export const railWebhookEvents = pgTable(
   },
   (table) => [primaryKey({ columns: [table.provider, table.eventId] })],
 );
+
+/**
+ * Fundraisers: a person raises money for a cause. Donations are held on the fundraiser
+ * (balance_minor) until the organiser withdraws them to their own wallet.
+ */
+export const fundraisers = pgTable(
+  'fundraisers',
+  {
+    id: text('id').primaryKey(),
+    organiserId: text('organiser_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    organiserName: text('organiser_name').notNull(),
+    organiserHandle: text('organiser_handle').notNull(),
+    title: text('title').notNull(),
+    story: text('story').notNull(),
+    beneficiaryName: text('beneficiary_name').notNull().default(''),
+    location: text('location').notNull().default(''),
+    category: text('category').notNull(),
+    goalMinor: bigint('goal_minor', { mode: 'number' }).notNull(),
+    raisedMinor: bigint('raised_minor', { mode: 'number' }).notNull().default(0),
+    balanceMinor: bigint('balance_minor', { mode: 'number' }).notNull().default(0),
+    withdrawnMinor: bigint('withdrawn_minor', { mode: 'number' }).notNull().default(0),
+    donationCount: integer('donation_count').notNull().default(0),
+    photoVersion: integer('photo_version').notNull().default(0),
+    endsAt: text('ends_at'),
+    status: text('status').notNull(),
+    takedownReason: text('takedown_reason'),
+    reportCount: integer('report_count').notNull().default(0),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    index('idx_fundraisers_status').on(table.status, table.createdAt),
+    index('idx_fundraisers_organiser').on(table.organiserId),
+  ],
+);
+
+export const fundraiserDonations = pgTable(
+  'fundraiser_donations',
+  {
+    id: text('id').primaryKey(),
+    fundraiserId: text('fundraiser_id').notNull(),
+    donorUserId: text('donor_user_id'),
+    donorName: text('donor_name').notNull(),
+    donorHandle: text('donor_handle'),
+    isAnonymous: boolean('is_anonymous').notNull().default(false),
+    message: text('message'),
+    amountMinor: bigint('amount_minor', { mode: 'number' }).notNull(),
+    channel: text('channel').notNull(),
+    status: text('status').notNull(),
+    railMovementId: text('rail_movement_id').unique(),
+    transactionId: text('transaction_id'),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [index('idx_fundraiser_donations').on(table.fundraiserId, table.status, table.createdAt)],
+);
+
+export const fundraiserUpdates = pgTable(
+  'fundraiser_updates',
+  {
+    id: text('id').primaryKey(),
+    fundraiserId: text('fundraiser_id').notNull(),
+    body: text('body').notNull(),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [index('idx_fundraiser_updates').on(table.fundraiserId, table.createdAt)],
+);
+
+export const fundraiserReports = pgTable(
+  'fundraiser_reports',
+  {
+    id: text('id').primaryKey(),
+    fundraiserId: text('fundraiser_id').notNull(),
+    reason: text('reason').notNull(),
+    details: text('details').notNull().default(''),
+    status: text('status').notNull().default('open'),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [index('idx_fundraiser_reports').on(table.fundraiserId, table.createdAt)],
+);
+
+/** One cover photo per fundraiser, kept apart so lists never load the bytes. */
+export const fundraiserPhotos = pgTable('fundraiser_photos', {
+  fundraiserId: text('fundraiser_id').primaryKey(),
+  mime: text('mime').notNull(),
+  dataBase64: text('data_base64').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});

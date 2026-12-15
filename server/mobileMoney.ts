@@ -4,6 +4,8 @@ import {
   toMinor,
   type AnbarrDatabase,
   type StoredCheckoutSession,
+  type StoredFundraiser,
+  type StoredFundraiserDonation,
   type StoredRailMovement,
   type StoredTransaction,
   type StoredUser,
@@ -27,6 +29,9 @@ import { RailUnavailableError, type MobileMoneyRail, type Network } from './moni
  * the merchant's reserve until the merchant releases it; otherwise the usual 15% refund reserve.
  *
  * Refund payout: a refund of a mobile-money payment is paid back to the phone that paid.
+ *
+ * Fundraiser donation (anyone with a phone, no Anbarr Pay account needed): on confirmation the
+ * amount is added to the fundraiser's held balance, which only its organiser can withdraw.
  */
 
 export interface MobileMoneyDeps {
@@ -386,6 +391,69 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     return { movement: m, session };
   }
 
+  // ---------------- fundraiser donation from a phone ----------------
+
+  async function startFundraiserDonation(fundraiser: StoredFundraiser, organiser: StoredUser, input: {
+    channel?: unknown;
+    phone: unknown;
+    amount: number;
+    idempotencyKey: string;
+    donor: Pick<StoredFundraiserDonation, 'donorUserId' | 'donorName' | 'donorHandle' | 'isAnonymous' | 'message'>;
+  }) {
+    const phone = sierraLeonePhone(input.phone);
+    const network = networkFor(input.channel, phone);
+    const rail = requireRail(network, organiser);
+    const key = `${fundraiser.id}:${input.idempotencyKey}`;
+    const replay = await db.getRailMovementByKey('fundraiser_donation', organiser.id, key);
+    if (replay) return replay;
+
+    const m = movement({
+      id: deps.newId('FDN'),
+      kind: 'fundraiser_donation',
+      userId: organiser.id,
+      sessionId: fundraiser.id,
+      network,
+      phone,
+      amount: input.amount,
+      fee: 0,
+      idempotencyKey: key,
+    });
+    const inserted = await db.runInTransaction(async () => {
+      if (!(await db.insertRailMovement(m))) return false;
+      await db.insertFundraiserDonation({
+        id: deps.newId('DON'),
+        fundraiserId: fundraiser.id,
+        ...input.donor,
+        amount: input.amount,
+        channel: network,
+        status: 'pending',
+        railMovementId: m.id,
+        createdAt: m.createdAt,
+      });
+      return true;
+    });
+    if (!inserted) return (await db.getRailMovementByKey('fundraiser_donation', organiser.id, key))!;
+    try {
+      const collection = await rail.collect({
+        reference: m.id,
+        network,
+        phoneE164: phone,
+        amountMinor: toMinor(input.amount),
+        currency: 'SLE',
+        idempotencyKey: `donate-${m.id}`,
+        label: `Donation: ${fundraiser.title}`.slice(0, 60),
+      });
+      Object.assign(m, { status: 'processing', providerRef: collection.providerRef, payerInstruction: collection.instruction, updatedAt: now() });
+    } catch (err) {
+      if (!(err instanceof RailUnavailableError)) throw err;
+      Object.assign(m, { status: 'failed', failureReason: 'The mobile-money network did not accept the request. Try again.', updatedAt: now() });
+      const donation = await db.getFundraiserDonationByMovement(m.id);
+      if (donation) await db.updateFundraiserDonation({ ...donation, status: 'failed' });
+    }
+    await db.updateRailMovement(m);
+    return m;
+  }
+
   /**
    * Applies a VERIFIED collection callback (deposit or checkout). Throws when the outcome could
    * not be recorded, so the webhook asks the rail to redeliver.
@@ -394,13 +462,19 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     const status = reportedStatus.trim().toLowerCase();
     const outcome = await db.runInTransaction(async () => {
       const m = await db.getRailMovementByProviderRef(providerRef, { forUpdate: true });
-      if (!m || (m.kind !== 'deposit' && m.kind !== 'checkout_collection')) return { result: 'unknown_reference' as const };
+      if (!m || (m.kind !== 'deposit' && m.kind !== 'checkout_collection' && m.kind !== 'fundraiser_donation')) {
+        return { result: 'unknown_reference' as const };
+      }
       if (m.status !== 'processing') return { result: 'already_final' as const };
       m.updatedAt = now();
       if (FAILURE.has(status)) {
         m.status = 'failed';
         m.failureReason = `The payment was not approved on the phone (${status}).`;
         await db.updateRailMovement(m);
+        if (m.kind === 'fundraiser_donation') {
+          const donation = await db.getFundraiserDonationByMovement(m.id);
+          if (donation) await db.updateFundraiserDonation({ ...donation, status: 'failed' });
+        }
         return { result: 'failed' as const, m };
       }
       if (!SUCCESS.has(status)) return { result: 'pending' as const };
@@ -434,6 +508,22 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
         await db.insertTransaction(tx);
         await db.updateRailMovement(m);
         return { result: 'succeeded' as const, m };
+      }
+
+      if (m.kind === 'fundraiser_donation') {
+        // The phone has paid: the money belongs to the fundraiser whatever its status is now.
+        const fundraiser = (await db.getFundraiserById(m.sessionId!, { forUpdate: true }))!;
+        const donation = (await db.getFundraiserDonationByMovement(m.id))!;
+        fundraiser.raisedAmount = fromMinor(toMinor(fundraiser.raisedAmount) + toMinor(m.amount));
+        fundraiser.balance = fromMinor(toMinor(fundraiser.balance) + toMinor(m.amount));
+        fundraiser.donationCount += 1;
+        fundraiser.updatedAt = now();
+        donation.status = 'completed';
+        m.status = 'completed';
+        await db.updateFundraiser(fundraiser);
+        await db.updateFundraiserDonation(donation);
+        await db.updateRailMovement(m);
+        return { result: 'succeeded' as const };
       }
 
       // checkout_collection
@@ -613,6 +703,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     startDeposit,
     startWithdrawal,
     startSessionCollection,
+    startFundraiserDonation,
     resolveCollection,
     settlePayout,
     releaseEscrow,

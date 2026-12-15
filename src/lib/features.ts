@@ -4,7 +4,7 @@
  */
 export const FEATURES: Record<'airtimeTopUp' | 'fundraisers' | 'linkedBanks' | 'newCards', boolean> = {
   airtimeTopUp: false,
-  fundraisers: false,
+  fundraisers: true,
   linkedBanks: false,
   newCards: false,
 };

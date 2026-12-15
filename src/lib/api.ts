@@ -155,20 +155,6 @@ export const api = {
     });
   },
 
-  getSupabaseConfig() {
-    return request<{ enabled: boolean; url: string; anonKey: string }>('/api/auth/supabase-config');
-  },
-
-  supabaseLogin(accessToken: string) {
-    return request<{ token: string; snapshot: WorkspaceSnapshot }>('/api/auth/supabase', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-      },
-      body: JSON.stringify({ accessToken }),
-    });
-  },
-
   getUnlockProfile(identifier: string) {
     return request<{
       found: boolean;

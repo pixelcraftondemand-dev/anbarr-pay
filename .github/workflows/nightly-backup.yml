@@ -1,0 +1,71 @@
+# Nightly copy of the wallet database, locked with a passphrase before it is stored.
+# This repository is public: the backup file is useless without BACKUP_PASSPHRASE,
+# and nothing from the database is printed to the log. Restore steps: docs/BACKUPS.md
+name: Nightly database backup
+
+on:
+  schedule:
+    - cron: '17 1 * * *' # 01:17 UTC (Freetown time) every night
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PGHOST: ${{ secrets.BACKUP_SQL_HOST }}
+      # Session mode on the pooler (5432); transaction mode (6543) cannot take a full dump.
+      PGPORT: '5432'
+      PGUSER: ${{ secrets.BACKUP_SQL_USER }}
+      PGPASSWORD: ${{ secrets.BACKUP_SQL_PASSWORD }}
+      PGDATABASE: ${{ secrets.BACKUP_SQL_DB_NAME }}
+      PGSSLMODE: require
+      BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+    steps:
+      - name: Check the settings are present
+        run: |
+          missing=0
+          for name in PGHOST PGUSER PGPASSWORD PGDATABASE BACKUP_PASSPHRASE; do
+            if [ -z "${!name}" ]; then echo "::error::A backup setting is missing ($name). See docs/BACKUPS.md."; missing=1; fi
+          done
+          if [ "${#BACKUP_PASSPHRASE}" -lt 20 ]; then echo "::error::BACKUP_PASSPHRASE must be at least 20 characters."; missing=1; fi
+          exit $missing
+
+      - name: Install the Postgres 17 client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-common > /dev/null
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y > /dev/null
+          sudo apt-get install -y -qq postgresql-client-17 > /dev/null
+          /usr/lib/postgresql/17/bin/pg_dump --version
+
+      - name: Dump and lock the database
+        run: |
+          set -euo pipefail
+          umask 077
+          stamp=$(date -u +%Y-%m-%d)
+          echo "STAMP=$stamp" >> "$GITHUB_ENV"
+          /usr/lib/postgresql/17/bin/pg_dump --schema=public --format=custom --no-owner --no-privileges --file=backup.dump
+          # A dump that lists no tables means something went wrong: fail so GitHub emails the owner.
+          tables=$(/usr/lib/postgresql/17/bin/pg_restore --list backup.dump | grep -c ' TABLE DATA ' || true)
+          if [ "$tables" -lt 5 ]; then echo "::error::The dump looks empty ($tables tables)."; exit 1; fi
+          echo "Dumped $tables tables, $(du -h backup.dump | cut -f1)."
+          gpg --batch --yes --quiet --pinentry-mode loopback --symmetric --cipher-algo AES256 \
+            --passphrase-fd 3 --output "anbarr-pay-$stamp.dump.gpg" backup.dump 3<<<"$BACKUP_PASSPHRASE"
+          shred -u backup.dump
+
+      - name: Keep the locked copy for 30 days
+        uses: actions/upload-artifact@v4
+        with:
+          name: anbarr-pay-db-${{ env.STAMP }}
+          path: anbarr-pay-*.dump.gpg
+          retention-days: 30
+          if-no-files-found: error
+          compression-level: 0

@@ -58,11 +58,11 @@
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-label', 'Anbarr Pay Checkout');
     overlay.style.cssText =
-      'position:fixed;inset:0;z-index:2147483646;background:rgba(10,13,24,0.68);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:16px;';
+      'position:fixed;inset:0;z-index:2147483646;background:rgba(11,26,27,0.68);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:16px;';
 
     var shell = document.createElement('div');
     shell.style.cssText =
-      'width:100%;max-width:460px;height:min(680px,92vh);background:#0E1538;border-radius:24px;overflow:hidden;box-shadow:0 24px 64px rgba(0,0,0,0.45);border:1px solid rgba(255,255,255,0.14);display:flex;flex-direction:column;';
+      'width:100%;max-width:460px;height:min(680px,92vh);background:#0E6E6B;border-radius:24px;overflow:hidden;box-shadow:0 24px 64px rgba(0,0,0,0.45);border:1px solid rgba(255,255,255,0.14);display:flex;flex-direction:column;';
 
     var iframe = document.createElement('iframe');
     iframe.src = url.toString();

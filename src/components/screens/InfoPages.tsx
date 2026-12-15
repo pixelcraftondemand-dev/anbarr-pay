@@ -393,7 +393,7 @@ export const InfoPage: React.FC<{ page: InfoPageId; onClose: () => void; onOpen:
             <span className="material-symbols-outlined text-[20px]">arrow_back</span>
             Back to Anbarr Pay
           </button>
-          <img src="/icon.svg" alt="Anbarr Pay" className="h-8 w-8 rounded-xl bg-primary p-1.5" />
+          <img src="/icon.svg" alt="Anbarr Pay" className="h-8 w-8" />
         </div>
       </header>
 

@@ -231,22 +231,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
       <div className="mx-auto h-full w-full max-w-[430px] min-w-[320px] px-6 pb-safe flex flex-col justify-between">
         {/* Top section (~35% height): 48px top space, 48px logo, greeting, helper, PIN dots */}
         <div className="pt-[48px] flex flex-col items-center justify-start text-center">
-          <div className="w-12 h-12 rounded-2xl bg-primary text-on-primary flex items-center justify-center shrink-0">
-            <svg
-              width="24"
-              height="24"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M5 17L12 5l7 12" />
-              <path d="M8.5 13h7" />
-            </svg>
-          </div>
+          <img src="/icon.svg" alt="" width="48" height="48" className="w-12 h-12 shrink-0" />
 
           <h1 className="mt-5 text-[22px] font-semibold leading-tight tracking-tight text-ink">
             {headingText}

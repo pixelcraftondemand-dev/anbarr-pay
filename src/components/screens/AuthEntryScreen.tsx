@@ -32,7 +32,7 @@ const Brand: React.FC<{ light?: boolean; heading?: boolean }> = ({ light, headin
   const Name = heading ? 'h1' : 'span';
   return (
     <div className="flex items-center gap-2.5">
-      <img src="/icon.svg" alt="" width="40" height="40" className="w-10 h-10" />
+      <img src="/icon.svg" alt="" width="40" height="40" className={`w-10 h-10 rounded-[11px] ${light ? 'ring-2 ring-white/40' : ''}`} />
       <Name className={`font-display text-xl font-semibold ${light ? 'text-white' : 'text-ink'}`}>Anbarr Pay</Name>
     </div>
   );
@@ -60,17 +60,17 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ pendingPayCode
 
   return (
     <div className="flex-1 flex flex-col lg:grid lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
-      <aside className="hidden lg:flex flex-col justify-between bg-[#131c4b] text-white px-14 py-12 xl:px-20">
+      <aside className="hidden lg:flex flex-col justify-between bg-hero text-on-hero px-14 py-12 xl:px-20">
         <Brand light />
         <div className="max-w-md">
           <h1 className="font-display text-4xl xl:text-5xl leading-[1.1] font-semibold">
             Your Leones, ready to send and cash out.
           </h1>
-          <p className="mt-5 text-lg text-white/75 leading-relaxed">
+          <p className="mt-5 text-lg text-white/85 leading-relaxed">
             Pay anyone on Anbarr Pay for free, and move money to Orange Money or Afrimoney when you need cash.
           </p>
         </div>
-        <p className="flex items-center gap-2 text-sm text-white/70">
+        <p className="flex items-center gap-2 text-sm text-white/80">
           <LockIcon />
           Every payment is confirmed with your PIN.
         </p>
@@ -89,7 +89,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ pendingPayCode
             </p>
           )}
 
-          <div className="bg-surface-card border border-border rounded-2xl shadow-sm p-5 sm:p-8">
+          <div className="bg-surface-card border border-border rounded-3xl p-5 sm:p-8">
             <FintechAuthFlow
               defaultIdentifier={lastHandle}
               onRememberIdentifier={rememberHandle}

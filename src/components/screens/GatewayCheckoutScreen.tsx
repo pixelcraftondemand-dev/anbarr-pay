@@ -143,7 +143,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
     <div className="min-h-screen bg-surface text-ink flex items-center justify-center p-4">
       <div className="w-full max-w-md bg-surface-card border border-border rounded-3xl shadow-xl overflow-hidden">
         {/* Compact Branded Merchant Header */}
-        <div className="bg-gradient-to-br from-[#0E1538] via-[#1C2A6E] to-[#2B3FE0] text-white p-5 flex items-center justify-between gap-3">
+        <div className="bg-hero text-on-hero p-5 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <img src="/icon.svg" alt="" className="w-8 h-8 rounded-xl shrink-0" />
             <div className="min-w-0">

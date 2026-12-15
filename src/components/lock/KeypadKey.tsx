@@ -39,17 +39,17 @@ export const KeypadKey: React.FC<KeypadKeyProps> = ({
       disabled={disabled}
       aria-label={digit}
       onClick={handleClick}
-      className={`w-[72px] h-[72px] rounded-full flex flex-col items-center justify-center select-none touch-manipulation transition-transform duration-[80ms] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B3FE0] dark:focus-visible:outline-[#5E7BFF] motion-reduce:transition-none motion-reduce:active:scale-100 ${
+      className={`w-[72px] h-[72px] rounded-full flex flex-col items-center justify-center select-none touch-manipulation transition-transform duration-[80ms] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary motion-reduce:transition-none motion-reduce:active:scale-100 ${
         pressed
-          ? 'bg-[#E2E6EC] dark:bg-[#212A36] scale-95 motion-reduce:scale-100'
-          : 'bg-[#F2F4F7] dark:bg-[#161C24] hover:bg-[#E8ECF2] dark:hover:bg-[#1D2530] active:scale-95 active:bg-[#E2E6EC] dark:active:bg-[#212A36]'
+          ? 'bg-primary-soft scale-95 motion-reduce:scale-100'
+          : 'bg-surface-muted hover:bg-primary-soft active:scale-95 active:bg-primary-soft'
       }`}
     >
-      <span className="text-[28px] font-medium leading-none tabular-nums text-[#0B0F14] dark:text-[#F8FAFC]">
+      <span className="text-[28px] font-display font-medium leading-none tabular-nums text-ink">
         {digit}
       </span>
       {letters ? (
-        <span className="mt-1 text-[10px] font-medium leading-none tracking-[0.08em] text-[#525E70] dark:text-[#94A3B8]">
+        <span className="mt-1 text-[10px] font-medium leading-none tracking-[0.08em] text-ink-muted">
           {letters}
         </span>
       ) : null}

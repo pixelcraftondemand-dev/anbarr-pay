@@ -11,7 +11,7 @@ import {INFO_PAGE_META, pageUrl, type PageMeta} from './src/lib/infoPages.ts';
  * words do not wait for the stylesheet to be parsed before their font starts downloading.
  */
 function preloadFonts(): Plugin {
-  const wanted = [/plus-jakarta-sans-latin-wght-normal.*\.woff2$/, /outfit-latin-wght-normal.*\.woff2$/];
+  const wanted = [/atkinson-hyperlegible-next-latin-wght-normal.*\.woff2$/, /lexend-latin-wght-normal.*\.woff2$/];
   return {
     name: 'anbarr-preload-fonts',
     apply: 'build',
@@ -95,8 +95,8 @@ export default defineConfig(() => {
           name: 'Anbarr Pay',
           short_name: 'Anbarr Pay',
           description: 'Independent digital wallet, instant transfers, virtual cards, and bill payments.',
-          theme_color: '#1C2A6E',
-          background_color: '#0A0D18',
+          theme_color: '#0E6E6B',
+          background_color: '#0B1A1B',
           display: 'standalone',
           orientation: 'portrait-primary',
           start_url: '/',

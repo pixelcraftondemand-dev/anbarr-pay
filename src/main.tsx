@@ -3,10 +3,8 @@ import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 // Served from this site; vite.config.ts preloads the two the sign-in screen needs first.
-import '@fontsource-variable/outfit/wght.css';
-import '@fontsource-variable/plus-jakarta-sans/wght.css';
-import '@fontsource-variable/jetbrains-mono/wght.css';
-import '@fontsource-variable/inter/wght.css';
+import '@fontsource-variable/lexend/wght.css';
+import '@fontsource-variable/atkinson-hyperlegible-next/wght.css';
 import './index.css';
 
 if (import.meta.env.PROD) {

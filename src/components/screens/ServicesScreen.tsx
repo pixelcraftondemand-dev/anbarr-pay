@@ -1331,9 +1331,9 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
           )}
 
           {/* Hero Banner */}
-          <section className="rounded-3xl bg-gradient-to-br from-[#0E1538] via-[#1C2A6E] to-[#2B3FE0] text-white p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <section className="rounded-3xl bg-hero text-on-hero p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="space-y-1.5 max-w-xl">
-              <div className="text-xs font-semibold text-amber-300">
+              <div className="text-sm font-semibold text-white/85">
                 Crowdfunding · Direct to Organizer Wallets
               </div>
               <h2 className="font-display text-xl sm:text-2xl font-bold tracking-tight">
@@ -1353,7 +1353,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
                   setShowCreateFundraiser((prev) => !prev);
                 }
               }}
-              className="min-h-[44px] px-5 rounded-full bg-white text-[#0E1538] hover:bg-white/90 text-xs sm:text-sm font-semibold cursor-pointer whitespace-nowrap shrink-0"
+              className="min-h-[44px] px-5 rounded-full bg-coral text-on-coral hover:brightness-105 text-sm font-bold cursor-pointer whitespace-nowrap shrink-0"
             >
               {showCreateFundraiser ? 'Hide Campaign Form' : 'Start a Fundraiser'}
             </button>

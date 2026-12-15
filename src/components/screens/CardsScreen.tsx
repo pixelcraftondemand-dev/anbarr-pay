@@ -50,22 +50,22 @@ const DEFAULT_FX_SLE_PER_USD = 22.5;
 
 function cardSurfaceClass(card: VirtualCard): string {
   if (card.frozen) {
-    return 'bg-gradient-to-br from-slate-700 via-slate-600 to-slate-500';
+    return 'bg-[#5d6f72]';
   }
   switch (card.tier) {
     case 'black':
-      return 'bg-gradient-to-br from-zinc-950 via-zinc-900 to-neutral-800 border border-amber-400/30';
+      return 'bg-[#141a1a] border border-[#ff8a6b]/40';
     case 'platinum':
-      return 'bg-gradient-to-br from-slate-700 via-slate-600 to-slate-500';
+      return 'bg-[#4f6366]';
     case 'basic':
-      return 'bg-gradient-to-br from-[#0F4C5C] via-[#1B6B7D] to-[#2B8A9E]';
+      return 'bg-[#1f6f8b]';
     case 'linked_bank':
-      return 'bg-gradient-to-br from-[#0F172A] via-[#1E3A5F] to-[#1D4ED8]';
+      return 'bg-[#1d3c4a]';
     case 'virtual_usd':
-      return 'bg-gradient-to-br from-[#1E298B] via-[#3730A3] to-[#4F46E5]';
+      return 'bg-[#10282a]';
     case 'virtual_sle':
     default:
-      return 'bg-gradient-to-br from-[#37199B] via-[#5E17EB] to-[#7B2FF7]';
+      return 'bg-[#0e6e6b]';
   }
 }
 
@@ -632,7 +632,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
                   className={`rounded-2xl border p-4 flex items-center justify-between gap-3 ${
                     meetsVirtualBalance
                       ? 'border-success/30 bg-success-soft/40'
-                      : 'border-amber-500/35 bg-amber-500/10'
+                      : 'border-warning/35 bg-warning-soft'
                   }`}
                 >
                   <div className="space-y-0.5 text-xs">
@@ -863,10 +863,10 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
                               <span
                                 className={`w-3.5 h-3.5 rounded-full inline-block shrink-0 ${
                                   tier.tier === 'black'
-                                    ? 'bg-zinc-900 border border-amber-400'
+                                    ? 'bg-[#141a1a] border border-[#ff8a6b]'
                                     : tier.tier === 'platinum'
-                                      ? 'bg-slate-500'
-                                      : 'bg-[#1B6B7D]'
+                                      ? 'bg-[#4f6366]'
+                                      : 'bg-[#1f6f8b]'
                                 }`}
                               />
                               <h3 className="font-display text-base sm:text-lg font-bold text-ink">
@@ -1265,7 +1265,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
                   {cards.length > 1 && (
                     <div
                       aria-hidden="true"
-                      className="absolute inset-y-3 right-0 left-4 rounded-3xl bg-[#7B2FF7]/20 dark:bg-[#7B2FF7]/30 pointer-events-none"
+                      className="absolute inset-y-3 right-0 left-4 rounded-3xl bg-primary/15 dark:bg-primary/25 pointer-events-none"
                     />
                   )}
 
@@ -1499,7 +1499,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
             </div>
 
             {/* Clean Card Budget & Limits Strip */}
-            <div className="relative rounded-2xl bg-gradient-to-r from-[#2D7F9D] via-[#4C98B2] to-[#74B6CB] text-white px-4 py-4">
+            <div className="relative rounded-2xl bg-[#1f6f8b] text-white px-4 py-4">
               <div className="grid grid-cols-3 gap-2 pr-8">
                 <div className="min-w-0">
                   <div className="font-mono text-xs sm:text-sm font-bold tabular-nums truncate">
@@ -1533,7 +1533,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
                 type="button"
                 aria-label="Toggle card breakdown"
                 onClick={() => setShowInsightDetail((d) => !d)}
-                className="absolute right-2 bottom-2 w-8 h-8 rounded-full bg-white text-[#2D7F9D] flex items-center justify-center shadow-xs cursor-pointer"
+                className="absolute right-2 bottom-2 w-8 h-8 rounded-full bg-white text-[#1f6f8b] flex items-center justify-center shadow-xs cursor-pointer"
               >
                 <span className="material-symbols-outlined text-[18px]">
                   {showInsightDetail ? 'expand_less' : 'expand_more'}

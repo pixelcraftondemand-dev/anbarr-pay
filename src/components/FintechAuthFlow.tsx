@@ -23,7 +23,7 @@ const inputClass = (invalid: boolean) =>
   }`;
 
 const primaryButton =
-  'w-full h-13 rounded-xl bg-[#2b3fe0] hover:bg-[#1f30b8] disabled:opacity-60 text-white text-base font-semibold transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary';
+  'w-full h-13 rounded-full bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-base font-semibold font-display transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary';
 
 const linkButton =
   'min-h-11 text-sm font-semibold text-primary hover:underline cursor-pointer disabled:opacity-60 disabled:no-underline';
@@ -583,7 +583,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
                   setError(null);
                 }}
                 className={`relative mt-0.5 h-7 w-12 shrink-0 rounded-full border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${
-                  acceptedTerms ? 'bg-[#2b3fe0] border-[#2b3fe0]' : 'bg-surface-muted border-border-strong'
+                  acceptedTerms ? 'bg-primary border-primary' : 'bg-surface-muted border-border-strong'
                 }`}
               >
                 <span

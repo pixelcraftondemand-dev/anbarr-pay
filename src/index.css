@@ -1,62 +1,84 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* "Lumley": sea-teal and coral on white, after the water at Lumley Beach. Lexend for headings
+   and money (its digits are even-width with tabular-nums), Atkinson Hyperlegible Next for text,
+   which stays readable on small, dim screens. */
 @theme {
-  --color-primary: #2b3fe0;
-  --color-primary-hover: #1f30b8;
-  --color-primary-soft: #eef1fd;
+  --color-primary: #0e6e6b;
+  --color-primary-hover: #0b5a57;
+  --color-primary-soft: #e3f1ef;
   --color-on-primary: #ffffff;
 
-  --color-accent: #d97706;
-  --color-accent-soft: #fef3c7;
+  /* The balance card and other large brand panels. */
+  --color-hero: #0e6e6b;
+  --color-on-hero: #ffffff;
 
-  --color-surface: #f6f7fb;
+  /* Coral: fills only (the "Add money" button, avatars). --color-accent is the text-safe shade. */
+  --color-coral: #ff8a6b;
+  --color-on-coral: #10282a;
+  --color-accent: #b5442a;
+  --color-accent-soft: #ffe9e2;
+
+  --color-surface: #f4f8f7;
   --color-surface-card: #ffffff;
-  --color-surface-muted: #eceff7;
-  --color-border: #e0e5f2;
-  --color-border-strong: #c7d0e5;
+  --color-surface-muted: #eaf3f2;
+  --color-border: #dce8e7;
+  --color-border-strong: #bfd3d1;
 
-  --color-ink: #0e1329;
-  --color-ink-muted: #4b5578;
-  --color-ink-subtle: #697499;
+  --color-ink: #10282a;
+  --color-ink-muted: #4d6366;
+  --color-ink-subtle: #577073;
 
-  --color-success: #15803d;
-  --color-success-soft: #ecfdf5;
-  --color-warning: #b45309;
-  --color-warning-soft: #fffbeb;
-  --color-danger: #b91c1c;
-  --color-danger-soft: #fef2f2;
+  --color-success: #0b7a55;
+  --color-success-soft: #e6f5ee;
+  --color-warning: #a35a00;
+  --color-warning-soft: #fff4e0;
+  --color-danger: #c0362c;
+  --color-danger-soft: #fdecea;
 
-  --font-display: "Outfit Variable", "Outfit", sans-serif;
-  --font-sans: "Plus Jakarta Sans Variable", "Plus Jakarta Sans", sans-serif;
-  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", monospace;
+  --font-display: "Lexend Variable", "Lexend", system-ui, sans-serif;
+  --font-sans: "Atkinson Hyperlegible Next Variable", "Atkinson Hyperlegible Next", system-ui, sans-serif;
+  /* Amounts used a code font; they now use Lexend with even-width digits (see .font-mono below). */
+  --font-mono: "Lexend Variable", "Lexend", system-ui, sans-serif;
+
+  /* Softer, rounder corners than Tailwind's defaults. */
+  --radius-lg: 0.75rem;
+  --radius-xl: 1rem;
+  --radius-2xl: 1.375rem;
+  --radius-3xl: 1.75rem;
 }
 
 .dark {
-  --color-primary: #637bff;
-  --color-primary-hover: #4e67f5;
-  --color-primary-soft: #1b254f;
-  --color-on-primary: #ffffff;
+  --color-primary: #3cc1b8;
+  --color-primary-hover: #5bd0c8;
+  --color-primary-soft: #123a38;
+  --color-on-primary: #06201f;
 
-  --color-accent: #f59e0b;
-  --color-accent-soft: #2e2208;
+  --color-hero: #0e6e6b;
+  --color-on-hero: #ffffff;
 
-  --color-surface: #0a0d18;
-  --color-surface-card: #12172a;
-  --color-surface-muted: #1b223d;
-  --color-border: #252f52;
-  --color-border-strong: #364474;
+  --color-coral: #ff9c80;
+  --color-on-coral: #10282a;
+  --color-accent: #ff9c80;
+  --color-accent-soft: #3a2019;
 
-  --color-ink: #f3f5fc;
-  --color-ink-muted: #9aa5cb;
-  --color-ink-subtle: #7884ad;
+  --color-surface: #0b1a1b;
+  --color-surface-card: #112526;
+  --color-surface-muted: #183133;
+  --color-border: #22403f;
+  --color-border-strong: #2f5553;
 
-  --color-success: #34d399;
-  --color-success-soft: #0b2d22;
+  --color-ink: #eaf4f3;
+  --color-ink-muted: #a3bdbb;
+  --color-ink-subtle: #86a3a1;
+
+  --color-success: #4ade9f;
+  --color-success-soft: #0c2e22;
   --color-warning: #fbbf24;
   --color-warning-soft: #2c220a;
-  --color-danger: #f87171;
-  --color-danger-soft: #311518;
+  --color-danger: #ff8a80;
+  --color-danger-soft: #3a1714;
 }
 
 @layer base {
@@ -76,11 +98,17 @@
   h3,
   .font-display {
     font-family: var(--font-display);
+    letter-spacing: -0.02em;
     text-wrap: balance;
   }
 
-  .tabular-nums {
+  .tabular-nums,
+  .font-mono {
     font-variant-numeric: tabular-nums;
+  }
+
+  .font-mono {
+    letter-spacing: -0.01em;
   }
 }
 
@@ -143,7 +171,7 @@
   }
   body {
     background-color: #ffffff !important;
-    color: #0e1329 !important;
+    color: #10282a !important;
   }
 }
 

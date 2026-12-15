@@ -362,7 +362,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
           onClick={() => setShowAccountSheet(true)}
           className="flex items-center gap-3 min-w-0 text-left cursor-pointer"
         >
-          <span className="w-10 h-10 rounded-full bg-gradient-to-br from-[#1C2A6E] to-[#2B3FE0] text-white font-display text-sm font-bold flex items-center justify-center shrink-0">
+          <span className="w-10 h-10 rounded-full bg-coral text-on-coral font-display text-sm font-bold flex items-center justify-center shrink-0">
             {getInitials(user.name)}
           </span>
           <div className="min-w-0">
@@ -411,23 +411,15 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
           {/* Balance card: the wallet balance and one main action, Add money. */}
           <div>
             <div
-              className="rounded-3xl bg-gradient-to-br from-[#0E1538] via-[#1C2A6E] to-[#2B3FE0] text-white p-6 shadow-lg relative overflow-hidden"
+              className="rounded-3xl bg-hero text-on-hero p-6 relative overflow-hidden"
             >
-              <div
-                aria-hidden="true"
-                className="absolute -right-14 -top-14 w-52 h-52 rounded-full bg-white/10 pointer-events-none"
-              />
-              <div
-                aria-hidden="true"
-                className="absolute right-8 -bottom-20 w-44 h-44 rounded-full bg-amber-400/15 pointer-events-none"
-              />
 
               <div className="relative space-y-4">
                 <button
                   type="button"
                   onClick={() => setBalanceHidden((h) => !h)}
                   aria-label={balanceHidden ? 'Show balance' : 'Hide balance'}
-                  className="inline-flex items-center gap-2 text-xs font-medium text-white/85 hover:text-white cursor-pointer"
+                  className="inline-flex items-center gap-2 text-sm font-medium text-white/90 hover:text-white cursor-pointer"
                 >
                   <span>Wallet balance</span>
                   <span className="material-symbols-outlined text-[17px]" aria-hidden="true">
@@ -459,11 +451,9 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                   <button
                     type="button"
                     onClick={() => openWalletModal('deposit')}
-                    className="h-10 px-4 rounded-full bg-white/20 hover:bg-white/28 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                    className="h-11 pl-3 pr-5 rounded-full bg-coral hover:brightness-105 text-on-coral text-sm font-bold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
                   >
-                    <span className="w-6 h-6 rounded-full bg-amber-400 text-[#0E1538] flex items-center justify-center">
-                      <span className="material-symbols-outlined text-[16px]">add</span>
-                    </span>
+                    <span className="material-symbols-outlined text-[20px]" aria-hidden="true">add</span>
                     <span>Add money</span>
                   </button>
 
@@ -485,34 +475,34 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
             <button
               type="button"
               onClick={() => onNavigate('send')}
-              className="flex flex-col items-center justify-center gap-1.5 py-3 rounded-2xl bg-surface-card border border-border hover:bg-surface-muted transition-colors cursor-pointer min-h-[74px]"
+              className="flex flex-col items-center justify-center gap-1.5 py-3.5 rounded-2xl bg-surface-muted hover:bg-primary-soft transition-colors cursor-pointer min-h-[84px]"
             >
-              <span className="w-10 h-10 rounded-full bg-primary-soft text-primary flex items-center justify-center">
+              <span className="w-10 h-10 rounded-full bg-surface-card text-primary flex items-center justify-center">
                 <span className="material-symbols-outlined text-[20px]">arrow_outward</span>
               </span>
-              <span className="text-xs font-semibold text-ink whitespace-nowrap">Send</span>
+              <span className="text-sm font-semibold text-ink whitespace-nowrap">Send</span>
             </button>
 
             <button
               type="button"
               onClick={() => openWalletModal('payment-link')}
-              className="flex flex-col items-center justify-center gap-1.5 py-3 rounded-2xl bg-surface-card border border-border hover:bg-surface-muted transition-colors cursor-pointer min-h-[74px]"
+              className="flex flex-col items-center justify-center gap-1.5 py-3.5 rounded-2xl bg-surface-muted hover:bg-primary-soft transition-colors cursor-pointer min-h-[84px]"
             >
-              <span className="w-10 h-10 rounded-full bg-primary-soft text-primary flex items-center justify-center">
+              <span className="w-10 h-10 rounded-full bg-surface-card text-primary flex items-center justify-center">
                 <span className="material-symbols-outlined text-[20px]">south_west</span>
               </span>
-              <span className="text-xs font-semibold text-ink whitespace-nowrap">Request</span>
+              <span className="text-sm font-semibold text-ink whitespace-nowrap">Request</span>
             </button>
 
             <button
               type="button"
               onClick={() => openWalletModal('withdraw')}
-              className="flex flex-col items-center justify-center gap-1.5 py-3 rounded-2xl bg-surface-card border border-border hover:bg-surface-muted transition-colors cursor-pointer min-h-[74px]"
+              className="flex flex-col items-center justify-center gap-1.5 py-3.5 rounded-2xl bg-surface-muted hover:bg-primary-soft transition-colors cursor-pointer min-h-[84px]"
             >
-              <span className="w-10 h-10 rounded-full bg-primary-soft text-primary flex items-center justify-center">
+              <span className="w-10 h-10 rounded-full bg-surface-card text-primary flex items-center justify-center">
                 <span className="material-symbols-outlined text-[20px]">account_balance</span>
               </span>
-              <span className="text-xs font-semibold text-ink whitespace-nowrap">Cash out</span>
+              <span className="text-sm font-semibold text-ink whitespace-nowrap">Cash out</span>
             </button>
           </div>
 
@@ -762,7 +752,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
           <div className="w-full max-w-md max-h-[90vh] overflow-y-auto bg-surface-card border border-border rounded-t-3xl sm:rounded-3xl p-6 shadow-2xl space-y-5">
             <div className="flex items-center justify-between pb-3 border-b border-border">
               <div className="flex items-center gap-3">
-                <span className="w-11 h-11 rounded-full bg-gradient-to-br from-[#1C2A6E] to-[#2B3FE0] text-white font-display text-sm font-bold flex items-center justify-center">
+                <span className="w-11 h-11 rounded-full bg-coral text-on-coral font-display text-sm font-bold flex items-center justify-center">
                   {getInitials(user.name)}
                 </span>
                 <div>

@@ -33,17 +33,17 @@ export const PinDots: React.FC<PinDotsProps> = ({
         {Array.from({ length }).map((_, index) => {
           const isFilled = index < filledCount || status === 'success' || status === 'error';
           let dotClasses =
-            'border-[1.5px] border-[#CBD5E1] dark:border-[#334155] bg-transparent scale-100';
+            'border-[1.5px] border-border-strong bg-transparent scale-100';
 
           if (status === 'error') {
             dotClasses =
-              'border-[1.5px] border-[#DC2626] dark:border-[#EF4444] bg-[#DC2626] dark:bg-[#EF4444] scale-100';
+              'border-[1.5px] border-danger bg-danger scale-100';
           } else if (status === 'success') {
             dotClasses =
-              'border-[1.5px] border-[#16A34A] dark:border-[#22C55E] bg-[#16A34A] dark:bg-[#22C55E] scale-105';
+              'border-[1.5px] border-success bg-success scale-105';
           } else if (isFilled) {
             dotClasses =
-              'border-[1.5px] border-[#2B3FE0] dark:border-[#5E7BFF] bg-[#2B3FE0] dark:bg-[#5E7BFF] animate-dot-fill';
+              'border-[1.5px] border-primary bg-primary animate-dot-fill';
           }
 
           return (
@@ -64,14 +64,14 @@ export const PinDots: React.FC<PinDotsProps> = ({
         {lockoutCountdown ? (
           <p
             role="alert"
-            className="text-[13px] font-medium text-[#DC2626] dark:text-[#F87171] tabular-nums"
+            className="text-[13px] font-medium text-danger tabular-nums"
           >
             Try again in {lockoutCountdown}
           </p>
         ) : errorMessage ? (
           <p
             role="alert"
-            className="text-[13px] font-medium text-[#DC2626] dark:text-[#F87171]"
+            className="text-[13px] font-medium text-danger"
           >
             {errorMessage}
           </p>

@@ -250,7 +250,7 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({
         {/* Context & Anti-Phishing Identity Header */}
         <div className="px-6 pt-4 sm:pt-6 pb-4 border-b border-border flex items-start justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <span className="w-11 h-11 rounded-full bg-gradient-to-br from-[#0E1538] to-[#2B3FE0] text-white font-display text-sm font-bold flex items-center justify-center shrink-0">
+            <span className="w-11 h-11 rounded-full bg-coral text-on-coral font-display text-sm font-bold flex items-center justify-center shrink-0">
               {getInitials(avatarLabel)}
             </span>
             <div className="min-w-0">

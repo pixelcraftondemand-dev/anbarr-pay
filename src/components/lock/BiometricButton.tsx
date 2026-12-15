@@ -43,12 +43,12 @@ export const BiometricButton: React.FC<BiometricButtonProps> = ({
       disabled={disabled}
       aria-label="Use fingerprint"
       onClick={handleClick}
-      className={`w-[72px] h-[72px] rounded-full bg-transparent flex items-center justify-center select-none touch-manipulation transition-transform duration-[80ms] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B3FE0] dark:focus-visible:outline-[#5E7BFF] motion-reduce:transition-none motion-reduce:active:scale-100 ${
+      className={`w-[72px] h-[72px] rounded-full bg-transparent flex items-center justify-center select-none touch-manipulation transition-transform duration-[80ms] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary motion-reduce:transition-none motion-reduce:active:scale-100 ${
         pressed ? 'scale-95 motion-reduce:scale-100' : 'active:scale-95'
       } ${
         active
-          ? 'text-[#2B3FE0] dark:text-[#5E7BFF]'
-          : 'text-[#0B0F14] dark:text-[#F8FAFC] hover:text-[#2B3FE0] dark:hover:text-[#5E7BFF]'
+          ? 'text-primary'
+          : 'text-ink hover:text-primary'
       }`}
     >
       <svg

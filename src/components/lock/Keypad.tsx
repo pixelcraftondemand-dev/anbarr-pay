@@ -116,7 +116,7 @@ export const Keypad: React.FC<KeypadProps> = ({
         onPointerLeave={handleBackspacePointerEnd}
         onPointerCancel={handleBackspacePointerEnd}
         onClick={handleBackspaceClick}
-        className={`w-[72px] h-[72px] rounded-full bg-transparent flex items-center justify-center select-none touch-manipulation transition-transform duration-[80ms] cursor-pointer text-[#0B0F14] dark:text-[#F8FAFC] disabled:opacity-30 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B3FE0] dark:focus-visible:outline-[#5E7BFF] motion-reduce:transition-none motion-reduce:active:scale-100 ${
+        className={`w-[72px] h-[72px] rounded-full bg-transparent flex items-center justify-center select-none touch-manipulation transition-transform duration-[80ms] cursor-pointer text-ink disabled:opacity-30 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary motion-reduce:transition-none motion-reduce:active:scale-100 ${
           backspacePressed ? 'scale-95 motion-reduce:scale-100' : 'active:scale-95'
         }`}
       >

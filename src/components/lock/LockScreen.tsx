@@ -224,21 +224,20 @@ export const LockScreen: React.FC<LockScreenProps> = ({
 
   return (
     <div
-      className={`fixed inset-0 z-50 h-[100dvh] w-full overflow-hidden bg-[#FFFFFF] dark:bg-[#0B0F14] text-[#0B0F14] dark:text-[#F8FAFC] transition-opacity duration-[220ms] motion-reduce:transition-none ${
+      className={`fixed inset-0 z-50 h-[100dvh] w-full overflow-hidden bg-surface text-ink transition-opacity duration-[220ms] motion-reduce:transition-none ${
         fadingOut ? 'opacity-0 pointer-events-none' : 'opacity-100'
       }`}
-      style={{ fontFamily: '"Inter Variable", "Inter", system-ui, -apple-system, BlinkMacSystemFont, sans-serif' }}
     >
       <div className="mx-auto h-full w-full max-w-[430px] min-w-[320px] px-6 pb-safe flex flex-col justify-between">
         {/* Top section (~35% height): 48px top space, 48px logo, greeting, helper, PIN dots */}
         <div className="pt-[48px] flex flex-col items-center justify-start text-center">
-          <div className="w-12 h-12 rounded-2xl bg-[#2B3FE0] dark:bg-[#5E7BFF] flex items-center justify-center shrink-0">
+          <div className="w-12 h-12 rounded-2xl bg-primary text-on-primary flex items-center justify-center shrink-0">
             <svg
               width="24"
               height="24"
               viewBox="0 0 24 24"
               fill="none"
-              stroke="#FFFFFF"
+              stroke="currentColor"
               strokeWidth="2"
               strokeLinecap="round"
               strokeLinejoin="round"
@@ -249,11 +248,11 @@ export const LockScreen: React.FC<LockScreenProps> = ({
             </svg>
           </div>
 
-          <h1 className="mt-5 text-[22px] font-semibold leading-tight tracking-tight text-[#0B0F14] dark:text-[#F8FAFC]">
+          <h1 className="mt-5 text-[22px] font-semibold leading-tight tracking-tight text-ink">
             {headingText}
           </h1>
 
-          <p className="mt-1.5 text-[14px] font-normal text-[#525E70] dark:text-[#94A3B8]">
+          <p className="mt-1.5 text-[14px] font-normal text-ink-muted">
             {helperText}
           </p>
 
@@ -279,7 +278,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               <button
                 type="button"
                 onClick={onRequireFullLogin}
-                className="w-full h-12 rounded-full bg-[#2B3FE0] dark:bg-[#5E7BFF] text-white text-[14px] font-semibold cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B3FE0]"
+                className="w-full h-12 rounded-full bg-primary text-on-primary text-[14px] font-semibold cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
               >
                 {lock.accountNotFound ? 'Sign in or create account' : 'Sign in with email and password'}
               </button>
@@ -306,7 +305,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                       setOtpSent(false);
                       setForgotOpen(true);
                     }}
-                    className="min-h-[48px] px-4 text-[14px] font-medium text-[#2B3FE0] dark:text-[#5E7BFF] hover:opacity-80 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B3FE0] dark:focus-visible:outline-[#5E7BFF]"
+                    className="min-h-[48px] px-4 text-[14px] font-medium text-primary hover:opacity-80 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
                   >
                     Forgot PIN?
                   </button>
@@ -314,7 +313,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                   <button
                     type="button"
                     onClick={lock.restartSetupCreate}
-                    className="min-h-[48px] px-4 text-[14px] font-medium text-[#2B3FE0] dark:text-[#5E7BFF] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B3FE0]"
+                    className="min-h-[48px] px-4 text-[14px] font-medium text-primary cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
                   >
                     Choose a different PIN
                   </button>
@@ -322,7 +321,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                   <button
                     type="button"
                     onClick={onCancelChange}
-                    className="min-h-[48px] px-4 text-[14px] font-medium text-[#525E70] dark:text-[#94A3B8] hover:text-[#0B0F14] dark:hover:text-[#F8FAFC] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2B3FE0]"
+                    className="min-h-[48px] px-4 text-[14px] font-medium text-ink-muted hover:text-ink cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
                   >
                     Cancel
                   </button>
@@ -341,13 +340,13 @@ export const LockScreen: React.FC<LockScreenProps> = ({
           aria-modal="true"
           aria-labelledby="forgot-pin-heading"
         >
-          <div className="w-full max-w-[430px] bg-[#FFFFFF] dark:bg-[#161C24] text-[#0B0F14] dark:text-[#F8FAFC] rounded-t-3xl sm:rounded-3xl p-6 pb-safe space-y-5">
+          <div className="w-full max-w-[430px] bg-surface-card text-ink rounded-t-3xl sm:rounded-3xl p-6 pb-safe space-y-5">
             <div className="flex items-center justify-between gap-3">
               <div>
                 <h2 id="forgot-pin-heading" className="text-[18px] font-semibold">
                   Verify your identity
                 </h2>
-                <p className="text-[13px] text-[#525E70] dark:text-[#94A3B8] mt-0.5">
+                <p className="text-[13px] text-ink-muted mt-0.5">
                   {codeChannels.email || codeChannels.phone
                     ? 'Confirm a one-time code and your password to set a new PIN.'
                     : 'Enter your account password to set a new PIN.'}
@@ -357,7 +356,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 type="button"
                 aria-label="Close"
                 onClick={() => setForgotOpen(false)}
-                className="min-w-[48px] min-h-[48px] flex items-center justify-center text-[#525E70] dark:text-[#94A3B8] cursor-pointer"
+                className="min-w-[48px] min-h-[48px] flex items-center justify-center text-ink-muted cursor-pointer"
               >
                 <svg
                   width="20"
@@ -377,7 +376,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
             </div>
 
             {forgotError && (
-              <p role="alert" className="text-[13px] font-medium text-[#DC2626] dark:text-[#F87171]">
+              <p role="alert" className="text-[13px] font-medium text-danger">
                 {forgotError}
               </p>
             )}
@@ -387,7 +386,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 <div>
                   <label
                     htmlFor="forgot-pin-password"
-                    className="block text-[13px] font-medium text-[#0B0F14] dark:text-[#F8FAFC] mb-1.5"
+                    className="block text-[13px] font-medium text-ink mb-1.5"
                   >
                     Account password
                   </label>
@@ -398,34 +397,34 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                     required
                     value={passwordInput}
                     onChange={(e) => setPasswordInput(e.target.value)}
-                    className="w-full min-h-[48px] px-4 rounded-xl bg-[#F2F4F7] dark:bg-[#0B0F14] text-[#0B0F14] dark:text-[#F8FAFC] text-[16px] focus:outline-2 focus:outline-[#2B3FE0]"
+                    className="w-full min-h-[48px] px-4 rounded-xl bg-surface-muted text-ink text-[16px] focus:outline-2 focus:outline-primary"
                   />
                 </div>
                 <button
                   type="submit"
                   disabled={forgotBusy}
-                  className="w-full min-h-[48px] rounded-full bg-[#2B3FE0] dark:bg-[#5E7BFF] text-white text-[14px] font-semibold cursor-pointer disabled:opacity-50"
+                  className="w-full min-h-[48px] rounded-full bg-primary text-on-primary text-[14px] font-semibold cursor-pointer disabled:opacity-50"
                 >
                   {forgotBusy ? 'Checking...' : 'Set a new PIN'}
                 </button>
                 <button
                   type="button"
                   onClick={onRequireFullLogin}
-                  className="w-full min-h-[44px] text-[13px] font-medium text-[#525E70] dark:text-[#94A3B8] cursor-pointer"
+                  className="w-full min-h-[44px] text-[13px] font-medium text-ink-muted cursor-pointer"
                 >
                   Sign out and use another account
                 </button>
               </form>
             ) : !otpSent ? (
               <div className="space-y-4">
-                <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[#F2F4F7] dark:bg-[#0B0F14]">
+                <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-surface-muted">
                   <button
                     type="button"
                     onClick={() => setOtpChannel('email')}
                     className={`min-h-[44px] rounded-lg text-[13px] font-medium cursor-pointer ${
                       otpChannel === 'email'
-                        ? 'bg-[#FFFFFF] dark:bg-[#161C24] text-[#0B0F14] dark:text-[#F8FAFC]'
-                        : 'text-[#525E70] dark:text-[#94A3B8]'
+                        ? 'bg-surface-card text-ink'
+                        : 'text-ink-muted'
                     }`}
                   >
                     Email code
@@ -436,8 +435,8 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                     onClick={() => setOtpChannel('phone')}
                     className={`min-h-[44px] rounded-lg text-[13px] font-medium cursor-pointer disabled:opacity-40 ${
                       otpChannel === 'phone'
-                        ? 'bg-[#FFFFFF] dark:bg-[#161C24] text-[#0B0F14] dark:text-[#F8FAFC]'
-                        : 'text-[#525E70] dark:text-[#94A3B8]'
+                        ? 'bg-surface-card text-ink'
+                        : 'text-ink-muted'
                     }`}
                   >
                     Phone SMS code
@@ -448,7 +447,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                   type="button"
                   disabled={forgotBusy}
                   onClick={handleRequestOtp}
-                  className="w-full min-h-[48px] rounded-full bg-[#2B3FE0] dark:bg-[#5E7BFF] text-white text-[14px] font-semibold cursor-pointer disabled:opacity-50"
+                  className="w-full min-h-[48px] rounded-full bg-primary text-on-primary text-[14px] font-semibold cursor-pointer disabled:opacity-50"
                 >
                   {forgotBusy
                     ? 'Sending code...'
@@ -460,19 +459,19 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 <button
                   type="button"
                   onClick={onRequireFullLogin}
-                  className="w-full min-h-[44px] text-[13px] font-medium text-[#525E70] dark:text-[#94A3B8] cursor-pointer"
+                  className="w-full min-h-[44px] text-[13px] font-medium text-ink-muted cursor-pointer"
                 >
                   Sign out and use another account
                 </button>
               </div>
             ) : (
               <form onSubmit={handleVerifyReset} className="space-y-4">
-                <p className="text-[13px] text-[#525E70] dark:text-[#94A3B8]">
+                <p className="text-[13px] text-ink-muted">
                   Enter the 6-digit code sent to {otpDestination}.
                 </p>
 
                 {sandboxOtpNotice && (
-                  <p className="text-[12px] font-medium text-[#2B3FE0] dark:text-[#5E7BFF] tabular-nums">
+                  <p className="text-[12px] font-medium text-primary tabular-nums">
                     {sandboxOtpNotice}
                   </p>
                 )}
@@ -480,7 +479,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 <div>
                   <label
                     htmlFor="reset-otp-code"
-                    className="block text-[13px] font-medium text-[#0B0F14] dark:text-[#F8FAFC] mb-1.5"
+                    className="block text-[13px] font-medium text-ink mb-1.5"
                   >
                     One-time code
                   </label>
@@ -494,14 +493,14 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                     value={otpInput}
                     onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, ''))}
                     placeholder="6-digit code"
-                    className="w-full min-h-[48px] px-4 rounded-xl bg-[#F2F4F7] dark:bg-[#0B0F14] text-[#0B0F14] dark:text-[#F8FAFC] text-[15px] tabular-nums focus:outline-2 focus:outline-[#2B3FE0]"
+                    className="w-full min-h-[48px] px-4 rounded-xl bg-surface-muted text-ink text-[15px] tabular-nums focus:outline-2 focus:outline-primary"
                   />
                 </div>
 
                 <div>
                   <label
                     htmlFor="reset-account-password"
-                    className="block text-[13px] font-medium text-[#0B0F14] dark:text-[#F8FAFC] mb-1.5"
+                    className="block text-[13px] font-medium text-ink mb-1.5"
                   >
                     Account password
                   </label>
@@ -513,14 +512,14 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                     value={passwordInput}
                     onChange={(e) => setPasswordInput(e.target.value)}
                     placeholder="Enter your password"
-                    className="w-full min-h-[48px] px-4 rounded-xl bg-[#F2F4F7] dark:bg-[#0B0F14] text-[#0B0F14] dark:text-[#F8FAFC] text-[15px] focus:outline-2 focus:outline-[#2B3FE0]"
+                    className="w-full min-h-[48px] px-4 rounded-xl bg-surface-muted text-ink text-[15px] focus:outline-2 focus:outline-primary"
                   />
                 </div>
 
                 <button
                   type="submit"
                   disabled={forgotBusy}
-                  className="w-full min-h-[48px] rounded-full bg-[#2B3FE0] dark:bg-[#5E7BFF] text-white text-[14px] font-semibold cursor-pointer disabled:opacity-50"
+                  className="w-full min-h-[48px] rounded-full bg-primary text-on-primary text-[14px] font-semibold cursor-pointer disabled:opacity-50"
                 >
                   {forgotBusy ? 'Verifying...' : 'Verify and reset PIN'}
                 </button>
@@ -538,11 +537,11 @@ export const LockScreen: React.FC<LockScreenProps> = ({
           aria-modal="true"
           aria-labelledby="preview-bio-title"
         >
-          <div className="w-full max-w-[400px] bg-[#FFFFFF] dark:bg-[#161C24] text-[#0B0F14] dark:text-[#F8FAFC] rounded-t-3xl sm:rounded-3xl p-6 pb-safe space-y-4">
+          <div className="w-full max-w-[400px] bg-surface-card text-ink rounded-t-3xl sm:rounded-3xl p-6 pb-safe space-y-4">
             <h2 id="preview-bio-title" className="text-[17px] font-semibold">
               {previewPrompt.deviceLabel} (Preview Mode)
             </h2>
-            <p className="text-[13px] text-[#525E70] dark:text-[#94A3B8]">
+            <p className="text-[13px] text-ink-muted">
               {previewPrompt.reason}
             </p>
             <div className="flex gap-3 pt-1">
@@ -553,7 +552,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                   setPreviewPrompt(null);
                   p.resolve(false);
                 }}
-                className="flex-1 min-h-[48px] rounded-full bg-[#F2F4F7] dark:bg-[#0B0F14] text-[#0B0F14] dark:text-[#F8FAFC] text-[14px] font-medium cursor-pointer"
+                className="flex-1 min-h-[48px] rounded-full bg-surface-muted text-ink text-[14px] font-medium cursor-pointer"
               >
                 Cancel
               </button>
@@ -564,7 +563,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                   setPreviewPrompt(null);
                   p.resolve(true);
                 }}
-                className="flex-1 min-h-[48px] rounded-full bg-[#2B3FE0] dark:bg-[#5E7BFF] text-white text-[14px] font-semibold cursor-pointer"
+                className="flex-1 min-h-[48px] rounded-full bg-primary text-on-primary text-[14px] font-semibold cursor-pointer"
               >
                 Confirm fingerprint
               </button>

@@ -393,16 +393,32 @@ export const api = {
     });
   },
 
+  /**
+   * With mobile money connected the answer is a `movement`: the customer dials its code and the
+   * money lands once Monime confirms (poll getMovement). Without it (local development) the
+   * deposit completes at once and the answer carries the transaction and snapshot.
+   */
   deposit(payload: {
     amount: number;
     channel: PaymentChannel;
     note: string;
+    phone?: string;
     linkedBankAccountId?: string;
+    idempotencyKey?: string;
   }) {
-    return request<{ transaction: LedgerTransaction; snapshot: WorkspaceSnapshot }>(
+    const { idempotencyKey, ...body } = payload;
+    return request<{ transaction?: LedgerTransaction; snapshot?: WorkspaceSnapshot; movement?: MobileMoneyMovement }>(
       '/api/wallet/deposit',
-      { method: 'POST', body: JSON.stringify(payload) },
+      {
+        method: 'POST',
+        headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
+        body: JSON.stringify(body),
+      },
     );
+  },
+
+  getMovement(id: string) {
+    return request<{ movement: MobileMoneyMovement }>(`/api/wallet/movements/${encodeURIComponent(id)}`);
   },
 
   withdraw(payload: {
@@ -414,7 +430,7 @@ export const api = {
     idempotencyKey?: string;
   }) {
     const { idempotencyKey, ...body } = payload;
-    return request<{ transaction: LedgerTransaction; snapshot: WorkspaceSnapshot }>(
+    return request<{ transaction?: LedgerTransaction; snapshot: WorkspaceSnapshot; movement?: MobileMoneyMovement }>(
       '/api/wallet/withdraw',
       {
         method: 'POST',
@@ -884,6 +900,40 @@ export const api = {
     });
   },
 };
+
+/** A mobile-money top-up or cash-out as the server reports it. */
+export interface MobileMoneyMovement {
+  id: string;
+  kind: 'deposit' | 'withdrawal' | string;
+  status: 'pending' | 'processing' | 'completed' | 'failed' | string;
+  amount: number;
+  fee: number;
+  currency: 'SLE';
+  network: 'orange' | 'africell' | string;
+  phone: string;
+  payerInstruction: string | null;
+  failureReason: string | null;
+  transactionId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** "Dial *715*123456# on 076123456 and approve…" → "*715*123456#". */
+export function ussdCodeIn(instruction: string | null | undefined): string | null {
+  const match = String(instruction ?? '').match(/\*[0-9*]+#/);
+  return match ? match[0] : null;
+}
+
+/** The network a Sierra Leone number belongs to, or null when the prefix is not known. */
+export function networkForPhone(raw: string): 'orange' | 'africell' | null {
+  const digits = raw.replace(/\D/g, '');
+  const local = digits.startsWith('232') ? digits.slice(3) : digits.startsWith('0') ? digits.slice(1) : digits;
+  if (local.length !== 8) return null;
+  const prefix = local.slice(0, 2);
+  if (['72', '73', '74', '75', '76', '78', '79'].includes(prefix)) return 'orange';
+  if (['30', '33', '34', '77', '80', '88', '99'].includes(prefix)) return 'africell';
+  return null;
+}
 
 export function computeTransferFee(channel: PaymentChannel, amount: number): number {
   if (channel === 'anbarr' || channel === 'bank') return 0;

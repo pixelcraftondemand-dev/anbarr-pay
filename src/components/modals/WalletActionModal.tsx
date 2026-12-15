@@ -307,7 +307,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
             type="button"
             aria-label="Close modal"
             onClick={onClose}
-            className="w-9 h-9 rounded-full flex items-center justify-center text-ink-subtle hover:bg-surface-muted hover:text-ink cursor-pointer"
+            className="w-11 h-11 rounded-full flex items-center justify-center text-ink-subtle hover:bg-surface-muted hover:text-ink cursor-pointer"
           >
             <span className="material-symbols-outlined text-[18px]">close</span>
           </button>
@@ -324,7 +324,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
           />
         ) : createdLink ? (
           <div className="space-y-4">
-            <div className="p-4 rounded-lg bg-primary-soft border border-primary/20">
+            <div className="p-4 rounded-2xl bg-primary-soft border border-primary/20">
               <div className="text-xs font-semibold text-primary">Payment Link Ready</div>
               <div className="font-display text-xl font-bold text-ink mt-1 tabular-nums">
                 {formatSLE(createdLink.amount)}
@@ -333,19 +333,19 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-ink mb-1.5">
+              <label className="block text-sm font-semibold text-ink mb-1.5">
                 Shareable Checkout URL
               </label>
               <div className="flex items-center gap-2">
                 <input
                   readOnly
                   value={shareUrl}
-                  className="flex-1 h-10 px-3 rounded-lg border border-border bg-surface-muted font-mono text-xs text-ink"
+                  className="flex-1 h-12 px-3 rounded-xl border border-border bg-surface-muted font-mono text-sm text-ink"
                 />
                 <button
                   type="button"
                   onClick={copyLink}
-                  className="h-10 px-3.5 rounded-lg bg-primary hover:bg-primary-hover text-on-primary text-xs font-semibold cursor-pointer whitespace-nowrap"
+                  className="h-12 px-4 rounded-full bg-primary hover:bg-primary-hover text-on-primary text-sm font-semibold cursor-pointer whitespace-nowrap"
                 >
                   Copy Link
                 </button>
@@ -355,7 +355,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="w-full h-10 rounded-lg border border-border hover:bg-surface-muted text-sm font-semibold text-ink cursor-pointer"
+              className="w-full h-12 rounded-full border border-border hover:bg-surface-muted text-base font-semibold text-ink cursor-pointer"
             >
               Done
             </button>
@@ -365,7 +365,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
             {error && (
               <div
                 role="alert"
-                className="p-3 rounded-lg bg-danger-soft border border-danger/20 text-danger text-xs font-medium"
+                className="p-3 rounded-xl bg-danger-soft border border-danger/20 text-danger text-sm font-medium"
               >
                 {error}
               </div>
@@ -394,13 +394,13 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
                   depositKey.current = null;
                 }}
                 placeholder="0.00"
-                className="w-full h-11 px-3 rounded-lg border border-border bg-surface-card font-mono text-base font-semibold text-ink tabular-nums focus:outline-none focus:border-primary"
+                className="w-full h-14 px-4 rounded-xl border border-border-strong bg-surface-card font-mono text-xl font-semibold text-ink tabular-nums focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/25"
               />
             </div>
 
             {type !== 'payment-link' && (
               <div>
-                <span className="block text-xs font-semibold text-ink mb-1.5">
+                <span className="block text-sm font-semibold text-ink mb-1.5">
                   {type === 'deposit' ? 'Funding Source' : 'Payout Destination'}
                 </span>
                 <div className="grid grid-cols-2 gap-2">
@@ -416,7 +416,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
                       type="button"
                       aria-pressed={channel === val}
                       onClick={() => setChannel(val)}
-                      className={`h-10 px-3 rounded-xl border text-xs font-medium transition-colors cursor-pointer ${
+                      className={`h-12 px-3 rounded-xl border text-sm font-semibold transition-colors cursor-pointer ${
                         channel === val
                           ? 'border-primary bg-primary-soft text-primary font-semibold'
                           : 'border-border bg-surface-card text-ink-muted hover:text-ink'
@@ -491,7 +491,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
                                   setPendingVerifyBank(bank);
                                   setShowLinkBank(true);
                                 }}
-                                className="h-8 px-2.5 rounded-lg bg-warning-soft text-warning text-[11px] font-semibold cursor-pointer shrink-0"
+                                className="h-10 px-3 rounded-full bg-warning-soft text-warning text-xs font-semibold cursor-pointer shrink-0"
                               >
                                 Verify
                               </button>
@@ -525,7 +525,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
                           setPendingVerifyBank(null);
                           setShowLinkBank(true);
                         }}
-                        className="h-9 px-3 rounded-xl bg-primary text-on-primary text-xs font-semibold cursor-pointer shrink-0"
+                        className="h-11 px-4 rounded-full bg-primary text-on-primary text-sm font-semibold cursor-pointer shrink-0"
                       >
                         Link Bank
                       </button>
@@ -537,7 +537,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
 
             {type === 'deposit' && (channel === 'orange' || channel === 'africell') && (
               <div>
-                <label htmlFor="modal-pay-phone" className="block text-xs font-semibold text-ink mb-1.5">
+                <label htmlFor="modal-pay-phone" className="block text-sm font-semibold text-ink mb-1.5">
                   Number that pays
                 </label>
                 <input
@@ -555,9 +555,9 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
                     if (network) setChannel(network);
                   }}
                   placeholder="e.g. 076 123456"
-                  className="w-full h-10 px-3 rounded-lg border border-border bg-surface-card text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
+                  className="w-full h-12 px-4 rounded-xl border border-border-strong bg-surface-card text-base text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/25"
                 />
-                <p className="mt-1.5 text-[11px] text-ink-muted">
+                <p className="mt-1.5 text-xs text-ink-muted">
                   You'll get a code to dial on this phone to approve the payment.
                 </p>
               </div>
@@ -565,7 +565,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
 
             {(type === 'withdraw' ? !usingLinkedBank : type === 'payment-link' || channel === 'bank') && (
               <div>
-                <label htmlFor="modal-note" className="block text-xs font-semibold text-ink mb-1.5">
+                <label htmlFor="modal-note" className="block text-sm font-semibold text-ink mb-1.5">
                   {type === 'deposit'
                     ? 'Reference Note (Optional)'
                     : type === 'withdraw'
@@ -589,7 +589,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
                           : 'e.g. +232 76 123 456'
                         : 'e.g. Invoice #104 — Monthly Retainer'
                   }
-                  className="w-full h-10 px-3 rounded-lg border border-border bg-surface-card text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
+                  className="w-full h-12 px-4 rounded-xl border border-border-strong bg-surface-card text-base text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/25"
                 />
               </div>
             )}
@@ -611,14 +611,14 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                className="flex-1 h-11 rounded-2xl border border-border hover:bg-surface-muted text-sm font-semibold text-ink cursor-pointer"
+                className="flex-1 h-12 rounded-full border border-border hover:bg-surface-muted text-base font-semibold text-ink cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={submitting}
-                className="flex-1 h-11 rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold cursor-pointer"
+                className="flex-1 h-12 rounded-full bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-base font-semibold font-display cursor-pointer"
               >
                 {submitting
                   ? 'Processing...'
@@ -678,10 +678,10 @@ const DepositWaiting: React.FC<{
           </p>
         </div>
         <div className="flex gap-3">
-          <button type="button" onClick={onClose} className="flex-1 h-11 rounded-2xl border border-border hover:bg-surface-muted text-sm font-semibold text-ink cursor-pointer">
+          <button type="button" onClick={onClose} className="flex-1 h-12 rounded-full border border-border hover:bg-surface-muted text-base font-semibold text-ink cursor-pointer">
             Close
           </button>
-          <button type="button" onClick={onRetry} className="flex-1 h-11 rounded-2xl bg-primary hover:bg-primary-hover text-on-primary text-sm font-semibold cursor-pointer">
+          <button type="button" onClick={onRetry} className="flex-1 h-12 rounded-full bg-primary hover:bg-primary-hover text-on-primary text-base font-semibold font-display cursor-pointer">
             Try again
           </button>
         </div>
@@ -701,10 +701,10 @@ const DepositWaiting: React.FC<{
         <div className="p-4 rounded-xl bg-primary-soft border border-primary/20 text-center">
           <div className="text-xs font-semibold text-ink">On that phone, dial</div>
           <div className="font-mono text-2xl font-bold text-primary tracking-wide mt-1 select-all">{code}</div>
-          <p className="text-[11px] text-ink-muted mt-1.5">then approve the payment with your {network} PIN.</p>
+          <p className="text-xs text-ink-muted mt-1.5">then approve the payment with your {network} PIN.</p>
           <a
             href={`tel:${code.replace(/#/g, '%23')}`}
-            className="mt-3 inline-flex h-10 items-center justify-center px-4 rounded-xl bg-primary text-on-primary text-xs font-semibold"
+            className="mt-3 inline-flex h-12 items-center justify-center px-5 rounded-full bg-primary text-on-primary text-sm font-semibold"
           >
             Dial now
           </a>
@@ -720,7 +720,7 @@ const DepositWaiting: React.FC<{
         Waiting for your approval. Your balance updates by itself.
       </div>
 
-      <button type="button" onClick={onClose} className="w-full h-10 rounded-lg border border-border hover:bg-surface-muted text-sm font-semibold text-ink cursor-pointer">
+      <button type="button" onClick={onClose} className="w-full h-12 rounded-full border border-border hover:bg-surface-muted text-base font-semibold text-ink cursor-pointer">
         Close. I'll approve later
       </button>
     </div>

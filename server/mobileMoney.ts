@@ -103,7 +103,14 @@ export function maskPhone(e164: string): string {
   return e164.length > 6 ? `${e164.slice(0, 6)}•••${e164.slice(-3)}` : e164;
 }
 
+/** A wallet top-up whose code any Orange Money or Afrimoney number may pay; set once Monime says who paid. */
+export const OPEN_NETWORK = 'mobile_money';
+
+/** How long the rail's payment codes last, for the countdown on the code screen. */
+let codeTtlMs = 10 * 60_000;
+
 export function publicMovement(m: StoredRailMovement) {
+  const waitingOnPhone = m.status === 'processing' && m.kind !== 'withdrawal' && m.kind !== 'refund_payout';
   return {
     id: m.id,
     kind: m.kind,
@@ -114,6 +121,7 @@ export function publicMovement(m: StoredRailMovement) {
     network: m.network,
     phone: maskPhone(m.phone),
     payerInstruction: m.status === 'processing' && m.kind !== 'withdrawal' ? m.payerInstruction ?? null : null,
+    codeExpiresAt: waitingOnPhone ? new Date(Date.parse(m.createdAt) + codeTtlMs).toISOString() : null,
     failureReason: m.status === 'failed' ? m.failureReason ?? null : null,
     transactionId: m.transactionId ?? null,
     createdAt: m.createdAt,
@@ -123,6 +131,7 @@ export function publicMovement(m: StoredRailMovement) {
 
 export function createMobileMoney(deps: MobileMoneyDeps) {
   const { db } = deps;
+  if (deps.rail?.codeTtlMs) codeTtlMs = deps.rail.codeTtlMs;
   const now = () => new Date().toISOString();
 
   function requireRail(network: Network, user: StoredUser | null | undefined): MobileMoneyRail {
@@ -144,10 +153,19 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
 
   // ---------------- deposit ----------------
 
-  async function startDeposit(user: StoredUser, input: { channel?: unknown; phone: unknown; amount: number; idempotencyKey: string }) {
-    const phone = sierraLeonePhone(input.phone);
-    const network = networkFor(input.channel, phone);
-    const rail = requireRail(network, user);
+  /**
+   * With a phone, the code is locked to that number and its network. Without one (the Add Money
+   * screen), any Orange Money or Afrimoney number may pay it, and the network is filled in from
+   * Monime's `payment_code.processed`.
+   */
+  async function startDeposit(user: StoredUser, input: { channel?: unknown; phone?: unknown; amount: number; idempotencyKey: string }) {
+    const open = input.phone === undefined || input.phone === null || String(input.phone).trim() === '';
+    const phone = open ? '' : sierraLeonePhone(input.phone);
+    const network = open ? null : networkFor(input.channel, phone);
+    if (!deps.rail || (deps.mayUse && !deps.mayUse(user))) {
+      throw new MobileMoneyError('Mobile money is not connected yet. Please try again later.', 503);
+    }
+    const rail = network ? requireRail(network, user) : deps.rail;
     const replay = await db.getRailMovementByKey('deposit', user.id, input.idempotencyKey);
     if (replay) return replay;
     const cap = deps.checkBalanceCap(user, input.amount);
@@ -157,7 +175,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
       id: deps.newId('DEP'),
       kind: 'deposit',
       userId: user.id,
-      network,
+      network: network ?? OPEN_NETWORK,
       phone,
       amount: input.amount,
       fee: 0,
@@ -169,8 +187,8 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     try {
       const collection = await rail.collect({
         reference: m.id,
-        network,
-        phoneE164: phone,
+        network: network ?? undefined,
+        phoneE164: phone || undefined,
         amountMinor: toMinor(input.amount),
         currency: 'SLE',
         idempotencyKey: `deposit-${m.id}`,
@@ -458,6 +476,22 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
    * Applies a VERIFIED collection callback (deposit or checkout). Throws when the outcome could
    * not be recorded, so the webhook asks the rail to redeliver.
    */
+  /** `payment_code.processed`: record which network and number paid an open top-up code. */
+  async function notePayer(providerRef: string, providerId: string, accountId: string) {
+    const network = deps.rail?.networkForProvider?.(providerId) ?? null;
+    return db.runInTransaction(async () => {
+      const m = await db.getRailMovementByProviderRef(providerRef, { forUpdate: true });
+      if (!m) return 'unknown_reference';
+      if (m.network !== OPEN_NETWORK) return 'already_known';
+      if (network) m.network = network;
+      const phone = accountPhone(accountId.startsWith('+') ? accountId : `+${accountId.replace(/\D/g, '')}`);
+      if (phone) m.phone = phone;
+      m.updatedAt = now();
+      await db.updateRailMovement(m);
+      return network ? 'payer_noted' : 'payer_network_unknown';
+    });
+  }
+
   async function resolveCollection(providerRef: string, reportedStatus: string, amountMinor: number, currency: string) {
     const status = reportedStatus.trim().toLowerCase();
     const outcome = await db.runInTransaction(async () => {
@@ -496,9 +530,9 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
           amount: m.amount,
           fee: 0,
           direction: 'credit',
-          channel: m.network as StoredTransaction['channel'],
-          counterpartyName: m.network === 'orange' ? 'Orange Money' : 'Afrimoney',
-          note: `Top-up from ${maskPhone(m.phone)}`,
+          channel: (m.network === 'orange' || m.network === 'africell' ? m.network : OPEN_NETWORK) as StoredTransaction['channel'],
+          counterpartyName: m.network === 'orange' ? 'Orange Money' : m.network === 'africell' ? 'Afrimoney' : 'Mobile money',
+          note: m.phone ? `Top-up from ${maskPhone(m.phone)}` : 'Mobile money top-up',
           createdAt: now(),
           balanceAfter: user.balance,
         };
@@ -705,6 +739,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     startSessionCollection,
     startFundraiserDonation,
     resolveCollection,
+    notePayer,
     settlePayout,
     releaseEscrow,
     startRefundPayout,

@@ -7,7 +7,8 @@ export type ScreenId =
 
 export type AccountRole = 'buyer' | 'merchant';
 
-export type PaymentChannel = 'anbarr' | 'orange' | 'africell' | 'qmoney' | 'bank';
+/** 'mobile_money': a top-up paid from Orange Money or Afrimoney before Monime said which. */
+export type PaymentChannel = 'anbarr' | 'orange' | 'africell' | 'qmoney' | 'bank' | 'mobile_money';
 
 export type KycTier = 'standard' | 'verified';
 

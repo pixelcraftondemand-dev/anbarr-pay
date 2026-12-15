@@ -4,8 +4,10 @@ import crypto from 'node:crypto';
  * Orange Money and Afrimoney through Monime (docs.monime.io, API release caph.2025-08-23), the
  * Sierra Leone aggregator that fronts both networks behind one API.
  *
- * - Collections use a one-time PAYMENT CODE for the exact amount, restricted to the payer's phone
- *   and network. The payer dials the returned USSD code and approves in their own wallet.
+ * - Collections use a one-time PAYMENT CODE for the exact amount. A wallet top-up's code can be
+ *   paid from any Orange Money or Afrimoney number; checkouts and gifts lock it to the payer's
+ *   phone. The payer dials the returned USSD code and approves in their own wallet. Monime says
+ *   which network and number paid in `payment_code.processed`.
  * - Payouts send money from the Monime account to a phone (`destination.type = momo`).
  * - Outcomes arrive as signed webhooks (`monime-signature: t=<unix>,v1=<base64 HMAC-SHA256 of
  *   "<t>_<raw body>">`). Nothing is ever marked paid from the request's own response.
@@ -17,8 +19,10 @@ export type Network = 'orange' | 'africell';
 
 export interface CollectionRequest {
   reference: string;
-  network: Network;
-  phoneE164: string;
+  /** Omitted for an open code: any configured network may pay it. */
+  network?: Network;
+  /** Omitted for an open code: any number may pay it. */
+  phoneE164?: string;
   amountMinor: number;
   currency: 'SLE';
   idempotencyKey: string;
@@ -50,6 +54,10 @@ export interface MobileMoneyRail {
   networks(): Network[];
   collect(req: CollectionRequest): Promise<{ providerRef: string; instruction?: string }>;
   payout(req: PayoutRequest): Promise<PayoutResult>;
+  /** How long a payment code stays usable. */
+  readonly codeTtlMs?: number;
+  /** 'm17' → 'orange', for reading who paid an open code. */
+  networkForProvider?(providerId: string): Network | null;
   diagnose?(): Promise<Record<string, unknown>>;
 }
 
@@ -83,7 +91,7 @@ export function monimeConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Monim
     accessToken,
     spaceId,
     webhookSecret,
-    codeDuration: env.MONIME_CODE_DURATION?.trim() || '30m',
+    codeDuration: env.MONIME_CODE_DURATION?.trim() || '10m',
     timeoutMs: 20_000,
     providerIds: {
       orange: env.MONIME_PROVIDER_ORANGE?.trim() || 'm17',
@@ -143,12 +151,28 @@ export function failureText(detail: unknown): string {
   return text ? text.slice(0, 300) : 'Monime reported the payout failed.';
 }
 
+/** Monime durations: "10m", "1h30m", "45s" → milliseconds (10 minutes if unreadable). */
+export function durationMs(text: string): number {
+  let total = 0;
+  for (const [, n, unit] of text.matchAll(/(\d+)\s*([hms])/g)) {
+    total += Number(n) * (unit === 'h' ? 3_600_000 : unit === 'm' ? 60_000 : 1000);
+  }
+  return total > 0 ? total : 10 * 60_000;
+}
+
 export class MonimeRail implements MobileMoneyRail {
   readonly name = 'monime';
   readonly live: boolean;
+  readonly codeTtlMs: number;
 
   constructor(private readonly config: MonimeConfig, private readonly fetchImpl: typeof fetch = fetch) {
     this.live = !config.accessToken.startsWith('mon_test_');
+    this.codeTtlMs = durationMs(config.codeDuration);
+  }
+
+  networkForProvider(providerId: string): Network | null {
+    const hit = (Object.entries(this.config.providerIds) as [Network, string][]).find(([, id]) => id === providerId);
+    return hit ? hit[0] : null;
   }
 
   networks(): Network[] {
@@ -219,26 +243,29 @@ export class MonimeRail implements MobileMoneyRail {
   }
 
   async collect(req: CollectionRequest): Promise<{ providerRef: string; instruction?: string }> {
-    const result = await this.post(
-      '/v1/payment-codes',
-      {
-        name: req.label.slice(0, 60),
-        mode: 'one_time',
-        amount: { currency: req.currency, value: req.amountMinor },
-        duration: this.config.codeDuration,
-        authorizedProviders: [this.config.providerIds[req.network]],
-        authorizedPhoneNumber: req.phoneE164,
-        reference: req.reference,
-        metadata: { reference: req.reference },
-      },
-      req.idempotencyKey,
-    );
+    const body: Record<string, unknown> = {
+      name: req.label.slice(0, 60),
+      mode: 'one_time',
+      amount: { currency: req.currency, value: req.amountMinor },
+      duration: this.config.codeDuration,
+      authorizedProviders: req.network
+        ? [this.config.providerIds[req.network]]
+        : Object.values(this.config.providerIds),
+      reference: req.reference,
+      metadata: { reference: req.reference },
+    };
+    if (req.phoneE164) body.authorizedPhoneNumber = req.phoneE164;
+    const result = await this.post('/v1/payment-codes', body, req.idempotencyKey);
     const id = String(result.id ?? '');
     if (!id) throw new RailUnavailableError('Monime returned no payment code id.');
     const ussd = String(result.ussdCode ?? '');
     return {
       providerRef: id,
-      instruction: ussd ? `Dial ${ussd} on ${localNumber(req.phoneE164)} and approve the payment.` : undefined,
+      instruction: !ussd
+        ? undefined
+        : req.phoneE164
+          ? `Dial ${ussd} on ${localNumber(req.phoneE164)} and approve the payment.`
+          : `Dial ${ussd} from your Orange Money or Afrimoney phone and approve the payment.`,
     };
   }
 

@@ -975,6 +975,8 @@ export interface MobileMoneyMovement {
   network: 'orange' | 'africell' | string;
   phone: string;
   payerInstruction: string | null;
+  /** When the code to dial stops working (while it is waiting on the phone). */
+  codeExpiresAt?: string | null;
   failureReason: string | null;
   transactionId: string | null;
   createdAt: string;
@@ -1043,6 +1045,8 @@ export function channelLabel(channel: PaymentChannel): string {
       return 'QMoney';
     case 'bank':
       return 'Bank Transfer';
+    case 'mobile_money':
+      return 'Mobile money';
   }
 }
 

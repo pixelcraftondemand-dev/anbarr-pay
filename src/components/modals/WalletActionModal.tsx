@@ -3,12 +3,10 @@ import {
   api,
   computeTransferFee,
   formatSLE,
-  networkForPhone,
-  ussdCodeIn,
-  type MobileMoneyMovement,
 } from '../../lib/api';
 import { FEATURES } from '../../lib/features';
 import { SecurityChallengeContext, SecurityChallengeModal } from '../SecurityChallengeModal';
+import { AddMoneyFlow } from './AddMoneyFlow';
 import { LinkBankModal } from './LinkBankModal';
 import {
   LinkedBankAccount,
@@ -53,44 +51,6 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [createdLink, setCreatedLink] = useState<PaymentRequest | null>(null);
   const [scaContext, setScaContext] = useState<SecurityChallengeContext | null>(null);
-  // Mobile-money top-up: the number that pays, and the payment waiting for the customer to dial.
-  const [payPhone, setPayPhone] = useState(() => (networkForPhone(user?.phone ?? '') ? user!.phone : ''));
-  const [pendingDeposit, setPendingDeposit] = useState<MobileMoneyMovement | null>(null);
-  const depositKey = useRef<string | null>(null);
-
-  // Ask the server about the waiting top-up until it lands or fails (codes last 30 minutes).
-  useEffect(() => {
-    if (!pendingDeposit || pendingDeposit.status === 'completed' || pendingDeposit.status === 'failed') return;
-    let stopped = false;
-    const startedAt = Date.now();
-    const timer = window.setInterval(async () => {
-      if (stopped) return;
-      if (Date.now() - startedAt > 35 * 60_000) {
-        window.clearInterval(timer);
-        return;
-      }
-      try {
-        const { movement } = await api.getMovement(pendingDeposit.id);
-        if (stopped) return;
-        if (movement.status === 'completed') {
-          stopped = true;
-          window.clearInterval(timer);
-          const snapshot = await api.me();
-          onUpdated(snapshot, `Added ${formatSLE(movement.amount)} to your wallet`);
-          onClose();
-        } else if (movement.status !== pendingDeposit.status) {
-          setPendingDeposit(movement);
-        }
-      } catch {
-        // A dropped connection is common on mobile data: keep asking.
-      }
-    }, 4000);
-    return () => {
-      stopped = true;
-      window.clearInterval(timer);
-    };
-  }, [pendingDeposit, onUpdated, onClose]);
-
   useEffect(() => {
     if (!type) return;
     if (initialChannel) {
@@ -108,6 +68,13 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
   }, [type, initialChannel, linkedBankAccounts]);
 
   if (!type) return null;
+
+  // Adding money has its own screens: choose a source, type the amount, dial one code.
+  if (type === 'deposit') {
+    return (
+      <AddMoneyFlow user={user} availableBalance={availableBalance} onClose={onClose} onUpdated={onUpdated} />
+    );
+  }
 
   const parsedWithdrawAmount = Number(amount.replace(/,/g, '').trim());
   const validWithdrawAmount = Number.isFinite(parsedWithdrawAmount) && parsedWithdrawAmount > 0;
@@ -220,44 +187,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
 
     setSubmitting(true);
     try {
-      if (type === 'deposit') {
-        if (channel === 'bank' && !useManualBank && selectedBank && selectedBank.status !== 'verified') {
-          setError('Verify your linked bank account before funding from it.');
-          setSubmitting(false);
-          return;
-        }
-        const isMobileMoney = channel === 'orange' || channel === 'africell';
-        if (isMobileMoney && !networkForPhone(payPhone)) {
-          setError('Enter the Orange Money or Afrimoney number that will pay, e.g. 076 123456.');
-          setSubmitting(false);
-          return;
-        }
-        // One key per attempt, so a double tap or a retry on a bad connection never charges twice.
-        depositKey.current ??= `dep-${crypto.randomUUID()}`;
-        const res = await api.deposit({
-          amount: numeric,
-          channel,
-          phone: isMobileMoney ? payPhone.trim() : undefined,
-          idempotencyKey: depositKey.current,
-          linkedBankAccountId: usingLinkedBank && selectedBank ? selectedBank.id : undefined,
-          note:
-            noteOrDest.trim() ||
-            (usingLinkedBank && selectedBank
-              ? `Funded from ${selectedBank.bankName}`
-              : 'Wallet deposit'),
-        });
-        if (res.movement) {
-          depositKey.current = null;
-          if (res.movement.status === 'failed') {
-            setError(res.movement.failureReason || 'The payment could not be started. Try again.');
-          } else {
-            setPendingDeposit(res.movement);
-          }
-          return;
-        }
-        if (res.snapshot) onUpdated(res.snapshot, `Added ${formatSLE(numeric)} to your wallet`);
-        onClose();
-      } else if (type === 'payment-link') {
+      if (type === 'payment-link') {
         if (noteOrDest.trim().length < 2) {
           setError('Enter an invoice or order description.');
           setSubmitting(false);
@@ -297,11 +227,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
       <div className="w-full max-w-md max-h-[92vh] overflow-y-auto bg-surface-card border border-border rounded-t-3xl sm:rounded-3xl p-6 shadow-2xl">
         <div className="flex items-center justify-between pb-4 border-b border-border mb-5">
           <h2 className="font-display text-lg font-bold text-ink">
-            {type === 'deposit'
-              ? 'Add Funds to Wallet'
-              : type === 'withdraw'
-                ? 'Withdraw Funds'
-                : 'Create Payment Link'}
+            {type === 'withdraw' ? 'Withdraw Funds' : 'Create Payment Link'}
           </h2>
           <button
             type="button"
@@ -313,16 +239,8 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
           </button>
         </div>
 
-        {pendingDeposit ? (
-          <DepositWaiting
-            movement={pendingDeposit}
-            onRetry={() => {
-              setPendingDeposit(null);
-              setError(null);
-            }}
-            onClose={onClose}
-          />
-        ) : createdLink ? (
+
+        {createdLink ? (
           <div className="space-y-4">
             <div className="p-4 rounded-2xl bg-primary-soft border border-primary/20">
               <div className="text-xs font-semibold text-primary">Payment Link Ready</div>
@@ -389,10 +307,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
                 min="0.01"
                 required
                 value={amount}
-                onChange={(e) => {
-                  setAmount(e.target.value);
-                  depositKey.current = null;
-                }}
+                onChange={(e) => setAmount(e.target.value)}
                 placeholder="0.00"
                 className="w-full h-14 px-4 rounded-xl border border-border-strong bg-surface-card font-mono text-xl font-semibold text-ink tabular-nums focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/25"
               />
@@ -401,7 +316,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
             {type !== 'payment-link' && (
               <div>
                 <span className="block text-sm font-semibold text-ink mb-1.5">
-                  {type === 'deposit' ? 'Funding Source' : 'Payout Destination'}
+                  Payout Destination
                 </span>
                 <div className="grid grid-cols-2 gap-2">
                   {(
@@ -535,40 +450,10 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
               </div>
             )}
 
-            {type === 'deposit' && (channel === 'orange' || channel === 'africell') && (
-              <div>
-                <label htmlFor="modal-pay-phone" className="block text-sm font-semibold text-ink mb-1.5">
-                  Number that pays
-                </label>
-                <input
-                  id="modal-pay-phone"
-                  type="tel"
-                  inputMode="tel"
-                  autoComplete="tel"
-                  required
-                  value={payPhone}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    setPayPhone(next);
-                    depositKey.current = null;
-                    const network = networkForPhone(next);
-                    if (network) setChannel(network);
-                  }}
-                  placeholder="e.g. 076 123456"
-                  className="w-full h-12 px-4 rounded-xl border border-border-strong bg-surface-card text-base text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/25"
-                />
-                <p className="mt-1.5 text-xs text-ink-muted">
-                  You'll get a code to dial on this phone to approve the payment.
-                </p>
-              </div>
-            )}
-
             {(type === 'withdraw' ? !usingLinkedBank : type === 'payment-link' || channel === 'bank') && (
               <div>
                 <label htmlFor="modal-note" className="block text-sm font-semibold text-ink mb-1.5">
-                  {type === 'deposit'
-                    ? 'Reference Note (Optional)'
-                    : type === 'withdraw'
+                  {type === 'withdraw'
                       ? channel === 'bank'
                         ? 'Bank Name & Account Number'
                         : 'Destination Phone Number'
@@ -577,13 +462,11 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
                 <input
                   id="modal-note"
                   type="text"
-                  required={type !== 'deposit' && !usingLinkedBank}
+                  required={!usingLinkedBank}
                   value={noteOrDest}
                   onChange={(e) => setNoteOrDest(e.target.value)}
                   placeholder={
-                    type === 'deposit'
-                      ? 'e.g. Opening float'
-                      : type === 'withdraw'
+                    type === 'withdraw'
                         ? channel === 'bank'
                           ? 'e.g. Rokel Bank 0014829104'
                           : 'e.g. +232 76 123 456'
@@ -622,9 +505,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
               >
                 {submitting
                   ? 'Processing...'
-                  : type === 'deposit'
-                    ? 'Add Funds'
-                    : type === 'withdraw'
+                  : type === 'withdraw'
                       ? 'Withdraw'
                       : 'Create Link'}
               </button>
@@ -655,74 +536,6 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
           }}
         />
       )}
-    </div>
-  );
-};
-
-/** After "Add funds": the code to dial, then the outcome. The parent polls and closes on success. */
-const DepositWaiting: React.FC<{
-  movement: MobileMoneyMovement;
-  onRetry: () => void;
-  onClose: () => void;
-}> = ({ movement, onRetry, onClose }) => {
-  const network = movement.network === 'orange' ? 'Orange Money' : 'Afrimoney';
-  const code = ussdCodeIn(movement.payerInstruction);
-
-  if (movement.status === 'failed') {
-    return (
-      <div className="space-y-4" role="alert">
-        <div className="p-4 rounded-xl bg-danger-soft border border-danger/20">
-          <div className="text-sm font-semibold text-danger">The payment did not go through</div>
-          <p className="text-xs text-ink-muted mt-1">
-            {movement.failureReason || 'No money left your phone. You can try again.'}
-          </p>
-        </div>
-        <div className="flex gap-3">
-          <button type="button" onClick={onClose} className="flex-1 h-12 rounded-full border border-border hover:bg-surface-muted text-base font-semibold text-ink cursor-pointer">
-            Close
-          </button>
-          <button type="button" onClick={onRetry} className="flex-1 h-12 rounded-full bg-primary hover:bg-primary-hover text-on-primary text-base font-semibold font-display cursor-pointer">
-            Try again
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <div className="space-y-4">
-      <div className="text-center">
-        <div className="text-xs text-ink-muted">Add to your wallet</div>
-        <div className="font-display text-2xl font-bold text-ink tabular-nums mt-0.5">{formatSLE(movement.amount)}</div>
-        <div className="text-xs text-ink-muted mt-0.5">from {network} {movement.phone}</div>
-      </div>
-
-      {code ? (
-        <div className="p-4 rounded-xl bg-primary-soft border border-primary/20 text-center">
-          <div className="text-xs font-semibold text-ink">On that phone, dial</div>
-          <div className="font-mono text-2xl font-bold text-primary tracking-wide mt-1 select-all">{code}</div>
-          <p className="text-xs text-ink-muted mt-1.5">then approve the payment with your {network} PIN.</p>
-          <a
-            href={`tel:${code.replace(/#/g, '%23')}`}
-            className="mt-3 inline-flex h-12 items-center justify-center px-5 rounded-full bg-primary text-on-primary text-sm font-semibold"
-          >
-            Dial now
-          </a>
-        </div>
-      ) : (
-        <div className="p-4 rounded-xl bg-surface-muted text-xs text-ink">
-          {movement.payerInstruction || `Approve the payment request on your ${network} phone.`}
-        </div>
-      )}
-
-      <div className="flex items-center justify-center gap-2 text-xs text-ink-muted" role="status" aria-live="polite">
-        <span className="inline-block w-2 h-2 rounded-full bg-primary animate-pulse" aria-hidden="true" />
-        Waiting for your approval. Your balance updates by itself.
-      </div>
-
-      <button type="button" onClick={onClose} className="w-full h-12 rounded-full border border-border hover:bg-surface-muted text-base font-semibold text-ink cursor-pointer">
-        Close. I'll approve later
-      </button>
     </div>
   );
 };

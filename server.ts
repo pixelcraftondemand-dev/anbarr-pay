@@ -2647,7 +2647,11 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
     try {
       let resolution = 'ignored';
-      if (name === 'payment_code.completed' || name === 'payment_code.expired' || name === 'payment_code.cancelled') {
+      if (name === 'payment_code.processed') {
+        // Who paid: an open top-up code learns its network and number here.
+        const channelData = data.processedPaymentData?.channelData ?? {};
+        resolution = await mobileMoney.notePayer(objectId, String(channelData.providerId ?? ''), String(channelData.accountId ?? ''));
+      } else if (name === 'payment_code.completed' || name === 'payment_code.expired' || name === 'payment_code.cancelled') {
         const amount = data.processedPaymentData?.amount ?? data.amount ?? {};
         resolution = await mobileMoney.resolveCollection(
           objectId,
@@ -2723,7 +2727,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
         const key = mobileMoney.idempotencyKeyFrom(req.headers['idempotency-key'] ?? `${user.id}:${Date.now()}`);
         const movement = await mobileMoney.startDeposit(user, {
           channel: req.body?.channel,
-          phone: req.body?.phone ?? user.phone,
+          // No phone: an open code that any Orange Money or Afrimoney number can pay.
+          phone: req.body?.phone,
           amount,
           idempotencyKey: key,
         });

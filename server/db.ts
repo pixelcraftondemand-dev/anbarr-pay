@@ -111,7 +111,7 @@ export interface StoredTransaction {
   amount: number;
   fee: number;
   direction: 'credit' | 'debit';
-  channel: 'anbarr' | 'orange' | 'africell' | 'qmoney' | 'bank';
+  channel: 'anbarr' | 'orange' | 'africell' | 'qmoney' | 'bank' | 'mobile_money';
   counterpartyName: string;
   counterpartyHandle?: string;
   note: string;

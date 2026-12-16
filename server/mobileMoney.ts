@@ -11,6 +11,7 @@ import {
   type StoredUser,
   type WebhookEventType,
 } from './db.ts';
+import { REFUND_HOLD_DAYS } from '../src/lib/refundHold.ts';
 import { RailRefusedError, RailUnavailableError, type MobileMoneyRail, type Network } from './monime.ts';
 
 /**
@@ -608,7 +609,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
         counterpartyName: maskPhone(m.phone),
         note: session.escrow
           ? `Gateway checkout · ${session.title} (held by DealGuard until released)`
-          : `Gateway checkout · ${session.title} (15% reserve SLE ${fromMinor(holdMinor).toFixed(2)})`,
+          : `Gateway checkout · ${session.title} (SLE ${fromMinor(holdMinor).toFixed(2)} held ${REFUND_HOLD_DAYS} days for refunds)`,
         orderId: session.id,
         createdAt: at,
         balanceAfter: merchant.balance,

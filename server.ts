@@ -27,6 +27,8 @@ import {
   type WebhookEventType,
 } from './server/db.ts';
 import { ACCOUNT_HELD_MESSAGE, accountIsHeld, createAdminRouter, isAdminAccount } from './server/admin.ts';
+import { payOutRefundHolds, refundHoldSummary } from './server/refundHold.ts';
+import { REFUND_HOLD_DAYS } from './src/lib/refundHold.ts';
 import { createFundraiserRouter, fundraiserAdmin, fundraiserIdFrom } from './server/fundraisers.ts';
 import { loadIndexTemplate, renderFundraiserHtml } from './server/fundraiserShare.ts';
 import { decideIdCheck, getIdCheck, readIdCheckDetails, saveIdCheck, toSubmissionSummary } from './server/idChecks.ts';
@@ -77,7 +79,7 @@ const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7;
 const SCA_TTL_MS = 120 * 1000;
-const RESERVE_BPS = 1500; // 15% of settled gateway checkouts held in merchant refund reserve
+const RESERVE_BPS = 1500; // 15% of settled gateway checkouts held for refunds; see server/refundHold.ts
 
 const PIN_LOCKOUT_STEPS_MS = [30 * 1000, 5 * 60 * 1000, 30 * 60 * 1000] as const;
 const MAX_PIN_ATTEMPTS_PER_ROUND = 5;
@@ -785,6 +787,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     ]);
     return {
       user: publicUser,
+      refundHold: await refundHoldSummary(db, freshUser),
       kycSubmission: await idCheckSummary(freshUser.id),
       // The app reads this on several screens; it stays empty until linked banks are built.
       linkedBankAccounts: [],
@@ -2788,6 +2791,13 @@ export async function createServerApp(options: AppServerOptions = {}) {
   app.all('/api/internal/rail-sweep', requireCronSecret, asyncHandler(async (_req, res) => {
     const settled = await mobileMoney.checkWaitingPayouts();
     const resent = await mobileMoney.sweepUnsentPayouts();
+    const refundHolds = await payOutRefundHolds(db, {
+      newId,
+      isHeld: async (userId) => (monitorStore ? accountIsHeld(monitorStore, userId) : false),
+    }).catch((err) => {
+      console.error('[refund-hold] payouts could not run:', err);
+      return null;
+    });
     const webhooks = await db.claimDueWebhookDeliveries(50);
     await Promise.all(
       webhooks.map((d) =>
@@ -2795,7 +2805,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       ),
     );
     await guard?.sweep().catch((err) => console.error('[guard] daily check failed:', err));
-    res.json({ resent, settled, webhooks: webhooks.length });
+    res.json({ resent, settled, refundHolds, webhooks: webhooks.length });
   }));
   // Operator check of the Monime connection. Never returns the token, Space id or secret.
   app.get('/api/internal/rail-status', requireCronSecret, asyncHandler(async (_req, res) => {
@@ -4823,7 +4833,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
           counterpartyHandle: '@' + freshPayer.handle,
           note: sessionRecord.escrow
             ? `Gateway checkout · ${sessionRecord.title} (held by DealGuard until released)`
-            : `Gateway checkout · ${sessionRecord.title} (15% reserve SLE ${fromMinor(reserveMinor).toFixed(2)})`,
+            : `Gateway checkout · ${sessionRecord.title} (SLE ${fromMinor(reserveMinor).toFixed(2)} held ${REFUND_HOLD_DAYS} days for refunds)`,
           orderId: sessionRecord.id,
           createdAt: nowIso,
           balanceAfter: merchant.balance,

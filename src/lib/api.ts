@@ -1079,6 +1079,8 @@ export function txTypeLabel(type: TransactionType): string {
       return 'Escrow Released';
     case 'escrow_refund':
       return 'Escrow Refunded';
+    case 'reserve_release':
+      return 'Held money paid';
     case 'card_load':
       return 'Card Funded';
     case 'card_unload':

@@ -83,6 +83,7 @@ function txIconName(tx: LedgerTransaction): string {
     case 'transfer_out':
       return 'arrow_outward';
     case 'gateway_checkout':
+    case 'reserve_release':
       return 'storefront';
   }
 }
@@ -469,6 +470,20 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                     ]
                       .filter(Boolean)
                       .join(' · ')}
+                  </p>
+                )}
+
+                {!balanceHidden && !isAppSwitcherHidden && snapshot.refundHold && (
+                  <p className="text-xs text-white/75">
+                    {formatSLE(snapshot.refundHold.amount)} from shop sales held for refunds.{' '}
+                    {snapshot.refundHold.nextAmount < snapshot.refundHold.amount
+                      ? `${formatSLE(snapshot.refundHold.nextAmount)} arrives`
+                      : 'It arrives'}{' '}
+                    on{' '}
+                    {new Date(snapshot.refundHold.nextPayoutAt).toLocaleDateString('en-GB', {
+                      weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC',
+                    })}
+                    .
                   </p>
                 )}
 

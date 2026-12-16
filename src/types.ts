@@ -56,6 +56,7 @@ export type TransactionType =
   | 'transfer_in'
   | 'escrow_hold'
   | 'escrow_release'
+  | 'reserve_release'
   | 'escrow_refund'
   | 'card_load'
   | 'card_unload'
@@ -475,6 +476,8 @@ export interface FundraiserUpdate {
 
 export interface WorkspaceSnapshot {
   user: UserProfile;
+  /** Shops only: the 15% of recent sales kept back for refunds, and when the next part is paid. */
+  refundHold?: { amount: number; nextAmount: number; nextPayoutAt: string; days: number } | null;
   kycSubmission: KycSubmissionSummary | null;
   linkedBankAccounts: LinkedBankAccount[];
   transactions: LedgerTransaction[];

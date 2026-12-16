@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { isAdminAccount } from './admin.ts';
 import { fromMinor, toMinor, type AnbarrDatabase, type ClosedAccount, type StoredUser } from './db.ts';
 import { RECORDS_KEPT_YEARS } from '../src/config/company.ts';
+import { REFUND_HOLD_DAYS } from '../src/lib/refundHold.ts';
 
 /**
  * Deleting an account. Payment rows must outlive the customer, so the users row stays as an empty
@@ -102,7 +103,7 @@ export async function findDeletionBlockers(db: AnbarrDatabase, user: StoredUser)
     blockers.push({
       code: 'SHOP_RESERVE',
       title: `${money(user.reservedBalance)} from your shop sales is held for refunds`,
-      fix: 'Contact us from the Help page so we can settle it with you first.',
+      fix: `It goes into your wallet about ${REFUND_HOLD_DAYS} days after each sale. Cash it out then, and try again.`,
     });
   }
   return blockers;

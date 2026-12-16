@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
 import { COMPANY, hasSupportContact } from '../../config/company';
+import { REFUND_HOLD_DAYS } from '../../lib/refundHold';
 import { DELETION_KEEPS, DELETION_REMOVES, KEPT_FOR } from '../../lib/accountDeletion';
 import {
   INFO_PAGE_META,
@@ -246,6 +247,12 @@ const TermsPage: React.FC = () => (
         When you pay a shop with a protected order, we hold your payment until you confirm you received what you
         bought, or until the order is refunded. If something goes wrong, contact the shop first, then us.
       </p>
+      <p>
+        If you run a shop: for other sales through our checkout, most of the money is yours straight away and 15% is
+        held for refunds. It goes into your wallet on the first morning after{' '}
+        <Strong>{REFUND_HOLD_DAYS} days</Strong>, less anything you refunded. You can still refund a buyer after that,
+        from your own balance.
+      </p>
     </Section>
 
     <Section title="5. What you must not do">
@@ -398,7 +405,7 @@ const DeleteAccountPage: React.FC<{ onOpenApp: () => void }> = ({ onOpenApp }) =
           'No payment is still in progress.',
           'Every protected order is confirmed or refunded.',
           'Your fundraisers are closed and the money is withdrawn.',
-          'If you sell through Anbarr Pay, money held for refunds has been settled with us.',
+          `If you sell through Anbarr Pay, money held for refunds has reached your wallet. This takes about ${REFUND_HOLD_DAYS} days after a sale.`,
         ]}
       />
     </Section>

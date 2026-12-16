@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS transactions (
       'card_unload',
       'bill_payment',
       'gateway_checkout',
+      'reserve_release',
       'fundraiser_contribution'
     )
   ),

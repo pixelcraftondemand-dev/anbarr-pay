@@ -144,13 +144,26 @@ test('a cancelled DealGuard order puts all the money back in the wallet that pai
   }
 });
 
-test('an ordinary wallet checkout still keeps only the 15% reserve', async () => {
+test('an ordinary wallet checkout keeps 15% back, and the daily run pays it out after 3 days', async () => {
   const app = await start();
+  process.env.CRON_SECRET = 'cron-secret-for-tests-123';
   try {
     const checkout = await app.newCheckout(100, false);
     assert.equal((await app.pay(checkout.id, await app.authorize(checkout.id))).status, 201);
     assert.deepEqual(await app.money(app.merchant.userId), { balance: 85, reserved: 15 });
+    assert.deepEqual((await app.sweep()).refundHolds, { shops: 0, amount: 0 });
+
+    const sold = (await app.memDb.getCheckoutSessionById(checkout.id))!;
+    await app.memDb.updateCheckoutSession({ ...sold, paidAt: new Date(Date.now() - 3 * 86_400_000).toISOString() });
+    assert.deepEqual((await app.sweep()).refundHolds, { shops: 1, amount: 15 });
+    assert.deepEqual(await app.money(app.merchant.userId), { balance: 100, reserved: 0 });
+
+    // The buyer can still be refunded, now from the shop's own balance.
+    assert.equal((await app.shop('/api/v1/refunds', { sessionId: checkout.id })).status, 201);
+    assert.deepEqual(await app.money(app.merchant.userId), { balance: 0, reserved: 0 });
+    assert.deepEqual(await app.money(app.buyer.userId), { balance: 1000, reserved: 0 });
   } finally {
+    delete process.env.CRON_SECRET;
     await app.stop();
   }
 });

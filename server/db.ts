@@ -4,6 +4,7 @@ import {
   asc,
   desc,
   eq,
+  gt,
   gte,
   ilike,
   inArray,
@@ -144,6 +145,7 @@ export interface StoredTransaction {
     | 'card_unload'
     | 'bill_payment'
     | 'gateway_checkout'
+    | 'reserve_release'
     | 'fundraiser_contribution'
     | 'fundraiser_payout';
   /** pending: a withdrawal sent to the rail and not yet confirmed; failed: it was reversed. */
@@ -1308,6 +1310,46 @@ export class AnbarrDatabase {
   }
 
   /** Shop checkouts this account paid or sold whose money is still held. */
+  /** The checkouts that still hold back a shop's 15%. DealGuard payments are not among them. */
+  private refundHoldFilter(paidBefore?: string) {
+    return and(
+      eq(checkoutSessions.status, 'paid'),
+      eq(checkoutSessions.escrow, false),
+      gt(checkoutSessions.reservedAmountMinor, 0),
+      isNotNull(checkoutSessions.paidAt),
+      paidBefore ? lte(checkoutSessions.paidAt, paidBefore) : undefined,
+    );
+  }
+
+  public async listShopsWithDueRefundHolds(paidBefore: string): Promise<string[]> {
+    try {
+      const rows = await this.conn
+        .selectDistinct({ id: checkoutSessions.merchantId })
+        .from(checkoutSessions)
+        .where(this.refundHoldFilter(paidBefore));
+      return rows.map((r) => r.id);
+    } catch (err) {
+      this.wrapDbError('listShopsWithDueRefundHolds', err);
+    }
+  }
+
+  public async listRefundHolds(
+    merchantId: string,
+    opts: { paidBefore?: string; forUpdate?: boolean } = {},
+  ): Promise<StoredCheckoutSession[]> {
+    try {
+      const base = this.conn
+        .select()
+        .from(checkoutSessions)
+        .where(and(eq(checkoutSessions.merchantId, merchantId), this.refundHoldFilter(opts.paidBefore)))
+        .orderBy(checkoutSessions.id);
+      const rows = opts.forUpdate && this.txStorage.getStore() ? await base.for('update') : await base;
+      return rows.map((r) => this.mapCheckoutSessionRow(r));
+    } catch (err) {
+      this.wrapDbError('listRefundHolds', err);
+    }
+  }
+
   public async countHeldCheckouts(userId: string): Promise<number> {
     try {
       const rows = await this.conn

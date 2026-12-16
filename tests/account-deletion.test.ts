@@ -201,7 +201,7 @@ test('Each unfinished thing refuses the deletion and says what to do first', asy
     { name: 'a paused fundraiser', code: 'ACTIVE_FUNDRAISER', says: /not closed/, set: (app, me) => app.db.insertFundraiser(fundraiser(me, { status: 'paused' })) },
     { name: 'money in a closed fundraiser', code: 'FUNDRAISER_BALANCE', says: /still has money.*withdraw/, set: (app, me) => app.db.insertFundraiser(fundraiser(me, { balance: 10 })) },
     { name: 'a fundraiser under review', code: 'FUNDRAISER_REVIEW', says: /reviewing.*Contact us/, set: (app, me) => app.db.insertFundraiser(fundraiser(me, { status: 'taken_down', balance: 10 })) },
-    { name: 'a shop reserve', code: 'SHOP_RESERVE', says: /held for refunds.*Contact us/, set: (app, me) => app.change(me, { reservedBalance: 15 }) },
+    { name: 'a shop reserve', code: 'SHOP_RESERVE', says: /held for refunds.*3 days after each sale/, set: (app, me) => app.change(me, { reservedBalance: 15 }) },
   ];
   for (const c of cases) {
     const app = await startTestApp();

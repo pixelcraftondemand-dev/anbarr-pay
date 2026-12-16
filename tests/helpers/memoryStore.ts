@@ -466,6 +466,20 @@ export class MemoryAnbarrDatabase {
     return moving.length + pending.length;
   }
 
+  public async listRefundHolds(merchantId: string | null, opts: { paidBefore?: string } = {}): Promise<StoredCheckoutSession[]> {
+    return Array.from(this.checkoutSessions.values())
+      .filter(
+        (s) =>
+          (merchantId === null || s.merchantId === merchantId) && s.status === 'paid' && !s.escrow &&
+          s.reservedAmount > 0 && Boolean(s.paidAt) && (!opts.paidBefore || s.paidAt! <= opts.paidBefore),
+      )
+      .map((s) => clone(s));
+  }
+
+  public async listShopsWithDueRefundHolds(paidBefore: string): Promise<string[]> {
+    return [...new Set((await this.listRefundHolds(null, { paidBefore })).map((s) => s.merchantId))];
+  }
+
   public async countHeldCheckouts(userId: string): Promise<number> {
     return Array.from(this.checkoutSessions.values()).filter(
       (s) => (s.merchantId === userId || s.payerId === userId) && s.escrowStatus === 'held',

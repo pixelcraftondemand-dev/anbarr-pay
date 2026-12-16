@@ -8,6 +8,8 @@ import { FEATURES } from '../../lib/features';
 import { SecurityChallengeContext, SecurityChallengeModal } from '../SecurityChallengeModal';
 import { AddMoneyFlow } from './AddMoneyFlow';
 import { LinkBankModal } from './LinkBankModal';
+import { NetworkFromNumber } from '../NetworkFromNumber';
+import { isCompleteNumber, networkFromStart, type MobileNetwork } from '../../lib/networks';
 import {
   LinkedBankAccount,
   PaymentChannel,
@@ -40,7 +42,8 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
   onPaymentLinkCreated,
 }) => {
   const [amount, setAmount] = useState('');
-  const [channel, setChannel] = useState<PaymentChannel>(initialChannel || 'orange');
+  const [toBank, setToBank] = useState(initialChannel === 'bank');
+  const [pickedNetwork, setPickedNetwork] = useState<MobileNetwork | null>(null);
   const [noteOrDest, setNoteOrDest] = useState('');
   const [selectedBankId, setSelectedBankId] = useState<string>('');
   const [useManualBank, setUseManualBank] = useState(false);
@@ -54,7 +57,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
   useEffect(() => {
     if (!type) return;
     if (initialChannel) {
-      setChannel(initialChannel);
+      setToBank(initialChannel === 'bank');
     }
     const primaryVerified =
       linkedBankAccounts.find((b) => b.isPrimary && b.status === 'verified') ||
@@ -75,6 +78,10 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
       <AddMoneyFlow user={user} availableBalance={availableBalance} onClose={onClose} onUpdated={onUpdated} />
     );
   }
+
+  // The number says which network it is on; the customer picks only when it does not.
+  const network = networkFromStart(noteOrDest) ?? pickedNetwork;
+  const channel: PaymentChannel = toBank ? 'bank' : network ?? 'mobile_money';
 
   const parsedWithdrawAmount = Number(amount.replace(/,/g, '').trim());
   const validWithdrawAmount = Number.isFinite(parsedWithdrawAmount) && parsedWithdrawAmount > 0;
@@ -126,6 +133,17 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
             : 'Enter a destination phone number.',
         );
         return;
+      }
+
+      if (channel !== 'bank') {
+        if (!isCompleteNumber(dest)) {
+          setError('Enter the full phone number, e.g. 076 123 456.');
+          return;
+        }
+        if (channel !== 'orange' && channel !== 'africell') {
+          setError(channel === 'qmoney' ? 'Enter an Orange Money or Afrimoney number.' : 'Choose the network for this number.');
+          return;
+        }
       }
 
       let activeUser = user;
@@ -315,27 +333,19 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
               />
             </div>
 
-            {type !== 'payment-link' && (
+            {FEATURES.linkedBanks && type !== 'payment-link' && (
               <div>
-                <span className="block text-sm font-semibold text-ink mb-1.5">
-                  Payout Destination
-                </span>
+                <span className="block text-sm font-semibold text-ink mb-1.5">Payout Destination</span>
                 <div className="grid grid-cols-2 gap-2">
-                  {(
-                    [
-                      ['orange', 'Orange Money'],
-                      ['africell', 'Afrimoney'],
-                      ...(FEATURES.linkedBanks ? [['bank', 'Bank Transfer']] : []),
-                    ] as Array<[PaymentChannel, string]>
-                  ).map(([val, label]) => (
+                  {([[false, 'Mobile money'], [true, 'Bank Transfer']] as Array<[boolean, string]>).map(([bank, label]) => (
                     <button
-                      key={val}
+                      key={label}
                       type="button"
-                      aria-pressed={channel === val}
-                      onClick={() => setChannel(val)}
+                      aria-pressed={toBank === bank}
+                      onClick={() => setToBank(bank)}
                       className={`h-12 px-3 rounded-xl border text-sm font-semibold transition-colors cursor-pointer ${
-                        channel === val
-                          ? 'border-primary bg-primary-soft text-primary font-semibold'
+                        toBank === bank
+                          ? 'border-primary bg-primary-soft text-primary'
                           : 'border-border bg-surface-card text-ink-muted hover:text-ink'
                       }`}
                     >
@@ -463,19 +473,32 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
                 </label>
                 <input
                   id="modal-note"
-                  type="text"
+                  type={type === 'withdraw' && !toBank ? 'tel' : 'text'}
+                  aria-describedby={type === 'withdraw' && !toBank ? 'modal-network' : undefined}
                   required={!usingLinkedBank}
                   value={noteOrDest}
-                  onChange={(e) => setNoteOrDest(e.target.value)}
+                  onChange={(e) => {
+                    setNoteOrDest(e.target.value);
+                    setPickedNetwork(null);
+                  }}
                   placeholder={
                     type === 'withdraw'
                         ? channel === 'bank'
                           ? 'e.g. Rokel Bank 0014829104'
-                          : 'e.g. +232 76 123 456'
+                          : '076 123 456'
                         : 'e.g. Invoice #104 — Monthly Retainer'
                   }
                   className="w-full h-12 px-4 rounded-xl border border-border-strong bg-surface-card text-base text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/25"
                 />
+                {type === 'withdraw' && !toBank && (
+                  <NetworkFromNumber
+                    id="modal-network"
+                    phone={noteOrDest}
+                    networks={['orange', 'africell']}
+                    picked={pickedNetwork}
+                    onPick={setPickedNetwork}
+                  />
+                )}
               </div>
             )}
 

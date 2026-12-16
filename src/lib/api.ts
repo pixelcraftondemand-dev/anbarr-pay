@@ -34,6 +34,8 @@ import type {
   WorkspaceSnapshot,
 } from '../types';
 
+import { isCompleteNumber, networkFromStart } from './networks';
+
 let authToken: string | null = null;
 
 export function setAuthToken(token: string | null): void {
@@ -1004,13 +1006,9 @@ export function ussdCodeIn(instruction: string | null | undefined): string | nul
 
 /** The network a Sierra Leone number belongs to, or null when the prefix is not known. */
 export function networkForPhone(raw: string): 'orange' | 'africell' | null {
-  const digits = raw.replace(/\D/g, '');
-  const local = digits.startsWith('232') ? digits.slice(3) : digits.startsWith('0') ? digits.slice(1) : digits;
-  if (local.length !== 8) return null;
-  const prefix = local.slice(0, 2);
-  if (['72', '73', '74', '75', '76', '78', '79'].includes(prefix)) return 'orange';
-  if (['30', '33', '34', '77', '80', '88', '99'].includes(prefix)) return 'africell';
-  return null;
+  if (!isCompleteNumber(raw)) return null;
+  const network = networkFromStart(raw);
+  return network === 'orange' || network === 'africell' ? network : null;
 }
 
 export function computeTransferFee(channel: PaymentChannel, amount: number): number {

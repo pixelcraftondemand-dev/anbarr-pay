@@ -3083,6 +3083,15 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.status(400).json({ error: 'Recipient @handle, phone number, or account is required.' });
       return;
     }
+    // Without a payout rail nobody would actually be paid, so production refuses, as cash-out does.
+    if (channel !== 'anbarr' && IS_PROD && !process.env.PAYOUT_RAIL_WEBHOOK_URL?.trim()) {
+      res.status(503).json({
+        error: channel === 'orange' || channel === 'africell'
+          ? 'Sending to mobile money is not available here yet. Use Cash out to send to this number.'
+          : 'Sending there is not available yet.',
+      });
+      return;
+    }
 
     const scaCheck = await consumeAndVerifySca(
       sender.id,

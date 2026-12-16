@@ -13,6 +13,7 @@ import {
 } from './db.ts';
 import { REFUND_HOLD_DAYS } from '../src/lib/refundHold.ts';
 import { RailRefusedError, RailUnavailableError, type MobileMoneyRail, type Network } from './monime.ts';
+import { networkFromStart } from '../src/lib/networks.ts';
 
 /**
  * Money between Anbarr Pay and a mobile-money phone, through the configured rail (Monime).
@@ -90,13 +91,16 @@ export function accountPhone(raw: unknown): string | null {
   }
 }
 
-/** The app's channel ids ('orange', 'africell'), or none: then the network is read from the number. */
+/**
+ * The network is read from the number; the caller's channel ('orange', 'africell') only counts for
+ * a prefix we do not know. So money never goes to Afrimoney for an Orange number, or the reverse.
+ */
 export function networkFor(channel: unknown, phoneE164: string): Network {
+  const known = networkFromStart(phoneE164);
+  if (known === 'orange' || known === 'africell') return known;
+  if (known) throw new MobileMoneyError('QMoney numbers are not supported yet. Use an Orange Money or Afrimoney number.', 400);
   const c = String(channel ?? '').trim().toLowerCase().replace('_money', '').replace('afrimoney', 'africell');
   if (c === 'orange' || c === 'africell') return c;
-  const prefix = phoneE164.slice(4, 6);
-  if (['72', '73', '74', '75', '76', '78', '79'].includes(prefix)) return 'orange';
-  if (['30', '33', '34', '77', '80', '88', '99'].includes(prefix)) return 'africell';
   throw new MobileMoneyError('That number is not on Orange Money or Afrimoney. Choose the network.', 400);
 }
 

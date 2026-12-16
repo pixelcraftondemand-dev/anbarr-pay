@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { AuthGate } from '../AuthGate';
 import { SecurityChallengeContext, SecurityChallengeModal } from '../SecurityChallengeModal';
+import { NetworkFromNumber } from '../NetworkFromNumber';
+import { isCompleteNumber, networkFromStart, type MobileNetwork } from '../../lib/networks';
 import { api, channelLabel, computeTransferFee, formatSLE } from '../../lib/api';
 import {
   DirectoryUser,
@@ -9,6 +11,21 @@ import {
   ScreenId,
   WorkspaceSnapshot,
 } from '../../types';
+
+type SendTo = 'anbarr' | 'mobile' | 'bank';
+
+const SEND_NETWORKS: MobileNetwork[] = ['orange', 'africell', 'qmoney'];
+
+/** A phone's network comes from its digits; the customer's pick counts only when those are unknown. */
+const channelFor = (to: SendTo, phone: string, picked: MobileNetwork | null): PaymentChannel =>
+  to === 'mobile' ? networkFromStart(phone) ?? picked ?? 'mobile_money' : to;
+
+const mobileProblem = (phone: string, channel: PaymentChannel): string | null =>
+  !isCompleteNumber(phone)
+    ? 'Enter the full phone number, e.g. 076 123 456.'
+    : channel === 'mobile_money'
+      ? 'Choose the network for this number.'
+      : null;
 
 interface SendPaymentScreenProps {
   snapshot: WorkspaceSnapshot | null;
@@ -25,8 +42,10 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
   onNavigate,
   onSelectTransaction,
 }) => {
-  const [channel, setChannel] = useState<PaymentChannel>('anbarr');
+  const [sendTo, setSendTo] = useState<SendTo>('anbarr');
+  const [pickedNetwork, setPickedNetwork] = useState<MobileNetwork | null>(null);
   const [recipientInput, setRecipientInput] = useState('');
+  const channel = channelFor(sendTo, recipientInput, pickedNetwork);
   const [recipientName, setRecipientName] = useState('');
   const [amountInput, setAmountInput] = useState('');
   const [note, setNote] = useState('');
@@ -42,7 +61,9 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
   const [showAddRecipient, setShowAddRecipient] = useState(false);
   const [newRecName, setNewRecName] = useState('');
   const [newRecAccount, setNewRecAccount] = useState('');
-  const [newRecChannel, setNewRecChannel] = useState<PaymentChannel>('anbarr');
+  const [newRecTo, setNewRecTo] = useState<SendTo>('anbarr');
+  const [newRecPicked, setNewRecPicked] = useState<MobileNetwork | null>(null);
+  const newRecChannel = channelFor(newRecTo, newRecAccount, newRecPicked);
 
   useEffect(() => {
     if (!snapshot || channel !== 'anbarr') {
@@ -82,6 +103,11 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
     setError(null);
     if (!recipientInput.trim()) {
       setError('Enter a recipient @handle, phone number, or bank account.');
+      return;
+    }
+    const numberProblem = sendTo === 'mobile' ? mobileProblem(recipientInput, channel) : null;
+    if (numberProblem) {
+      setError(numberProblem);
       return;
     }
     if (!isAmountValid) {
@@ -143,6 +169,12 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
 
   const handleSaveRecipient = async (e: React.FormEvent) => {
     e.preventDefault();
+    const numberProblem = newRecTo === 'mobile' ? mobileProblem(newRecAccount, newRecChannel) : null;
+    if (numberProblem) {
+      setError(numberProblem);
+      return;
+    }
+    setError(null);
     try {
       const res = await api.addRecipient({
         name: newRecName.trim(),
@@ -152,6 +184,7 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
       onSnapshotUpdate(res.snapshot, `Saved ${newRecName.trim()}`);
       setNewRecName('');
       setNewRecAccount('');
+      setNewRecPicked(null);
       setShowAddRecipient(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save recipient.');
@@ -296,22 +329,21 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
           >
             <div>
               <span className="block text-xs font-semibold text-ink mb-2">Send to</span>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              <div className="grid grid-cols-3 gap-2">
                 {(
                   [
                     ['anbarr', 'Anbarr Pay'],
-                    ['orange', 'Orange Money'],
-                    ['africell', 'Afrimoney'],
-                    ['qmoney', 'QMoney'],
+                    ['mobile', 'Mobile money'],
                     ['bank', 'Bank account'],
-                  ] as Array<[PaymentChannel, string]>
+                  ] as Array<[SendTo, string]>
                 ).map(([val, label]) => (
                   <button
                     key={val}
                     type="button"
-                    onClick={() => setChannel(val)}
-                    className={`h-10 px-3 rounded-lg border text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                      channel === val
+                    aria-pressed={sendTo === val}
+                    onClick={() => setSendTo(val)}
+                    className={`min-h-12 px-1.5 rounded-xl border text-sm leading-tight font-semibold transition-colors cursor-pointer ${
+                      sendTo === val
                         ? 'border-primary bg-primary-soft text-primary'
                         : 'border-border bg-surface-card text-ink-muted hover:text-ink'
                     }`}
@@ -332,22 +364,34 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
               </label>
               <input
                 id="send-recipient"
-                type="text"
+                type={sendTo === 'mobile' ? 'tel' : 'text'}
+                aria-describedby={sendTo === 'mobile' ? 'send-network' : undefined}
                 required
                 value={recipientInput}
                 onChange={(e) => {
                   setRecipientInput(e.target.value);
                   setRecipientName('');
+                  setPickedNetwork(null);
                 }}
                 placeholder={
                   channel === 'anbarr'
                     ? '@name or email'
                     : channel === 'bank'
                       ? 'Account number and bank name'
-                      : '+232 76 000 000'
+                      : '076 123 456'
                 }
                 className="w-full h-10 px-3 rounded-lg border border-border bg-surface-card text-sm text-ink placeholder:text-ink-subtle focus:outline-none focus:border-primary"
               />
+
+              {sendTo === 'mobile' && (
+                <NetworkFromNumber
+                  id="send-network"
+                  phone={recipientInput}
+                  networks={SEND_NETWORKS}
+                  picked={pickedNetwork}
+                  onPick={setPickedNetwork}
+                />
+              )}
 
               {channel === 'anbarr' && directoryMatches.length > 0 && (
                 <div className="mt-2 border border-border rounded-lg divide-y divide-border bg-surface">
@@ -528,16 +572,23 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
                   className="w-full h-9 px-3 rounded-lg border border-border bg-surface-card text-xs text-ink"
                 />
                 <select
-                  value={newRecChannel}
-                  onChange={(e) => setNewRecChannel(e.target.value as PaymentChannel)}
+                  aria-label="Where to send"
+                  value={newRecTo}
+                  onChange={(e) => setNewRecTo(e.target.value as SendTo)}
                   className="w-full h-9 px-3 rounded-lg border border-border bg-surface-card text-xs text-ink"
                 >
                   <option value="anbarr">Anbarr Pay</option>
-                  <option value="orange">Orange Money</option>
-                  <option value="africell">Afrimoney</option>
-                  <option value="qmoney">QMoney</option>
+                  <option value="mobile">Mobile money</option>
                   <option value="bank">Bank Transfer</option>
                 </select>
+                {newRecTo === 'mobile' && (
+                  <NetworkFromNumber
+                    phone={newRecAccount}
+                    networks={SEND_NETWORKS}
+                    picked={newRecPicked}
+                    onPick={setNewRecPicked}
+                  />
+                )}
                 <button
                   type="submit"
                   className="w-full h-9 rounded-lg bg-primary hover:bg-primary-hover text-on-primary text-xs font-semibold cursor-pointer"
@@ -564,7 +615,9 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        setChannel(rec.channel);
+                        const mobile = rec.channel !== 'anbarr' && rec.channel !== 'bank';
+                        setSendTo(mobile ? 'mobile' : (rec.channel as SendTo));
+                        setPickedNetwork(mobile ? (rec.channel as MobileNetwork) : null);
                         setRecipientInput(rec.handleOrAccount);
                         setRecipientName(rec.name);
                       }}

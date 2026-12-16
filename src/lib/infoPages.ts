@@ -1,15 +1,24 @@
-/** The public information pages: anbarrpay.com/help, /terms and /privacy. */
-export type InfoPageId = 'help' | 'terms' | 'privacy';
+/** The public information pages: anbarrpay.com/help, /terms, /privacy and /delete-account. */
+export type InfoPageId = 'help' | 'terms' | 'privacy' | 'delete-account';
 
-const PATHS: Record<InfoPageId, string> = { help: '/help', terms: '/terms', privacy: '/privacy' };
+const PATHS: Record<InfoPageId, string> = {
+  help: '/help',
+  terms: '/terms',
+  privacy: '/privacy',
+  'delete-account': '/delete-account',
+};
 
 export const INFO_PAGE_TITLES: Record<InfoPageId, string> = {
   help: 'Help',
   terms: 'Terms of Service',
   privacy: 'Privacy Policy',
+  'delete-account': 'Delete your account',
 };
 
 export const INFO_PAGES = Object.keys(PATHS) as InfoPageId[];
+
+/** The pages every screen links to at the bottom. Deleting an account is reached from settings and Help. */
+export const FOOTER_PAGES: InfoPageId[] = ['help', 'terms', 'privacy'];
 
 export const SITE_ORIGIN = 'https://anbarrpay.com';
 
@@ -44,6 +53,12 @@ export const INFO_PAGE_META: Record<InfoPageId, PageMeta> = {
     title: 'Privacy Policy | Anbarr Pay',
     description:
       'What Anbarr Pay collects when you use it, why, who it is shared with and the choices you have. We do not sell your information.',
+  },
+  'delete-account': {
+    path: PATHS['delete-account'],
+    title: 'Delete your account | Anbarr Pay',
+    description:
+      'How to delete your Anbarr Pay account, what is removed, what we must keep and for how long.',
   },
 };
 

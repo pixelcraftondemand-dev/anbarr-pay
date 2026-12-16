@@ -1,9 +1,11 @@
 import React, { useEffect } from 'react';
 import { COMPANY, hasSupportContact } from '../../config/company';
+import { DELETION_KEEPS, DELETION_REMOVES, KEPT_FOR } from '../../lib/accountDeletion';
 import {
   INFO_PAGE_META,
   INFO_PAGE_TITLES as TITLES,
   INFO_PAGES,
+  infoPageFor,
   infoPagePath,
   pageUrl,
   type InfoPageId,
@@ -127,6 +129,16 @@ const QUESTIONS: Array<{ q: string; a: React.ReactNode }> = [
       <>
         Contact us at once so we can pause your account. Nobody can open your wallet without your PIN, and you can
         sign in again on a new phone.
+      </>
+    ),
+  },
+  {
+    q: 'How do I delete my account?',
+    a: (
+      <>
+        Open your account from your initials at the top of your wallet, then tap <Strong>Delete account</Strong>. You
+        can read <a className="font-semibold text-primary hover:underline" href={infoPagePath('delete-account')}>what is removed and what we keep</a>{' '}
+        first.
       </>
     ),
   },
@@ -262,8 +274,15 @@ const TermsPage: React.FC = () => (
 
     <Section title="8. Changes and closing your account">
       <p>
-        We may update these terms. We will let you know before an important change applies to you. You can
-        close your account at any time by contacting us; cash out your balance first.
+        We may update these terms. We will let you know before an important change applies to you.
+      </p>
+      <p>
+        You can delete your account at any time: open your account in the app and tap{' '}
+        <Strong>Delete account</Strong>. First move out your balance, let payments in progress finish, settle any
+        protected order and close your fundraisers. Deleting cannot be undone. We keep payment records for{' '}
+        <Strong>{KEPT_FOR}</Strong> afterwards, and{' '}
+        <a className="font-semibold text-primary hover:underline" href={infoPagePath('delete-account')}>this page</a>{' '}
+        lists what is removed and what is kept.
       </p>
     </Section>
 
@@ -318,15 +337,20 @@ const PrivacyPage: React.FC = () => (
 
     <Section title="Where it is kept and for how long">
       <p>
-        Your information is stored on servers in Europe. We keep it while your account is open, and afterwards for as
-        long as the law requires us to keep financial records.
+        Your information is stored on servers in Europe. We keep it while your account is open.
+      </p>
+      <p>
+        When you delete your account we remove the details we no longer need. For <Strong>{KEPT_FOR}</Strong> after that
+        we keep your payment records, the name, @name and phone number they belong to, and your ID details if you sent
+        them, because payment companies must keep these records. Copies in our backups clear within 30 days.
       </p>
     </Section>
 
     <Section title="Your choices">
       <p>
-        You can see and correct your details in the app, ask us for a copy of what we hold, or ask us to close your
-        account. Contact us <ContactLine />.
+        You can see and correct your details in the app, and{' '}
+        <a className="font-semibold text-primary hover:underline" href={infoPagePath('delete-account')}>delete your account</a>{' '}
+        there at any time. To ask for a copy of what we hold, contact us <ContactLine />.
       </p>
     </Section>
 
@@ -339,12 +363,73 @@ const PrivacyPage: React.FC = () => (
   </div>
 );
 
+// ---------------- Delete your account ----------------
+
+const DeleteAccountPage: React.FC<{ onOpenApp: () => void }> = ({ onOpenApp }) => (
+  <div className="space-y-7">
+    <p className="text-[15px] leading-relaxed text-ink-muted">
+      You can delete your Anbarr Pay account yourself, in the Anbarr Pay app or here on the website. It takes a minute
+      and cannot be undone.
+    </p>
+
+    <Section title="How to delete it">
+      <ol className="list-decimal space-y-1.5 pl-5 marker:font-semibold marker:text-ink">
+        <li>Open the app, or sign in at anbarrpay.com.</li>
+        <li>Tap your initials at the top of your wallet to open your account.</li>
+        <li>
+          Scroll to the bottom and tap <Strong>Delete account</Strong>.
+        </li>
+        <li>Read what is removed and kept, then enter your PIN.</li>
+      </ol>
+      <button
+        type="button"
+        onClick={onOpenApp}
+        className="mt-2 min-h-12 rounded-2xl bg-primary px-5 text-sm font-semibold text-on-primary hover:bg-primary-hover cursor-pointer"
+      >
+        Open Anbarr Pay
+      </button>
+    </Section>
+
+    <Section title="Before you start">
+      <p>Your account can be deleted once all of these are settled. The app tells you if one is left.</p>
+      <List
+        items={[
+          'Your wallet and cards are empty. Cash the money out or send it to someone.',
+          'No payment is still in progress.',
+          'Every protected order is confirmed or refunded.',
+          'Your fundraisers are closed and the money is withdrawn.',
+          'If you sell through Anbarr Pay, money held for refunds has been settled with us.',
+        ]}
+      />
+    </Section>
+
+    <Section title="What is removed straight away">
+      <List items={DELETION_REMOVES} />
+      <p>Copies in our backups clear within 30 days.</p>
+    </Section>
+
+    <Section title={`What we keep for ${KEPT_FOR}`}>
+      <List items={DELETION_KEEPS} />
+      <p>
+        Payment companies must keep these records. People you paid also still see those payments in their own history.
+      </p>
+    </Section>
+
+    <Section title="If you cannot sign in">
+      <p>
+        Use <Strong>Forgot password</Strong> on the sign-in screen first. If that does not work, contact us{' '}
+        <ContactLine /> with your @name and we will help you.
+      </p>
+    </Section>
+  </div>
+);
+
 // ---------------- the page ----------------
 
 /**
  * Puts a page's title, description and address in the document head, so a page opened from
  * inside the app reads the same as one loaded directly (the build writes those tags into
- * help.html, terms.html and privacy.html). Returns a function that puts the previous ones back.
+ * help.html, terms.html, privacy.html and delete-account.html). Returns a function that puts the previous ones back.
  */
 function applyPageMeta(meta: PageMeta): () => void {
   const url = pageUrl(meta.path);
@@ -381,6 +466,15 @@ export const InfoPage: React.FC<{ page: InfoPageId; onClose: () => void; onOpen:
     return restore;
   }, [page]);
 
+  /** Links between these pages open in place: a full load would sign a customer out. */
+  const openLinkedPage = (event: React.MouseEvent) => {
+    const href = (event.target as HTMLElement).closest('a')?.getAttribute('href');
+    const linked = href?.startsWith('/') ? infoPageFor(href) : null;
+    if (!linked) return;
+    event.preventDefault();
+    onOpen(linked);
+  };
+
   return (
     <div className="min-h-screen bg-surface text-ink antialiased">
       <header className="sticky top-0 z-30 border-b border-border bg-surface-card/90 backdrop-blur-md">
@@ -397,7 +491,7 @@ export const InfoPage: React.FC<{ page: InfoPageId; onClose: () => void; onOpen:
         </div>
       </header>
 
-      <main className="mx-auto max-w-3xl px-4 py-8 sm:px-6 sm:py-10 space-y-8">
+      <main className="mx-auto max-w-3xl px-4 py-8 sm:px-6 sm:py-10 space-y-8" onClick={openLinkedPage}>
         <div className="space-y-1.5">
           <h1 className="font-display text-3xl font-bold text-ink">{TITLES[page]}</h1>
           {page !== 'help' && <p className="text-sm text-ink-subtle">Last updated {COMPANY.policiesUpdated}</p>}
@@ -407,6 +501,7 @@ export const InfoPage: React.FC<{ page: InfoPageId; onClose: () => void; onOpen:
         {page === 'help' && <HelpPage />}
         {page === 'terms' && <TermsPage />}
         {page === 'privacy' && <PrivacyPage />}
+        {page === 'delete-account' && <DeleteAccountPage onOpenApp={onClose} />}
 
         <nav aria-label="More information" className="flex flex-wrap gap-x-5 gap-y-2 border-t border-border pt-6 text-sm">
           {INFO_PAGES
@@ -415,10 +510,6 @@ export const InfoPage: React.FC<{ page: InfoPageId; onClose: () => void; onOpen:
               <a
                 key={id}
                 href={infoPagePath(id)}
-                onClick={(event) => {
-                  event.preventDefault();
-                  onOpen(id);
-                }}
                 className="font-semibold text-primary hover:underline"
               >
                 {TITLES[id]}

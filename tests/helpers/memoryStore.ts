@@ -24,6 +24,7 @@ import type {
   StoredWebhookEndpoint,
   WebAuthnChallengeRecord,
 } from '../../server/db';
+import { emptyAccountShell, isClosedAccount, type ClosedAccount } from '../../server/db';
 import { hashSha256 } from '../../server/security';
 
 interface MemorySession {
@@ -90,6 +91,8 @@ export class MemoryAnbarrDatabase {
   private fundraiserUpdates: StoredFundraiserUpdate[] = [];
   private fundraiserReports: StoredFundraiserReport[] = [];
   private fundraiserPhotos = new Map<string, { mime: string; dataBase64: string }>();
+
+  private closedAccounts = new Map<string, ClosedAccount>();
 
   private txQueue: Promise<void> = Promise.resolve();
   private inTransaction = false;
@@ -349,7 +352,7 @@ export class MemoryAnbarrDatabase {
     const map = new Map<string, StoredUser>();
     for (const id of uniqueSortedIds) {
       const u = this.users.get(id);
-      if (u) map.set(id, clone(u));
+      if (u && !isClosedAccount(u)) map.set(id, clone(u));
     }
     return map;
   }
@@ -365,7 +368,7 @@ export class MemoryAnbarrDatabase {
     const clean = identifier.trim().toLowerCase();
     const cleanHandle = clean.replace(/^@+/, '');
     for (const u of this.users.values()) {
-      if (u.email === clean || u.handle === cleanHandle) return clone(u);
+      if (u.email === clean || u.handle === cleanHandle) return isClosedAccount(u) ? null : clone(u);
     }
     return null;
   }
@@ -401,6 +404,7 @@ export class MemoryAnbarrDatabase {
       .filter(
         (u) =>
           u.id !== excludeId &&
+          !isClosedAccount(u) &&
           (!q || u.handle.toLowerCase().includes(lower) || u.name.toLowerCase().includes(lower)),
       )
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
@@ -418,6 +422,9 @@ export class MemoryAnbarrDatabase {
     }
     if (Math.round(user.balance * 100) < 0 || Math.round(user.reservedBalance * 100) < 0) {
       throw new Error('Wallet balance and reserve cannot be negative.');
+    }
+    if (user.balance + user.reservedBalance > 0 && isClosedAccount(user)) {
+      throw new Error('This Anbarr Pay account was deleted, so it cannot receive money.');
     }
     this.users.set(user.id, clone(user));
   }
@@ -446,6 +453,87 @@ export class MemoryAnbarrDatabase {
       biometricPreviewEnabled: false,
       biometricCredentials: [],
     });
+  }
+
+  public async countPaymentsInProgress(userId: string): Promise<number> {
+    const moving = Array.from(this.railMovements.values()).filter(
+      (m) => m.userId === userId && (m.status === 'pending' || m.status === 'processing'),
+    );
+    const counted = new Set(moving.map((m) => m.transactionId));
+    const pending = Array.from(this.transactions.values()).filter(
+      (t) => t.userId === userId && t.status === 'pending' && !counted.has(t.id),
+    );
+    return moving.length + pending.length;
+  }
+
+  public async countHeldCheckouts(userId: string): Promise<number> {
+    return Array.from(this.checkoutSessions.values()).filter(
+      (s) => (s.merchantId === userId || s.payerId === userId) && s.escrowStatus === 'held',
+    ).length;
+  }
+
+  public async isHandleRetired(handle: string): Promise<boolean> {
+    return Array.from(this.closedAccounts.values()).some((c) => c.handle === handle);
+  }
+
+  public async closeAccount(user: StoredUser, closed: ClosedAccount, shellHandle: string): Promise<void> {
+    const id = user.id;
+    const drop = <T>(map: Map<string, T>, mine: (value: T, key: string) => boolean) => {
+      for (const [key, value] of map) if (mine(value, key)) map.delete(key);
+    };
+    this.closedAccounts.set(id, clone(closed));
+    const shell = emptyAccountShell(user, shellHandle);
+    this.users.set(id, shell);
+    drop(this.sessions, (s) => s.userId === id);
+    drop(this.scaAuths, (s) => s.userId === id);
+    drop(this.webauthnChallenges, (c) => c.userId === id);
+    drop(this.pinResetTokens, (t) => t.userId === id);
+    drop(this.pinResetOtps, (_, key) => [id, `ONB:email:${user.email}`, `ONB:phone:${user.phone}`].includes(key));
+    drop(this.merchantKeys, (k) => k.ownerId === id);
+    drop(this.recipients, (r) => r.ownerId === id);
+    drop(this.meters, (m) => m.ownerId === id);
+    drop(this.cards, (c) => c.userId === id);
+    drop(this.listings, (l) => l.sellerId === id);
+    drop(this.paymentRequests, (p) => p.creatorId === id);
+    drop(this.webhookEndpoints, (w) => w.ownerId === id);
+    drop(this.webhookDeliveries, (d) => d.ownerId === id);
+    drop(this.checkoutSessions, (s) => s.merchantId === id && (s.status === 'open' || s.status === 'expired'));
+    drop(this.idempotency, (_, key) => key.includes(`:user:${id}:`) || key.includes(`:merchant:${id}:`));
+    this.sandboxInbox = this.sandboxInbox.filter((m) => m.ownerId !== id);
+    this.securityEvents = this.securityEvents.filter((e) => e.userId !== id);
+    for (const f of this.fundraisers.values()) {
+      if (f.organiserId !== id) continue;
+      this.fundraiserPhotos.delete(f.id);
+      this.fundraiserUpdates = this.fundraiserUpdates.filter((u) => u.fundraiserId !== f.id);
+      Object.assign(f, {
+        organiserName: shell.name,
+        organiserHandle: `@${shell.handle}`,
+        story: '',
+        beneficiaryName: '',
+        location: '',
+        photoVersion: 0,
+        status: 'taken_down',
+        takedownReason: 'The organiser deleted their account.',
+        updatedAt: closed.deletedAt,
+      });
+    }
+    for (const d of this.fundraiserDonations.values()) {
+      if (d.donorUserId !== id) continue;
+      Object.assign(d, { donorName: 'A supporter', donorHandle: undefined, isAnonymous: true, message: undefined });
+    }
+  }
+
+  /** Test helper: everything stored, as text, to look for details that should be gone. */
+  public dump(opts: { except?: string[] } = {}): string {
+    const all = Object.entries(this)
+      .filter(([name]) => !['txQueue', 'inTransaction', ...(opts.except ?? [])].includes(name))
+      .map(([name, value]) => [name, value instanceof Map ? Array.from(value.entries()) : value instanceof Set ? [...value] : value]);
+    return JSON.stringify(Object.fromEntries(all));
+  }
+
+  /** Test helper: the kept record of a deleted account. */
+  public closedAccount(userId: string): ClosedAccount | undefined {
+    return this.closedAccounts.get(userId);
   }
 
   public async getUserDailyOutflow(userId: string): Promise<number> {

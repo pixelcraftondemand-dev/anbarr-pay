@@ -1,6 +1,6 @@
 import React from 'react';
 import { ScreenId } from '../types';
-import { INFO_PAGE_TITLES, INFO_PAGES, infoPagePath, type InfoPageId } from '../lib/infoPages';
+import { FOOTER_PAGES, INFO_PAGE_TITLES, infoPagePath, type InfoPageId } from '../lib/infoPages';
 
 interface FooterProps {
   onNavigate: (screen: ScreenId) => void;
@@ -10,7 +10,7 @@ interface FooterProps {
 const link = 'hover:text-ink transition-colors cursor-pointer whitespace-nowrap';
 
 export const Footer: React.FC<FooterProps> = ({ onNavigate, onOpenInfo }) => {
-  const infoLinks = INFO_PAGES.map((id) => (
+  const infoLinks = FOOTER_PAGES.map((id) => (
     <a
       key={id}
       href={infoPagePath(id)}

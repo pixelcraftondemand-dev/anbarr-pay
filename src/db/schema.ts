@@ -467,6 +467,20 @@ export const fundraiserDonations = pgTable(
   (table) => [index('idx_fundraiser_donations').on(table.fundraiserId, table.status, table.createdAt)],
 );
 
+/** Who a deleted account belonged to, kept with its payment records until keep_until. */
+export const closedAccounts = pgTable(
+  'closed_accounts',
+  {
+    userId: text('user_id').primaryKey(),
+    name: text('name').notNull(),
+    handle: text('handle').notNull(),
+    phone: text('phone').notNull(),
+    deletedAt: text('deleted_at').notNull(),
+    keepUntil: text('keep_until').notNull(),
+  },
+  (table) => [index('idx_closed_accounts_handle').on(table.handle)],
+);
+
 export const fundraiserUpdates = pgTable(
   'fundraiser_updates',
   {

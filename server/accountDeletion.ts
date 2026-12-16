@@ -1,0 +1,142 @@
+import crypto from 'node:crypto';
+import { isAdminAccount } from './admin.ts';
+import { fromMinor, toMinor, type AnbarrDatabase, type ClosedAccount, type StoredUser } from './db.ts';
+import { RECORDS_KEPT_YEARS } from '../src/config/company.ts';
+
+/**
+ * Deleting an account. Payment rows must outlive the customer, so the users row stays as an empty
+ * shell (no name, contact, password, PIN or passkeys) and everything that is not a payment record
+ * goes. Who the customer was is kept apart in closed_accounts until `keepUntil`.
+ */
+
+export interface DeletionBlocker {
+  code:
+    | 'BALANCE'
+    | 'CARD_BALANCE'
+    | 'PAYMENT_IN_PROGRESS'
+    | 'PROTECTED_ORDER'
+    | 'ACTIVE_FUNDRAISER'
+    | 'FUNDRAISER_BALANCE'
+    | 'FUNDRAISER_REVIEW'
+    | 'SHOP_RESERVE'
+    | 'ADMIN_ACCOUNT';
+  title: string;
+  /** What to do first, in plain words. */
+  fix: string;
+}
+
+const money = (n: number) => `SLE ${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+/** Everything that has to be finished before this account can be deleted. Empty means go ahead. */
+export async function findDeletionBlockers(db: AnbarrDatabase, user: StoredUser): Promise<DeletionBlocker[]> {
+  // One after another: inside a transaction they all share a single connection.
+  const orders = await db.getUserOrders(user.id);
+  const heldCheckouts = await db.countHeldCheckouts(user.id);
+  const payments = await db.countPaymentsInProgress(user.id);
+  const cards = await db.getUserCards(user.id);
+  const fundraisers = await db.listFundraisers({ organiserId: user.id, limit: 200 });
+
+  const blockers: DeletionBlocker[] = [];
+  if (isAdminAccount(user)) {
+    blockers.push({
+      code: 'ADMIN_ACCOUNT',
+      title: 'This account runs Anbarr Pay',
+      fix: 'An admin account cannot be deleted from the app. Take away its admin access first.',
+    });
+  }
+  if (toMinor(user.balance) > 0) {
+    blockers.push({
+      code: 'BALANCE',
+      title: `You still have ${money(user.balance)} in your wallet`,
+      fix: 'Cash it out or send it to someone first.',
+    });
+  }
+  const onCards = fromMinor(cards.reduce((sum, c) => sum + toMinor(c.balance), 0));
+  if (toMinor(onCards) > 0) {
+    blockers.push({
+      code: 'CARD_BALANCE',
+      title: `You still have ${money(onCards)} on a card`,
+      fix: 'Open Cards and move it back to your wallet, then cash it out or send it.',
+    });
+  }
+  if (payments > 0) {
+    blockers.push({
+      code: 'PAYMENT_IN_PROGRESS',
+      title: payments === 1 ? 'A payment is still in progress' : `${payments} payments are still in progress`,
+      fix: 'Wait for it to finish, then try again. If it is still here tomorrow, contact us from the Help page.',
+    });
+  }
+  const openOrders = orders.filter((o) => o.status === 'in_escrow');
+  if (openOrders.length + heldCheckouts > 0) {
+    blockers.push({
+      code: 'PROTECTED_ORDER',
+      title: 'You have an open protected order',
+      fix: openOrders.some((o) => o.buyerId === user.id)
+        ? 'Confirm you received what you bought, or ask the seller for a refund. Then try again.'
+        : 'Wait until the order is confirmed or refunded, then try again.',
+    });
+  }
+  if (fundraisers.some((f) => f.status === 'active' || f.status === 'paused')) {
+    blockers.push({
+      code: 'ACTIVE_FUNDRAISER',
+      title: 'You have a fundraiser that is not closed',
+      fix: 'Open it in Services, close it, and withdraw what was given.',
+    });
+  }
+  if (fundraisers.some((f) => f.status === 'completed' && toMinor(f.balance) > 0)) {
+    blockers.push({
+      code: 'FUNDRAISER_BALANCE',
+      title: 'A closed fundraiser still has money in it',
+      fix: 'Open it in Services and withdraw the money.',
+    });
+  }
+  if (fundraisers.some((f) => f.status === 'taken_down' && toMinor(f.balance) > 0)) {
+    blockers.push({
+      code: 'FUNDRAISER_REVIEW',
+      title: 'We are still reviewing one of your fundraisers',
+      fix: 'It has money in it that must be settled first. Contact us from the Help page.',
+    });
+  }
+  // With a protected order open, the order above already explains the held money.
+  if (toMinor(user.reservedBalance) > 0 && heldCheckouts === 0) {
+    blockers.push({
+      code: 'SHOP_RESERVE',
+      title: `${money(user.reservedBalance)} from your shop sales is held for refunds`,
+      fix: 'Contact us from the Help page so we can settle it with you first.',
+    });
+  }
+  return blockers;
+}
+
+export function keepRecordsUntil(deletedAt: Date): string {
+  const until = new Date(deletedAt);
+  until.setUTCFullYear(until.getUTCFullYear() + RECORDS_KEPT_YEARS);
+  return until.toISOString();
+}
+
+/**
+ * Deletes the account, or returns what still has to be done first. The account row is locked, so
+ * money arriving at the same moment is either counted here or refused afterwards.
+ */
+export async function deleteAccount(
+  db: AnbarrDatabase,
+  userId: string,
+  at = new Date(),
+): Promise<{ ok: true; closed: ClosedAccount } | { ok: false; blockers: DeletionBlocker[] }> {
+  return db.runInTransaction(async () => {
+    const user = await db.getUserById(userId, { forUpdate: true });
+    if (!user) throw new Error('Account not found.');
+    const blockers = await findDeletionBlockers(db, user);
+    if (blockers.length > 0) return { ok: false as const, blockers };
+    const closed: ClosedAccount = {
+      userId: user.id,
+      name: user.name,
+      handle: user.handle,
+      phone: user.phone,
+      deletedAt: at.toISOString(),
+      keepUntil: keepRecordsUntil(at),
+    };
+    await db.closeAccount(user, closed, `closed_${crypto.randomBytes(8).toString('hex')}`);
+    return { ok: true as const, closed };
+  });
+}

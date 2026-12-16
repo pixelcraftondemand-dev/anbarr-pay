@@ -20,8 +20,10 @@ address. It can take up to 30 days. Do not pay a middleman.
 
 - [ ] Support email and phone on the Help page (they are empty now).
 - [ ] The registered company name on the Terms and Privacy pages.
-- [ ] A way to delete an account, inside the app and on a web page. Both stores require it, and
-      Anbarr Pay does not have it yet.
+- [x] A way to delete an account, inside the app (your account > Delete account) and on a web
+      page: https://anbarrpay.com/delete-account.
+- [ ] Ask a lawyer to confirm how long payment records must be kept after an account is deleted.
+      The pages say 5 years; the number is `RECORDS_KEPT_YEARS` in `src/config/company.ts`.
 
 ## 4. Open a Google Play account ($25, once)
 
@@ -44,7 +46,7 @@ address. It can take up to 30 days. Do not pay a middleman.
    - Ads: no.
    - Financial features: choose mobile payments and digital wallets, money transfer.
    - Data safety: match the Privacy page (name, phone, email, ID details, payment history).
-   - Account deletion: the web page from step 3.
+   - Account deletion: https://anbarrpay.com/delete-account (payment records are kept for 5 years).
 7. **Production > Create new release**, choose only Sierra Leone as the country, send for review.
 
 ## 6. iPhone, after Android

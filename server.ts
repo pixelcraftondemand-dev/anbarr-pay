@@ -29,8 +29,9 @@ import {
 import { ACCOUNT_HELD_MESSAGE, accountIsHeld, createAdminRouter, isAdminAccount } from './server/admin.ts';
 import { createFundraiserRouter, fundraiserAdmin, fundraiserIdFrom } from './server/fundraisers.ts';
 import { loadIndexTemplate, renderFundraiserHtml } from './server/fundraiserShare.ts';
-import { getIdCheck, readIdCheckDetails, saveIdCheck, toSubmissionSummary } from './server/idChecks.ts';
+import { decideIdCheck, getIdCheck, readIdCheckDetails, saveIdCheck, toSubmissionSummary } from './server/idChecks.ts';
 import { createGuard, looksHostile, type Observed, type Queryable } from './server/guard.ts';
+import { deleteAccount, findDeletionBlockers } from './server/accountDeletion.ts';
 import { createIdempotencyMiddleware } from './server/idempotency.ts';
 import {
   KYC_TIER_LIMITS,
@@ -1502,6 +1503,10 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
 
+    if (await db.isHandleRetired(handle)) {
+      res.status(409).json({ error: 'That @handle is already registered.' });
+      return;
+    }
     const existing = await db.findUserByHandleOrEmailExact(handle, email);
     if (existing) {
       res.status(409).json({
@@ -1730,8 +1735,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
 
-    const existing = await db.findUserByHandleOrEmailExact(handle, '');
-    if (!existing) {
+    const isTaken = async (h: string) =>
+      Boolean(await db.findUserByHandleOrEmailExact(h, '')) || (await db.isHandleRetired(h));
+    if (!(await isTaken(handle))) {
       res.json({ available: true, handle, suggestions: [] });
       return;
     }
@@ -1743,7 +1749,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     ];
     const suggestions: string[] = [];
     for (const cand of candidates) {
-      if (cand.length >= 3 && !(await db.findUserByHandleOrEmailExact(cand, ''))) {
+      if (cand.length >= 3 && !(await isTaken(cand))) {
         suggestions.push(cand);
       }
     }
@@ -1807,6 +1813,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
           throw new Error('BAD_REQUEST:Enter a valid email address for receipts and account recovery.');
         }
 
+        if (await db.isHandleRetired(handle)) {
+          throw new Error('CONFLICT:That @handle is already taken. Choose another one.');
+        }
         const existing = await db.findUserByHandleOrEmailExact(handle, finalEmail);
         if (existing) {
           throw new Error(
@@ -2504,6 +2513,47 @@ export async function createServerApp(options: AppServerOptions = {}) {
     res.json(await buildSnapshot(user));
   }));
 
+  /** What still has to be finished before this account can be deleted. */
+  app.get('/api/me/deletion', requireAuth, asyncHandler(async (_req, res) => {
+    const user = res.locals.user as StoredUser;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ blockers: await findDeletionBlockers(db, user) });
+  }));
+
+  app.post('/api/me/deletion', pinVerifyLimiter, requireAuth, asyncHandler(async (req, res) => {
+    const user = res.locals.user as StoredUser;
+    await assertNotHeld(user.id);
+    const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+    if (!isValidPin(pin)) {
+      res.status(400).json({ error: 'Enter your PIN to delete your account.' });
+      return;
+    }
+    const check = await verifyUserPinWithLockout(user, pin);
+    if (check.ok === false) {
+      res.status(check.status).json({ error: check.error });
+      return;
+    }
+
+    const result = await deleteAccount(db, user.id);
+    if (result.ok === false) {
+      const [first] = result.blockers;
+      res.status(409).json({ error: `${first.title}. ${first.fix}`, blockers: result.blockers });
+      return;
+    }
+    // An ID still waiting for a check has nobody left to check it for. The record itself is kept.
+    if (monitorStore) {
+      const store = monitorStore;
+      await getIdCheck(store, user.id)
+        .then((idCheck) =>
+          idCheck?.status === 'pending'
+            ? decideIdCheck(store, user.id, 'rejected', 'system', 'The customer deleted their account.', Date.now())
+            : false,
+        )
+        .catch((err) => console.error('[account] ID check could not be closed:', err instanceof Error ? err.message : err));
+    }
+    res.json({ ok: true, recordsKeptUntil: result.closed.keepUntil });
+  }));
+
   app.get('/api/me/security-events', requireAuth, asyncHandler(async (_req, res) => {
     const user = res.locals.user as StoredUser;
     res.json({ events: await db.getSecurityEventsForUser(user.id, 30) });
@@ -3068,7 +3118,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
           }
           const lockedUsers = await db.getUsersByIdsForUpdate([sender.id, receiverFound.id]);
           const freshSender = lockedUsers.get(sender.id)!;
-          const receiver = lockedUsers.get(receiverFound.id)!;
+          const receiver = lockedUsers.get(receiverFound.id);
+          if (!receiver) throw new Error(`No Anbarr Pay account found matching "${recipientInput}".`);
 
           const limitCheck = await checkOutflowLimits(freshSender, totalDebit);
           if (limitCheck.ok === false) throw new Error(limitCheck.error);

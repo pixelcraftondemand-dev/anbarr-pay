@@ -264,3 +264,15 @@ export function clearRememberedProfile(): void {
     // Ignore storage failures
   }
 }
+
+/** After an account is deleted, this phone must not offer to unlock it again. */
+export function forgetAccountOnDevice(userId: string): void {
+  clearRememberedProfile();
+  clearLockoutState(userId);
+  try {
+    localStorage.removeItem(`${PIN_DIGEST_KEY_PREFIX}${userId}`);
+    localStorage.removeItem('anbarr_last_identifier');
+  } catch {
+    // Storage may be unavailable.
+  }
+}

@@ -16,7 +16,13 @@ export const COMPANY = {
   /** When people can reach a person, e.g. "Monday to Saturday, 8am to 8pm". */
   supportHours: '',
   /** The date the Terms and Privacy pages last changed. */
-  policiesUpdated: '13 December 2026',
+  policiesUpdated: '16 December 2026',
 };
+
+/**
+ * How long payment records and ID checks are kept after an account is deleted. Chosen by the owner
+ * (the usual international minimum); have a lawyer confirm it against Sierra Leone's law.
+ */
+export const RECORDS_KEPT_YEARS = 5;
 
 export const hasSupportContact = Boolean(COMPANY.supportEmail || COMPANY.supportPhone || COMPANY.whatsapp);

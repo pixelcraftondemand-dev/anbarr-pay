@@ -19,6 +19,7 @@ import { db as defaultDrizzleDb, type AppDrizzleDb } from '../src/db/index.ts';
 import {
   cards,
   checkoutSessions,
+  closedAccounts,
   idempotencyKeys,
   listings,
   merchantKeys,
@@ -87,6 +88,45 @@ export interface StoredUser {
   balance: number;
   reservedBalance: number;
   createdAt: string;
+}
+
+/** Who a deleted account belonged to, kept with its payment records until `keepUntil`. */
+export interface ClosedAccount {
+  userId: string;
+  name: string;
+  handle: string;
+  phone: string;
+  deletedAt: string;
+  keepUntil: string;
+}
+
+/** A deleted account's address. It holds the account's own id, so nobody can sign up with it. */
+export const closedAccountEmail = (userId: string) => `${userId.toLowerCase()}@closed.invalid`;
+
+export const isClosedAccount = (user: Pick<StoredUser, 'id' | 'email'>) => user.email === closedAccountEmail(user.id);
+
+/** What is left of the account row: enough for old payments to point at, nothing about the person. */
+export function emptyAccountShell(user: StoredUser, handle: string): StoredUser {
+  return {
+    id: user.id,
+    name: 'Closed account',
+    handle,
+    email: closedAccountEmail(user.id),
+    phone: '',
+    role: user.role,
+    kycTier: 'standard',
+    // No password or PIN produces an empty hash, so nothing can ever sign in to it.
+    passwordHash: '',
+    passwordSalt: '',
+    failedPinAttempts: 0,
+    totalFailedPinAttempts: 0,
+    pinLockoutTier: 0,
+    biometricPreviewEnabled: false,
+    biometricCredentials: [],
+    balance: 0,
+    reservedBalance: 0,
+    createdAt: user.createdAt,
+  };
 }
 
 export interface StoredTransaction {
@@ -1021,7 +1061,8 @@ export class AnbarrDatabase {
       const result = new Map<string, StoredUser>();
       for (const row of rows) {
         const mapped = this.mapUserRow(row);
-        if (mapped) result.set(mapped.id, mapped);
+        // A deleted account can no longer take part in a payment.
+        if (mapped && !isClosedAccount(mapped)) result.set(mapped.id, mapped);
       }
       return result;
     } catch (err) {
@@ -1047,7 +1088,8 @@ export class AnbarrDatabase {
         .from(users)
         .where(or(eq(users.email, clean), eq(users.handle, cleanHandle)))
         .limit(1);
-      return this.mapUserRow(rows[0]);
+      const found = this.mapUserRow(rows[0]);
+      return found && isClosedAccount(found) ? null : found;
     } catch (err) {
       this.wrapDbError('getUserByEmailOrHandle', err);
     }
@@ -1099,17 +1141,18 @@ export class AnbarrDatabase {
   public async searchDirectoryUsers(excludeId: string, q: string): Promise<StoredUser[]> {
     try {
       const pattern = `%${q}%`;
+      const notClosed = sql`${users.email} NOT LIKE '%@closed.invalid'`;
       const rows = q
         ? await this.conn
             .select()
             .from(users)
-            .where(and(ne(users.id, excludeId), or(ilike(users.handle, pattern), ilike(users.name, pattern))))
+            .where(and(ne(users.id, excludeId), notClosed, or(ilike(users.handle, pattern), ilike(users.name, pattern))))
             .orderBy(desc(users.createdAt))
             .limit(20)
         : await this.conn
             .select()
             .from(users)
-            .where(ne(users.id, excludeId))
+            .where(and(ne(users.id, excludeId), notClosed))
             .orderBy(desc(users.createdAt))
             .limit(20);
       return rows.map((r) => this.mapUserRow(r)!);
@@ -1162,6 +1205,9 @@ export class AnbarrDatabase {
     if (balanceMinor < 0 || reservedBalanceMinor < 0) {
       throw new Error('Wallet balance and reserve cannot be negative.');
     }
+    if (balanceMinor + reservedBalanceMinor > 0 && isClosedAccount(user)) {
+      throw new Error('This Anbarr Pay account was deleted, so it cannot receive money.');
+    }
     try {
       await this.conn
         .update(users)
@@ -1211,7 +1257,8 @@ export class AnbarrDatabase {
           biometricPreviewEnabled: Boolean(user.biometricPreviewEnabled),
           biometricCredentialsJson: JSON.stringify(user.biometricCredentials ?? []),
         })
-        .where(eq(users.id, user.id));
+        // A request that was under way when the account was deleted must not write its details back.
+        .where(and(eq(users.id, user.id), ne(users.email, closedAccountEmail(user.id))));
     } catch (err) {
       this.wrapDbError('updateUserSecurityState', err);
     }
@@ -1237,6 +1284,152 @@ export class AnbarrDatabase {
         .where(eq(users.id, userId));
     } catch (err) {
       this.wrapDbError('resetUserCredentials', err);
+    }
+  }
+
+  // --- Deleting an account (server/accountDeletion.ts) ---
+
+  /** Mobile-money movements and payouts of this account that have no final answer yet. */
+  public async countPaymentsInProgress(userId: string): Promise<number> {
+    try {
+      const moving = await this.conn
+        .select({ id: railMovements.id, transactionId: railMovements.transactionId })
+        .from(railMovements)
+        .where(and(eq(railMovements.userId, userId), inArray(railMovements.status, ['pending', 'processing'])));
+      const pending = await this.conn
+        .select({ id: transactions.id })
+        .from(transactions)
+        .where(and(eq(transactions.userId, userId), eq(transactions.status, 'pending')));
+      const counted = new Set(moving.map((m) => m.transactionId));
+      return moving.length + pending.filter((t) => !counted.has(t.id)).length;
+    } catch (err) {
+      this.wrapDbError('countPaymentsInProgress', err);
+    }
+  }
+
+  /** Shop checkouts this account paid or sold whose money is still held. */
+  public async countHeldCheckouts(userId: string): Promise<number> {
+    try {
+      const rows = await this.conn
+        .select({ id: checkoutSessions.id })
+        .from(checkoutSessions)
+        .where(
+          and(
+            or(eq(checkoutSessions.merchantId, userId), eq(checkoutSessions.payerId, userId)),
+            eq(checkoutSessions.escrowStatus, 'held'),
+          ),
+        );
+      return rows.length;
+    } catch (err) {
+      this.wrapDbError('countHeldCheckouts', err);
+    }
+  }
+
+  /** A deleted account's @handle is never given to someone else: old contacts still pay it. */
+  public async isHandleRetired(handle: string): Promise<boolean> {
+    try {
+      const rows = await this.conn
+        .select({ userId: closedAccounts.userId })
+        .from(closedAccounts)
+        .where(eq(closedAccounts.handle, handle))
+        .limit(1);
+      return rows.length > 0;
+    } catch (err) {
+      this.wrapDbError('isHandleRetired', err);
+    }
+  }
+
+  /**
+   * Empties a deleted account. Kept: transactions, orders, paid checkouts, mobile-money movements
+   * and donations, plus `closed`. Needs a transaction in which the account row is already locked.
+   */
+  public async closeAccount(user: StoredUser, closed: ClosedAccount, shellHandle: string): Promise<void> {
+    if (!this.txStorage.getStore()) {
+      throw new Error('Deleting an account must run inside an active database transaction.');
+    }
+    const id = user.id;
+    try {
+      await this.conn.insert(closedAccounts).values(closed);
+      const shell = emptyAccountShell(user, shellHandle);
+      await this.conn
+        .update(users)
+        .set({
+          uid: null,
+          name: shell.name,
+          handle: shell.handle,
+          email: shell.email,
+          phone: shell.phone,
+          kycTier: shell.kycTier,
+          idReference: null,
+          passwordHash: shell.passwordHash,
+          passwordSalt: shell.passwordSalt,
+          pinHash: null,
+          pinSalt: null,
+          failedPinAttempts: 0,
+          totalFailedPinAttempts: 0,
+          pinLockedUntil: null,
+          pinLockoutTier: 0,
+          biometricPreviewEnabled: false,
+          biometricCredentialsJson: '[]',
+        })
+        .where(eq(users.id, id));
+
+      // Ways in.
+      await this.conn.delete(sessions).where(eq(sessions.userId, id));
+      await this.conn.delete(scaAuthorizations).where(eq(scaAuthorizations.userId, id));
+      await this.conn.delete(webauthnChallenges).where(eq(webauthnChallenges.userId, id));
+      await this.conn.delete(pinResetTokens).where(eq(pinResetTokens.userId, id));
+      await this.conn
+        .delete(pinResetOtps)
+        .where(inArray(pinResetOtps.userId, [id, `ONB:email:${user.email}`, `ONB:phone:${user.phone}`]));
+      await this.conn.delete(merchantKeys).where(eq(merchantKeys.ownerId, id));
+
+      // Saved things that are not payment records.
+      await this.conn.delete(recipients).where(eq(recipients.ownerId, id));
+      await this.conn.delete(meters).where(eq(meters.ownerId, id));
+      await this.conn.delete(cards).where(eq(cards.userId, id));
+      await this.conn.delete(listings).where(eq(listings.sellerId, id));
+      await this.conn.delete(paymentRequests).where(eq(paymentRequests.creatorId, id));
+      await this.conn.delete(securityEvents).where(eq(securityEvents.userId, id));
+      await this.conn.delete(webhookEndpoints).where(eq(webhookEndpoints.ownerId, id));
+      await this.conn.delete(webhookDeliveries).where(eq(webhookDeliveries.ownerId, id));
+      await this.conn.delete(sandboxWebhookInbox).where(eq(sandboxWebhookInbox.ownerId, id));
+      await this.conn
+        .delete(checkoutSessions)
+        .where(and(eq(checkoutSessions.merchantId, id), inArray(checkoutSessions.status, ['open', 'expired'])));
+      await this.conn
+        .delete(idempotencyKeys)
+        .where(
+          or(
+            sql`strpos(${idempotencyKeys.cacheKey}, ${`:user:${id}:`}) > 0`,
+            sql`strpos(${idempotencyKeys.cacheKey}, ${`:merchant:${id}:`}) > 0`,
+          ),
+        );
+
+      // Fundraisers: the money trail stays, the public page and the story go.
+      const mine = this.conn.select({ id: fundraisers.id }).from(fundraisers).where(eq(fundraisers.organiserId, id));
+      await this.conn.delete(fundraiserPhotos).where(inArray(fundraiserPhotos.fundraiserId, mine));
+      await this.conn.delete(fundraiserUpdates).where(inArray(fundraiserUpdates.fundraiserId, mine));
+      await this.conn
+        .update(fundraisers)
+        .set({
+          organiserName: shell.name,
+          organiserHandle: `@${shell.handle}`,
+          story: '',
+          beneficiaryName: '',
+          location: '',
+          photoVersion: 0,
+          status: 'taken_down',
+          takedownReason: 'The organiser deleted their account.',
+          updatedAt: closed.deletedAt,
+        })
+        .where(eq(fundraisers.organiserId, id));
+      await this.conn
+        .update(fundraiserDonations)
+        .set({ donorName: 'A supporter', donorHandle: null, isAnonymous: true, message: null })
+        .where(eq(fundraiserDonations.donorUserId, id));
+    } catch (err) {
+      this.wrapDbError('closeAccount', err);
     }
   }
 

@@ -57,7 +57,7 @@ export function withPageMeta(html: string, page: PageMeta): string {
 }
 
 /**
- * Writes help.html, terms.html and privacy.html next to index.html, each the same app with
+ * Writes help.html, terms.html, privacy.html and delete-account.html next to index.html, each the same app with
  * that page's title, description and canonical address, so search engines and link previews
  * read the right page without running JavaScript. vercel.json serves each at its address.
  */

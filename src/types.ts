@@ -419,6 +419,13 @@ export type FundraiserCategory =
   | 'Other';
 
 /** completed: closed by the organiser. taken_down: stopped by Anbarr Pay after a report. */
+/** Something to finish before an account can be deleted (server/accountDeletion.ts). */
+export interface DeletionBlocker {
+  code: string;
+  title: string;
+  fix: string;
+}
+
 export type FundraiserStatus = 'active' | 'paused' | 'completed' | 'taken_down';
 
 export interface FundraiserCampaign {

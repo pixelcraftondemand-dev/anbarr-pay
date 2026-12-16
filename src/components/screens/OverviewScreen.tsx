@@ -28,6 +28,9 @@ import {
 const WalletActionModal = lazy(() =>
   import('../modals/WalletActionModal').then((m) => ({ default: m.WalletActionModal })),
 );
+const DeleteAccountFlow = lazy(() =>
+  import('../modals/DeleteAccountFlow').then((m) => ({ default: m.DeleteAccountFlow })),
+);
 const KycVerificationModal = lazy(() =>
   import('../modals/KycVerificationModal').then((m) => ({ default: m.KycVerificationModal })),
 );
@@ -120,6 +123,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
 
   // KYC modal (triggered from Account Sheet or Alerts)
   const [showKycModal, setShowKycModal] = useState(false);
+  const [showDeleteAccount, setShowDeleteAccount] = useState(false);
 
   // App security (PIN, fingerprint toggle, and auto-lock settings)
   const [biometricsSupported, setBiometricsSupported] = useState(false);
@@ -1101,6 +1105,16 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
               >
                 Sign Out
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAccountSheet(false);
+                  setShowDeleteAccount(true);
+                }}
+                className="w-full min-h-11 text-sm font-semibold text-ink-muted hover:text-danger hover:underline cursor-pointer"
+              >
+                Delete account
+              </button>
             </div>
           </div>
         </div>
@@ -1288,6 +1302,17 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
             kycSubmission={snapshot.kycSubmission}
             onClose={() => setShowKycModal(false)}
             onUpdated={(next, msg) => onSnapshotUpdate(next, msg)}
+          />
+        </Suspense>
+      )}
+
+      {showDeleteAccount && (
+        <Suspense fallback={null}>
+          <DeleteAccountFlow
+            userId={user.id}
+            handle={user.handle}
+            onClose={() => setShowDeleteAccount(false)}
+            onDeleted={onLogout}
           />
         </Suspense>
       )}

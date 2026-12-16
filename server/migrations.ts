@@ -103,6 +103,17 @@ export const MOBILE_MONEY_SCHEMA = [
      data_base64   TEXT NOT NULL,
      updated_at    TEXT NOT NULL
    )`,
+  // Deleted accounts (server/accountDeletion.ts): who the kept payment records belonged to.
+  `CREATE TABLE IF NOT EXISTS closed_accounts (
+     user_id    TEXT PRIMARY KEY,
+     name       TEXT NOT NULL,
+     handle     TEXT NOT NULL,
+     phone      TEXT NOT NULL,
+     deleted_at TEXT NOT NULL,
+     keep_until TEXT NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_closed_accounts_handle ON closed_accounts (handle)`,
+  `ALTER TABLE closed_accounts ENABLE ROW LEVEL SECURITY`,
 ];
 
 /** Applies {@link MOBILE_MONEY_SCHEMA}. Logs and continues if the database user may not alter tables. */

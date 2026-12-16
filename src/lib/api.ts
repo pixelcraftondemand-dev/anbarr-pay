@@ -3,6 +3,7 @@ import type {
   BankAccountType,
   CardCatalogResponse,
   CardCurrency,
+  DeletionBlocker,
   DirectoryUser,
   FundraiserCampaign,
   FundraiserCategory,
@@ -278,6 +279,18 @@ export const api = {
       `/api/auth/biometric/${encodeURIComponent(credId)}`,
       { method: 'DELETE' },
     );
+  },
+
+  /** What still has to be finished before this account can be deleted. */
+  deletionBlockers() {
+    return request<{ blockers: DeletionBlocker[] }>('/api/me/deletion');
+  },
+
+  deleteAccount(pin: string) {
+    return request<{ ok: boolean; recordsKeptUntil: string }>('/api/me/deletion', {
+      method: 'POST',
+      body: JSON.stringify({ pin }),
+    });
   },
 
   logout() {

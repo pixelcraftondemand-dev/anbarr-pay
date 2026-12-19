@@ -712,7 +712,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
       <nav aria-label="Services" className="grid grid-cols-3 sm:grid-cols-6 gap-2.5 sm:gap-3">
         {(
           [
-            { id: 'bills', icon: 'receipt_long', label: 'Bills', soon: false, count: 0 },
+            { id: 'bills', icon: 'receipt_long', label: 'Bills', soon: !FEATURES.billPayments && !FEATURES.airtimeTopUp, count: 0 },
             { id: 'fundraisers', icon: 'volunteer_activism', label: 'Fundraisers', soon: !FEATURES.fundraisers, count: 0 },
             { id: 'banking', icon: 'account_balance', label: 'Bank & ID', soon: false, count: 0 },
             { id: 'links', icon: 'link', label: 'Pay links', soon: false, count: snapshot?.paymentRequests.length ?? 0 },
@@ -853,7 +853,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
                 Sign in to pay bills
               </h2>
               <p className="text-sm text-ink-muted max-w-md mx-auto">
-                Pay EDSA, NRA and GUMA from your wallet.
+                Paying EDSA, NRA and GUMA from your wallet is coming soon.
               </p>
               <button
                 type="button"
@@ -1001,6 +1001,11 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
               )}
 
               {/* Utilities & Saved Meters Card */}
+              {!FEATURES.billPayments ? (
+                <ComingSoon title="Electricity, water and tax bills" icon="receipt_long" className="lg:col-span-6">
+                  Pay EDSA, NRA and GUMA straight from your wallet.
+                </ComingSoon>
+              ) : (
               <section className="lg:col-span-6 bg-surface-card border border-border rounded-3xl p-5 sm:p-6 space-y-4">
                 <div className="flex items-center justify-between gap-3">
                   <div>
@@ -1103,6 +1108,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
                   </div>
                 )}
               </section>
+              )}
             </div>
           )}
         </div>

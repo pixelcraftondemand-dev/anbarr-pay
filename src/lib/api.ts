@@ -163,8 +163,6 @@ export const api = {
     return request<{
       found: boolean;
       profile?: {
-        id: string;
-        name: string;
         handle: string;
         biometricsEnabled: boolean;
       };

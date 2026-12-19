@@ -94,7 +94,7 @@ export default defineConfig(() => {
           id: '/',
           name: 'Anbarr Pay',
           short_name: 'Anbarr Pay',
-          description: 'Independent digital wallet, instant transfers, virtual cards, and bill payments.',
+          description: 'Pay anyone on Anbarr Pay for free, and move money to Orange Money or Afrimoney.',
           theme_color: '#0E6E6B',
           background_color: '#0B1A1B',
           display: 'standalone',

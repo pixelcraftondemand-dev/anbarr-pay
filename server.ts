@@ -436,9 +436,12 @@ export async function createServerApp(options: AppServerOptions = {}) {
     });
   }
 
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    // Account and money replies must never be kept by a browser or a shared cache.
+    // A public route that is safe to cache sets its own Cache-Control after this.
+    if (req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
     next();
   });
 
@@ -1967,9 +1970,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
     res.json({
       found: true,
+      // No name or id: anyone can ask this about any email or number.
       profile: {
-        id: user.id,
-        name: user.name,
         handle: '@' + user.handle,
         biometricsEnabled:
           (user.biometricCredentials?.length ?? 0) > 0 || Boolean(user.biometricPreviewEnabled),
@@ -3673,7 +3675,13 @@ export async function createServerApp(options: AppServerOptions = {}) {
     res.json({ snapshot: await buildSnapshot(user) });
   }));
 
-  app.post('/api/meters/:id/pay', walletSensitiveLimiter, requireAuth, idemp('meter:pay'), asyncHandler(async (req, res) => {
+  // No biller is connected yet: in production a bill payment would take the money and pay nobody.
+  const billsNotLive = (_req: Request, res: Response, next: NextFunction) =>
+    IS_PROD && process.env.BILL_PAYMENTS_LIVE !== 'true'
+      ? void res.status(403).json({ error: 'Bill payments are coming soon. Nothing was taken from your wallet.' })
+      : next();
+
+  app.post('/api/meters/:id/pay', billsNotLive, walletSensitiveLimiter, requireAuth, idemp('meter:pay'), asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const meterId = sanitizeText(req.params.id, 48);
     const amount = parsePositiveAmount(req.body?.amount, 1_000_000);

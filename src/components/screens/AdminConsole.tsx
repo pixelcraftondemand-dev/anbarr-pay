@@ -383,7 +383,7 @@ const FundraiserRow: React.FC<{ f: AdminFundraiser; call: Call; onChanged: () =>
             )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <input
+            <input aria-label="Why (the organiser sees this when taken down)"
               value={reason}
               onChange={(e) => setReason(e.target.value)}
               maxLength={200}

@@ -555,7 +555,7 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
                 onSubmit={handleSaveRecipient}
                 className="p-4 rounded-lg bg-surface-muted space-y-3"
               >
-                <input
+                <input aria-label="Contact or business name"
                   type="text"
                   required
                   value={newRecName}
@@ -563,7 +563,7 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
                   placeholder="Contact or business name"
                   className="w-full h-9 px-3 rounded-lg border border-border bg-surface-card text-xs text-ink"
                 />
-                <input
+                <input aria-label="@handle, phone, or account"
                   type="text"
                   required
                   value={newRecAccount}

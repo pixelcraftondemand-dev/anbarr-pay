@@ -757,6 +757,20 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     return stuck.length;
   }
 
+  /**
+   * One customer's unfinished cash-outs, checked when they open the app instead of waiting for the
+   * daily sweep: asks Monime about accepted ones, and re-sends unanswered ones with the same key
+   * (so a payout that did go through is never paid twice).
+   */
+  async function refreshPayoutsFor(userId: string): Promise<void> {
+    if (!deps.rail) return;
+    for (const m of await db.listWaitingPayouts(10, userId)) await checkWaitingPayouts(m);
+    const before = new Date(Date.now() - 5 * 60_000).toISOString();
+    for (const m of await db.listUnsentPayouts(before, 10, userId)) {
+      await sendPayout(m).catch((err) => console.warn(`[mobile-money] could not resend ${m.id}:`, err));
+    }
+  }
+
   /** Asks the rail about payouts still waiting, in case their webhook never arrived. Sends nothing. */
   async function checkWaitingPayouts(only?: StoredRailMovement): Promise<number> {
     if (!deps.rail?.payoutStatus) return 0;
@@ -787,6 +801,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     startRefundPayout,
     sweepUnsentPayouts,
     checkWaitingPayouts,
+    refreshPayoutsFor,
     idempotencyKeyFrom: (raw: unknown) => {
       const key = String(raw ?? '').trim();
       if (key.length < 8 || key.length > 128) {

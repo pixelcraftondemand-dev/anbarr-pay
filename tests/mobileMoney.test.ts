@@ -414,3 +414,30 @@ test('a live rail serves only the allowed accounts until it is opened, and never
     });
   }
 });
+
+test('opening the app re-sends an unanswered cash-out with the same key, and asks about accepted ones', async () => {
+  const app = await start();
+  try {
+    const user = await register(app.baseUrl, 'buyer');
+    const old = new Date(Date.now() - 10 * 60_000).toISOString();
+    const base = { kind: 'withdrawal' as const, userId: user.userId, network: 'africell', phone: '+23277123456', amount: 5, fee: 0.05, status: 'processing' as const, attempt: 1, createdAt: old, updatedAt: old };
+    await app.memDb.insertRailMovement({ ...base, id: 'WDR-UNSENT', idempotencyKey: 'k-unsent' });
+    await app.memDb.insertRailMovement({ ...base, id: 'WDR-WAITING', idempotencyKey: 'k-waiting', providerRef: 'pyt-old' });
+    app.rail.payoutAnswer = 'completed';
+    app.rail.laterStatus = 'completed';
+
+    const me = await fetch(`${app.baseUrl}/api/me`, { headers: { Authorization: `Bearer ${user.token}` } });
+    assert.equal(me.status, 200);
+    assert.equal(app.rail.payouts.length, 1);
+    assert.equal(app.rail.payouts[0].idempotencyKey, 'withdrawal-WDR-UNSENT-1');
+    const byId = new Map(app.memDb.allRailMovements().map((m) => [m.id, m.status]));
+    assert.equal(byId.get('WDR-UNSENT'), 'completed');
+    assert.equal(byId.get('WDR-WAITING'), 'completed');
+
+    // A second open within two minutes sends nothing more.
+    await fetch(`${app.baseUrl}/api/me`, { headers: { Authorization: `Bearer ${user.token}` } });
+    assert.equal(app.rail.payouts.length, 1);
+  } finally {
+    await app.stop();
+  }
+});

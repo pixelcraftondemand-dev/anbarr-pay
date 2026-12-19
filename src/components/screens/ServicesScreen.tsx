@@ -678,7 +678,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
             }}
             className="flex items-center gap-1.5"
           >
-            <input
+            <input aria-label="Pay code (PAY-...)"
               type="text"
               value={codeInput}
               onChange={(e) => setCodeInput(e.target.value.toUpperCase())}
@@ -1041,7 +1041,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
                         <option value="GUMA">GUMA</option>
                         <option value="Airtime">Airtime</option>
                       </select>
-                      <input
+                      <input aria-label="Meter / TIN #"
                         type="text"
                         required
                         value={meterNumber}
@@ -1051,7 +1051,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
                       />
                     </div>
                     <div className="flex gap-2">
-                      <input
+                      <input aria-label="Label (e.g. Home Meter)"
                         type="text"
                         required
                         value={meterLabel}
@@ -1641,14 +1641,14 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
                     </div>
 
                     <form onSubmit={handleCreateGatewayKey} className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                      <input
+                      <input aria-label="Platform / App name"
                         type="text"
                         value={keyLabel}
                         onChange={(e) => setKeyLabel(e.target.value)}
                         placeholder="Platform / App name"
                         className="h-10 px-3 rounded-xl border border-border bg-surface text-xs text-ink"
                       />
-                      <input
+                      <input aria-label="Allowed origins (e.g. * or https://shop.sl)"
                         type="text"
                         value={keyOrigins}
                         onChange={(e) => setKeyOrigins(e.target.value)}
@@ -1656,7 +1656,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
                         className="h-10 px-3 rounded-xl border border-border bg-surface font-mono text-xs text-ink"
                       />
                       <div className="flex gap-2">
-                        <input
+                        <input aria-label="https:// webhook (optional)"
                           type="url"
                           value={keyWebhook}
                           onChange={(e) => setKeyWebhook(e.target.value)}
@@ -1832,14 +1832,14 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
 
                     <form onSubmit={handleCreateWebhook} className="space-y-3">
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                        <input
+                        <input aria-label="Endpoint label (e.g. Store Backend)"
                           type="text"
                           value={whLabel}
                           onChange={(e) => setWhLabel(e.target.value)}
                           placeholder="Endpoint label (e.g. Store Backend)"
                           className="h-10 px-3 rounded-xl border border-border bg-surface text-xs text-ink"
                         />
-                        <input
+                        <input aria-label="https://api.yourdomain.com/webhooks/anbarr"
                           type="url"
                           required
                           value={whUrl}

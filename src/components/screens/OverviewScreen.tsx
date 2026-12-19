@@ -705,7 +705,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                   <span className="material-symbols-outlined text-[18px] text-ink-subtle absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none">
                     search
                   </span>
-                  <input
+                  <input aria-label="Search by name or note"
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}

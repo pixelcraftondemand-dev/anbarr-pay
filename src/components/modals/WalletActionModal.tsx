@@ -275,7 +275,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
                 Shareable Checkout URL
               </label>
               <div className="flex items-center gap-2">
-                <input
+                <input aria-label="Shareable checkout link"
                   readOnly
                   value={shareUrl}
                   className="flex-1 h-12 px-3 rounded-xl border border-border bg-surface-muted font-mono text-sm text-ink"

@@ -192,10 +192,11 @@ export class MemoryAnbarrDatabase {
       .map((m) => clone(m));
   }
 
-  public async listUnsentPayouts(beforeIso: string, limit = 50): Promise<StoredRailMovement[]> {
+  public async listUnsentPayouts(beforeIso: string, limit = 50, userId?: string): Promise<StoredRailMovement[]> {
     return Array.from(this.railMovements.values())
       .filter(
         (m) =>
+          (!userId || m.userId === userId) &&
           (m.kind === 'withdrawal' || m.kind === 'refund_payout') &&
           m.status === 'processing' &&
           !m.providerRef &&
@@ -205,9 +206,9 @@ export class MemoryAnbarrDatabase {
       .map((m) => clone(m));
   }
 
-  public async listWaitingPayouts(limit = 50): Promise<StoredRailMovement[]> {
+  public async listWaitingPayouts(limit = 50, userId?: string): Promise<StoredRailMovement[]> {
     return Array.from(this.railMovements.values())
-      .filter((m) => (m.kind === 'withdrawal' || m.kind === 'refund_payout') && m.status === 'processing' && m.providerRef)
+      .filter((m) => (!userId || m.userId === userId) && (m.kind === 'withdrawal' || m.kind === 'refund_payout') && m.status === 'processing' && m.providerRef)
       .slice(0, limit)
       .map((m) => clone(m));
   }

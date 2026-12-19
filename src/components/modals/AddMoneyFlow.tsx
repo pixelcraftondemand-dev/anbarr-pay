@@ -8,6 +8,8 @@ type Step = 'choose' | 'amount' | 'code' | 'done';
 interface AddMoneyFlowProps {
   user?: UserProfile;
   availableBalance: number;
+  /** Opens straight on the amount, filled in: used when a checkout needs exactly this much more. */
+  initialAmount?: number;
   onClose: () => void;
   onUpdated: (snapshot: WorkspaceSnapshot, message: string) => void;
 }
@@ -16,9 +18,9 @@ interface AddMoneyFlowProps {
  * Add money: choose where from, type the amount, then dial one code from any Orange Money or
  * Afrimoney phone. The code counts down; the balance updates by itself once the phone approves.
  */
-export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalance, onClose, onUpdated }) => {
-  const [step, setStep] = useState<Step>('choose');
-  const [amount, setAmount] = useState('');
+export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalance, initialAmount, onClose, onUpdated }) => {
+  const [step, setStep] = useState<Step>(initialAmount ? 'amount' : 'choose');
+  const [amount, setAmount] = useState(initialAmount ? (Math.ceil(initialAmount * 100) / 100).toFixed(2) : '');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [movement, setMovement] = useState<MobileMoneyMovement | null>(null);
@@ -123,8 +125,8 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalan
         <div className="flex items-center h-12">
           <button
             type="button"
-            aria-label={step === 'amount' ? 'Back' : 'Close'}
-            onClick={() => (step === 'amount' ? setStep('choose') : onClose())}
+            aria-label={step === 'amount' && !initialAmount ? 'Back' : 'Close'}
+            onClick={() => (step === 'amount' && !initialAmount ? setStep('choose') : onClose())}
             className="-ml-2 w-11 h-11 rounded-full flex items-center justify-center text-ink hover:bg-surface-muted cursor-pointer"
           >
             <span className="material-symbols-outlined text-[26px]" aria-hidden="true">arrow_back</span>

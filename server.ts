@@ -2513,8 +2513,21 @@ export async function createServerApp(options: AppServerOptions = {}) {
   }));
 
   // ==================== PROFILE, KYC & TRANSACTIONS ====================
+  // Opening the app also nudges this customer's unfinished cash-outs (at most every 2 minutes,
+  // and never holding the screen up for more than 4 seconds). The daily sweep still covers everyone.
+  const payoutNudgedAt = new Map<string, number>();
   app.get('/api/me', requireAuth, asyncHandler(async (_req, res) => {
-    const user = res.locals.user as StoredUser;
+    let user = res.locals.user as StoredUser;
+    const last = payoutNudgedAt.get(user.id) ?? 0;
+    if (mobileMoney.available() && Date.now() - last > 120_000) {
+      payoutNudgedAt.set(user.id, Date.now());
+      if (payoutNudgedAt.size > 5000) payoutNudgedAt.clear();
+      await Promise.race([
+        mobileMoney.refreshPayoutsFor(user.id).catch((err) => console.warn('[mobile-money] payout nudge failed:', err)),
+        new Promise((resolve) => setTimeout(resolve, 4000)),
+      ]);
+      user = (await db.getUserById(user.id)) ?? user;
+    }
     res.json(await buildSnapshot(user));
   }));
 

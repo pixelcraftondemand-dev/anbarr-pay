@@ -647,7 +647,7 @@ export class AnbarrDatabase {
   }
 
   /** Payouts (withdrawals and refund payouts) the rail never answered, older than {@code beforeIso}. */
-  public async listUnsentPayouts(beforeIso: string, limit = 50): Promise<StoredRailMovement[]> {
+  public async listUnsentPayouts(beforeIso: string, limit = 50, userId?: string): Promise<StoredRailMovement[]> {
     try {
       const rows = await this.conn
         .select()
@@ -658,6 +658,7 @@ export class AnbarrDatabase {
             eq(railMovements.status, 'processing'),
             isNull(railMovements.providerRef),
             lt(railMovements.updatedAt, beforeIso),
+            userId ? eq(railMovements.userId, userId) : undefined,
           ),
         )
         .orderBy(asc(railMovements.createdAt))
@@ -669,7 +670,7 @@ export class AnbarrDatabase {
   }
 
   /** Payouts the rail accepted but has not reported finished. */
-  public async listWaitingPayouts(limit = 50): Promise<StoredRailMovement[]> {
+  public async listWaitingPayouts(limit = 50, userId?: string): Promise<StoredRailMovement[]> {
     try {
       const rows = await this.conn
         .select()
@@ -679,6 +680,7 @@ export class AnbarrDatabase {
             inArray(railMovements.kind, ['withdrawal', 'refund_payout']),
             eq(railMovements.status, 'processing'),
             isNotNull(railMovements.providerRef),
+            userId ? eq(railMovements.userId, userId) : undefined,
           ),
         )
         .orderBy(asc(railMovements.createdAt))

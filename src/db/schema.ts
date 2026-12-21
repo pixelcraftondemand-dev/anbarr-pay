@@ -193,6 +193,11 @@ export const checkoutSessions = pgTable(
     paidVia: text('paid_via'),
     payerPhone: text('payer_phone'),
     payerNetwork: text('payer_network'),
+    // "Approve in your app": the account a buyer named by phone number on the checkout page.
+    approvalUserId: text('approval_user_id'),
+    approvalRequestedAt: text('approval_requested_at'),
+    approvalRequests: integer('approval_requests').notNull().default(0),
+    approvalDeclined: boolean('approval_declined').notNull().default(false),
     createdAt: text('created_at').notNull(),
     expiresAt: text('expires_at').notNull(),
     paidAt: text('paid_at'),

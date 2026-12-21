@@ -11,6 +11,7 @@ import type {
   FundraiserStatus,
   FundraiserUpdate,
   GatewayCheckoutSession,
+  ShopApproval,
   IntegrationOverview,
   KycDocumentType,
   KycSubmissionSummary,
@@ -960,6 +961,25 @@ export const api = {
         method: 'POST',
         body: JSON.stringify(payload),
       },
+    );
+  },
+
+  /** Checkout page: send this payment to the Anbarr Pay app on the account with this phone number. */
+  requestGatewayApproval(sessionId: string, phone: string) {
+    return request<{ sent: boolean; expiresAt: string }>(
+      `/api/gateway/sessions/${encodeURIComponent(sessionId)}/request-approval`,
+      { method: 'POST', body: JSON.stringify({ phone }) },
+    );
+  },
+
+  listShopApprovals() {
+    return request<{ requests: ShopApproval[] }>('/api/shop-approvals');
+  },
+
+  declineShopApproval(sessionId: string) {
+    return request<{ declined: boolean }>(
+      `/api/shop-approvals/${encodeURIComponent(sessionId)}/decline`,
+      { method: 'POST' },
     );
   },
 

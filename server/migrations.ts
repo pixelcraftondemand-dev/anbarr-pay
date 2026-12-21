@@ -11,6 +11,11 @@ export const MOBILE_MONEY_SCHEMA = [
   `ALTER TABLE checkout_sessions ADD COLUMN IF NOT EXISTS paid_via TEXT`,
   `ALTER TABLE checkout_sessions ADD COLUMN IF NOT EXISTS payer_phone TEXT`,
   `ALTER TABLE checkout_sessions ADD COLUMN IF NOT EXISTS payer_network TEXT`,
+  `ALTER TABLE checkout_sessions ADD COLUMN IF NOT EXISTS approval_user_id TEXT`,
+  `ALTER TABLE checkout_sessions ADD COLUMN IF NOT EXISTS approval_requested_at TEXT`,
+  `ALTER TABLE checkout_sessions ADD COLUMN IF NOT EXISTS approval_requests INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE checkout_sessions ADD COLUMN IF NOT EXISTS approval_declined BOOLEAN NOT NULL DEFAULT FALSE`,
+  `CREATE INDEX IF NOT EXISTS idx_checkout_approval_user ON checkout_sessions (approval_user_id) WHERE approval_user_id IS NOT NULL`,
   `CREATE TABLE IF NOT EXISTS rail_movements (
      id                TEXT PRIMARY KEY,
      kind              TEXT NOT NULL,

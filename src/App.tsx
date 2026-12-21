@@ -5,6 +5,7 @@ import { Footer } from './components/Footer';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ScreenErrorBoundary } from './components/ScreenErrorBoundary';
 import { LockScreen } from './components/lock/LockScreen';
+import { ShopApprovalSheet } from './components/ShopApprovalSheet';
 import { AuthEntryScreen } from './components/screens/AuthEntryScreen';
 import {
   APP_LOCK_CONFIG,
@@ -530,6 +531,8 @@ export default function App() {
         <Footer onNavigate={handleNavigate} onOpenInfo={openInfoPage} />
         <BottomNav currentScreen={currentScreen} onNavigate={handleNavigate} />
       </div>
+
+      <ShopApprovalSheet snapshot={snapshot} onSnapshotUpdate={handleSnapshotUpdate} />
 
       {toast && (
         <div

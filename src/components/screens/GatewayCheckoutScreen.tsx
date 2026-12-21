@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api, formatShortDate, formatSLE, setAuthToken } from '../../lib/api';
 import { GatewayCheckoutSession, LedgerTransaction, WorkspaceSnapshot } from '../../types';
 import { AuthGate } from '../AuthGate';
@@ -20,6 +20,17 @@ export const GatewayCheckoutScreen: React.FC = () => {
   const [payError, setPayError] = useState<string | null>(null);
 
   const [topUpOpen, setTopUpOpen] = useState(false);
+
+  // Pay from the app: the buyer types their number, approves in the Anbarr Pay app, and this page
+  // finds out by asking every few seconds. No sign-in here.
+  const [signInHere, setSignInHere] = useState(false);
+  const [phone, setPhone] = useState('');
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [waitingForApp, setWaitingForApp] = useState(false);
+  const [declinedInApp, setDeclinedInApp] = useState(false);
+  const [paidInApp, setPaidInApp] = useState(false);
+  const returnTimer = useRef<number | null>(null);
   const [challengeOpen, setChallengeOpen] = useState(false);
   const [challengeContext, setChallengeContext] = useState<SecurityChallengeContext | null>(null);
 
@@ -94,6 +105,68 @@ export const GatewayCheckoutScreen: React.FC = () => {
       active = false;
     };
   }, [sessionParam, pkParam, amountParam, titleParam, referenceParam, customerEmailParam, returnUrlParam, cancelUrlParam, parentOriginParam]);
+
+  useEffect(() => {
+    if (!waitingForApp || !session) return;
+    let active = true;
+    const sessionId = session.id;
+    const tick = async () => {
+      try {
+        const res = await api.getGatewaySession(sessionId);
+        if (!active) return;
+        const next = res.session;
+        if (next.status === 'paid') {
+          setWaitingForApp(false);
+          setPaidInApp(true);
+          setSession(next);
+          postToHost('anbarr:payment.success', {
+            sessionId: next.id,
+            amount: next.amount,
+            currency: 'SLE',
+            merchantHandle: next.merchantHandle,
+            reference: next.reference,
+          }, next);
+          if (next.returnUrl && window.parent === window) {
+            const url = next.returnUrl;
+            returnTimer.current = window.setTimeout(() => window.location.assign(url), 3000);
+          }
+        } else if (next.status !== 'open') {
+          setWaitingForApp(false);
+          setSession(next);
+        } else if (next.approvalDeclined) {
+          setWaitingForApp(false);
+          setDeclinedInApp(true);
+        }
+      } catch {
+        // A weak connection: the next tick tries again.
+      }
+    };
+    const timer = window.setInterval(() => void tick(), 3000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [waitingForApp, session, postToHost]);
+
+  useEffect(() => () => {
+    if (returnTimer.current) window.clearTimeout(returnTimer.current);
+  }, []);
+
+  const sendToApp = async (event?: React.FormEvent) => {
+    event?.preventDefault();
+    if (!session) return;
+    setSending(true);
+    setSendError(null);
+    setDeclinedInApp(false);
+    try {
+      await api.requestGatewayApproval(session.id, phone);
+      setWaitingForApp(true);
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : 'Could not send it to your app. Try again.');
+    } finally {
+      setSending(false);
+    }
+  };
 
   const handleOpenSecurityChallenge = () => {
     if (!session || !snapshot) return;
@@ -217,7 +290,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
                 )}
               </div>
 
-              {session.status === 'paid' && paidTx ? (
+              {session.status === 'paid' && (paidTx || paidInApp) ? (
                 <div className="space-y-4 py-2">
                   <div className="p-4 rounded-2xl bg-success-soft border border-success/20 text-center space-y-2">
                     <span className="material-symbols-outlined text-success text-[30px]">
@@ -225,17 +298,22 @@ export const GatewayCheckoutScreen: React.FC = () => {
                     </span>
                     <div className="font-display text-base font-bold text-ink">Payment sent</div>
                     <p className="text-xs text-ink-muted">
-                      Paid {formatSLE(session.amount)} to {session.merchantName} on{' '}
-                      {formatShortDate(paidTx.createdAt)}.
+                      Paid {formatSLE(session.amount)} to {session.merchantName}
+                      {paidTx ? ` on ${formatShortDate(paidTx.createdAt)}` : ' from your Anbarr Pay app'}.
                     </p>
+                    {paidInApp && session.returnUrl && window.parent === window && (
+                      <p className="text-xs text-ink-muted">Taking you back to {session.merchantName}…</p>
+                    )}
                   </div>
 
-                  <dl className="divide-y divide-border text-xs">
-                    <div className="py-2 flex justify-between gap-3">
-                      <dt className="text-ink-muted">Receipt number</dt>
-                      <dd className="font-mono font-semibold text-ink">{paidTx.id}</dd>
-                    </div>
-                  </dl>
+                  {paidTx && (
+                    <dl className="divide-y divide-border text-xs">
+                      <div className="py-2 flex justify-between gap-3">
+                        <dt className="text-ink-muted">Receipt number</dt>
+                        <dd className="font-mono font-semibold text-ink">{paidTx.id}</dd>
+                      </div>
+                    </dl>
+                  )}
 
                   <button
                     type="button"
@@ -270,14 +348,116 @@ export const GatewayCheckoutScreen: React.FC = () => {
                     </button>
                   )}
                 </div>
-              ) : !snapshot ? (
+              ) : !snapshot && signInHere ? (
                 <div className="space-y-3">
                   <AuthGate
                     title="Sign in to pay"
                     subtitle={`Use your Anbarr Pay wallet to pay ${session.merchantName}. You’ll see the amount again before you confirm.`}
                     onSuccess={(snap) => setSnapshot(snap)}
                   />
+                  <button
+                    type="button"
+                    onClick={() => setSignInHere(false)}
+                    className="w-full text-xs font-semibold text-primary hover:underline cursor-pointer"
+                  >
+                    Approve in my Anbarr Pay app instead
+                  </button>
                 </div>
+              ) : !snapshot && waitingForApp ? (
+                <div className="space-y-4" aria-live="polite">
+                  <div className="p-4 rounded-2xl bg-primary-soft border border-primary/20 text-center space-y-2">
+                    <span className="material-symbols-outlined text-primary text-[32px] animate-pulse" aria-hidden="true">
+                      phone_iphone
+                    </span>
+                    <h2 className="font-display text-base font-bold text-ink">Check your Anbarr Pay app</h2>
+                    <p className="text-xs text-ink-muted leading-relaxed">
+                      Open Anbarr Pay and approve {formatSLE(session.amount)} to {session.merchantName} with your PIN.
+                      This page moves on by itself once you do.
+                    </p>
+                  </div>
+                  <a
+                    href="/"
+                    target="_blank"
+                    rel="noopener"
+                    className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover text-on-primary text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <span className="material-symbols-outlined text-[20px]" aria-hidden="true">open_in_new</span>
+                    Open Anbarr Pay
+                  </a>
+                  <div className="text-[11px] text-ink-muted text-center leading-relaxed space-y-1">
+                    <p>Nothing showing in the app? Check that {phone.trim() || 'the number'} is the number on your Anbarr Pay account.</p>
+                    <p>
+                      <button
+                        type="button"
+                        onClick={() => setWaitingForApp(false)}
+                        className="font-semibold text-primary hover:underline cursor-pointer"
+                      >
+                        Change number or send again
+                      </button>
+                      {' · '}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setWaitingForApp(false);
+                          setSignInHere(true);
+                        }}
+                        className="font-semibold text-primary hover:underline cursor-pointer"
+                      >
+                        Sign in here instead
+                      </button>
+                    </p>
+                  </div>
+                </div>
+              ) : !snapshot ? (
+                <form className="space-y-4" onSubmit={(e) => void sendToApp(e)}>
+                  <div className="space-y-1">
+                    <h2 className="font-display text-base font-bold text-ink">Pay with your Anbarr Pay app</h2>
+                    <p className="text-xs text-ink-muted leading-relaxed">
+                      Type the phone number on your Anbarr Pay account. The payment pops up in your app, and you
+                      approve it there with your PIN. No need to sign in here.
+                    </p>
+                  </div>
+
+                  {declinedInApp && (
+                    <div role="status" className="p-3 rounded-xl bg-warning-soft text-xs font-medium text-ink">
+                      You declined this in your app. Nothing was taken. Send it again to pay.
+                    </div>
+                  )}
+
+                  <input
+                    type="tel"
+                    inputMode="tel"
+                    autoComplete="tel"
+                    aria-label="Phone number on your Anbarr Pay account"
+                    placeholder="076 123456"
+                    value={phone}
+                    onChange={(e) => setPhone(e.target.value)}
+                    className="w-full h-12 px-4 rounded-2xl border border-border-strong bg-surface text-base text-ink placeholder:text-ink-subtle focus:outline-2 focus:outline-primary"
+                  />
+
+                  {sendError && (
+                    <div role="alert" className="p-3 rounded-xl bg-danger-soft border border-danger/20 text-xs font-medium text-danger">
+                      {sendError}
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={sending || phone.replace(/\D/g, '').length < 8}
+                    className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[20px]" aria-hidden="true">send_to_mobile</span>
+                    {sending ? 'Sending…' : 'Send to my app'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSignInHere(true)}
+                    className="w-full text-xs font-semibold text-primary hover:underline cursor-pointer"
+                  >
+                    Sign in on this page instead
+                  </button>
+                </form>
               ) : (
                 <div className="space-y-4">
                   <div className="p-4 rounded-2xl border border-border bg-surface flex items-center justify-between gap-3">

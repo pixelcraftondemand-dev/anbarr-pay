@@ -349,6 +349,11 @@ export interface StoredCheckoutSession {
   paidVia?: 'wallet' | 'mobile_money';
   payerPhone?: string;
   payerNetwork?: string;
+  /** "Approve in your app": the account a buyer named by phone number on the checkout page. */
+  approvalUserId?: string;
+  approvalRequestedAt?: string;
+  approvalRequests?: number;
+  approvalDeclined?: boolean;
 }
 
 export type RailMovementKind = 'deposit' | 'withdrawal' | 'checkout_collection' | 'refund_payout' | 'fundraiser_donation';
@@ -2272,6 +2277,10 @@ export class AnbarrDatabase {
       paidVia: (row.paidVia ?? undefined) as StoredCheckoutSession['paidVia'],
       payerPhone: row.payerPhone ?? undefined,
       payerNetwork: row.payerNetwork ?? undefined,
+      approvalUserId: row.approvalUserId ?? undefined,
+      approvalRequestedAt: row.approvalRequestedAt ?? undefined,
+      approvalRequests: Number(row.approvalRequests || 0),
+      approvalDeclined: Boolean(row.approvalDeclined),
     };
   }
 
@@ -2308,6 +2317,10 @@ export class AnbarrDatabase {
         paidVia: s.paidVia ?? null,
         payerPhone: s.payerPhone ?? null,
         payerNetwork: s.payerNetwork ?? null,
+        approvalUserId: s.approvalUserId ?? null,
+        approvalRequestedAt: s.approvalRequestedAt ?? null,
+        approvalRequests: s.approvalRequests ?? 0,
+        approvalDeclined: Boolean(s.approvalDeclined),
       });
     } catch (err) {
       this.wrapDbError('insertCheckoutSession', err);
@@ -2332,10 +2345,36 @@ export class AnbarrDatabase {
           paidVia: s.paidVia ?? null,
           payerPhone: s.payerPhone ?? null,
           payerNetwork: s.payerNetwork ?? null,
+          approvalUserId: s.approvalUserId ?? null,
+          approvalRequestedAt: s.approvalRequestedAt ?? null,
+          approvalRequests: s.approvalRequests ?? 0,
+          approvalDeclined: Boolean(s.approvalDeclined),
         })
         .where(eq(checkoutSessions.id, s.id));
     } catch (err) {
       this.wrapDbError('updateCheckoutSession', err);
+    }
+  }
+
+  /** Open checkouts a buyer was asked to approve in the app, newest first. */
+  public async listApprovalRequests(userId: string, nowIso: string): Promise<StoredCheckoutSession[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(checkoutSessions)
+        .where(
+          and(
+            eq(checkoutSessions.approvalUserId, userId),
+            eq(checkoutSessions.status, 'open'),
+            eq(checkoutSessions.approvalDeclined, false),
+            gt(checkoutSessions.expiresAt, nowIso),
+          ),
+        )
+        .orderBy(desc(checkoutSessions.approvalRequestedAt))
+        .limit(5);
+      return rows.map((r) => this.mapCheckoutSessionRow(r));
+    } catch (err) {
+      this.wrapDbError('listApprovalRequests', err);
     }
   }
 

@@ -156,6 +156,19 @@ export interface GatewayCheckoutSession {
   expiresAt: string;
   paidAt?: string;
   refundedAt?: string;
+  /** The buyer declined this checkout in their Anbarr Pay app. */
+  approvalDeclined?: boolean;
+}
+
+/** A shop's checkout waiting for this person to approve it in the app. */
+export interface ShopApproval {
+  sessionId: string;
+  merchantName: string;
+  title: string;
+  reference?: string;
+  amount: number;
+  requestedAt?: string;
+  expiresAt: string;
 }
 
 export interface IntegrationOverview {

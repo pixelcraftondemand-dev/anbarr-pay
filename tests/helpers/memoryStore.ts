@@ -845,6 +845,14 @@ export class MemoryAnbarrDatabase {
     this.checkoutSessions.set(s.id, clone(s));
   }
 
+  public async listApprovalRequests(userId: string, nowIso: string): Promise<StoredCheckoutSession[]> {
+    return Array.from(this.checkoutSessions.values())
+      .filter((s) => s.approvalUserId === userId && s.status === 'open' && !s.approvalDeclined && s.expiresAt > nowIso)
+      .sort((a, b) => (b.approvalRequestedAt ?? '').localeCompare(a.approvalRequestedAt ?? ''))
+      .slice(0, 5)
+      .map(clone);
+  }
+
   public async getCheckoutSessionById(id: string): Promise<StoredCheckoutSession | null> {
     const s = this.checkoutSessions.get(id);
     return s ? clone(s) : null;

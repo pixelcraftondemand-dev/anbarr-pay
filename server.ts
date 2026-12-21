@@ -322,6 +322,20 @@ function toPublicGatewayCheckoutView(s: StoredCheckoutSession) {
     expiresAt: s.expiresAt,
     paidAt: s.paidAt,
     refundedAt: s.refundedAt,
+    approvalDeclined: s.status === 'open' && Boolean(s.approvalDeclined),
+  };
+}
+
+/** What the buyer's app shows for a shop's "approve this payment" request. */
+function toShopApproval(s: StoredCheckoutSession) {
+  return {
+    sessionId: s.id,
+    merchantName: s.merchantName,
+    title: s.title,
+    reference: s.reference,
+    amount: s.amount,
+    requestedAt: s.approvalRequestedAt,
+    expiresAt: s.expiresAt,
   };
 }
 
@@ -540,6 +554,19 @@ export async function createServerApp(options: AppServerOptions = {}) {
     max: 30,
     bucket: 'public:lookup',
     message: 'Too many lookup requests. Wait a moment and try again.',
+  });
+  // The checkout page asks every few seconds whether the buyer approved in the app.
+  const checkoutPollLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 400,
+    bucket: 'gateway:poll',
+    message: 'Too many checks. Wait a moment and try again.',
+  });
+  const approvalRequestLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    bucket: 'gateway:approval-request',
+    message: 'Too many requests. Wait a few minutes and try again.',
   });
   const directoryLimiter = createRateLimiter({
     windowMs: 5 * 60 * 1000,
@@ -4697,7 +4724,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     res.status(201).json({ session: toPublicSession(sessionRecord) });
   }));
 
-  app.get('/api/gateway/sessions/:sessionId', publicLookupLimiter, asyncHandler(async (req, res) => {
+  app.get('/api/gateway/sessions/:sessionId', checkoutPollLimiter, asyncHandler(async (req, res) => {
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
     let sessionRecord = await db.getCheckoutSessionById(cleanId);
     if (!sessionRecord) {
@@ -4939,6 +4966,76 @@ export async function createServerApp(options: AppServerOptions = {}) {
       const status = code === 'NOT_FOUND' ? 404 : code === 'FORBIDDEN' ? 403 : 400;
       res.status(status).json({ error: msg });
     }
+  }));
+
+  // ==================== APPROVE IN THE APP (no sign-in on the checkout page) ====================
+  // The buyer types their phone number on the checkout page; the payment shows up in their
+  // Anbarr Pay app, where they approve it with their PIN (the same /authorize and /pay as above).
+  const APPROVAL_REQUESTS_PER_SESSION = 3;
+
+  const findAccountByPhone = async (raw: unknown): Promise<StoredUser | null> => {
+    const e164 = accountPhone(raw);
+    if (!e164) return null;
+    const spellings = e164.startsWith('+232') ? [e164, '0' + e164.slice(4), e164.slice(4)] : [e164];
+    for (const spelling of spellings) {
+      const found = await db.getUserByPhone(spelling);
+      if (found) return found;
+    }
+    return null;
+  };
+
+  app.post('/api/gateway/sessions/:sessionId/request-approval', approvalRequestLimiter, asyncHandler(async (req, res) => {
+    const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
+    const sessionRecord = await db.getCheckoutSessionById(cleanId);
+    if (!sessionRecord) {
+      res.status(404).json({ error: 'Checkout session not found.' });
+      return;
+    }
+    if (sessionRecord.status !== 'open' || Date.now() > Date.parse(sessionRecord.expiresAt)) {
+      res.status(400).json({ error: 'This checkout is no longer open. Go back to the shop and start again.' });
+      return;
+    }
+    if (!accountPhone(req.body?.phone)) {
+      res.status(400).json({ error: 'Enter the phone number on your Anbarr Pay account, e.g. 076 123456.' });
+      return;
+    }
+    if ((sessionRecord.approvalRequests ?? 0) >= APPROVAL_REQUESTS_PER_SESSION) {
+      res.status(429).json({ error: 'This checkout has been sent to an app too many times. Sign in on this page instead.' });
+      return;
+    }
+
+    const payer = await findAccountByPhone(req.body?.phone);
+    sessionRecord.approvalRequests = (sessionRecord.approvalRequests ?? 0) + 1;
+    if (payer && payer.id !== sessionRecord.merchantId) {
+      sessionRecord.approvalUserId = payer.id;
+      sessionRecord.approvalRequestedAt = new Date().toISOString();
+      sessionRecord.approvalDeclined = false;
+    }
+    await db.updateCheckoutSession(sessionRecord);
+    // The same answer either way, so this page never tells anyone whether a number has an account.
+    res.json({ sent: true, expiresAt: sessionRecord.expiresAt });
+  }));
+
+  app.get('/api/shop-approvals', requireAuth, asyncHandler(async (_req, res) => {
+    const user = res.locals.user as StoredUser;
+    const nowIso = new Date().toISOString();
+    const open = await db.listApprovalRequests(user.id, nowIso);
+    res.json({ requests: open.map(toShopApproval) });
+  }));
+
+  app.post('/api/shop-approvals/:sessionId/decline', requireAuth, asyncHandler(async (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
+    const sessionRecord = await db.getCheckoutSessionById(cleanId);
+    if (!sessionRecord || sessionRecord.approvalUserId !== user.id) {
+      res.status(404).json({ error: 'Payment request not found.' });
+      return;
+    }
+    if (sessionRecord.status === 'open') {
+      sessionRecord.approvalDeclined = true;
+      await db.updateCheckoutSession(sessionRecord);
+    }
+    res.json({ declined: true });
   }));
 
   if (guard && monitorStore) {

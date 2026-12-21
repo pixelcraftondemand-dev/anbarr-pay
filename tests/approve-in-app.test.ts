@@ -99,6 +99,7 @@ test('a buyer sends the checkout to their app by phone number and approves it th
     assert.equal(inbox.body.requests.length, 1);
     assert.equal(inbox.body.requests[0].sessionId, id);
     assert.equal(inbox.body.requests[0].amount, 150);
+    assert.equal(inbox.body.requests[0].escrow, false);
     assert.equal(inbox.body.requests[0].merchantName.length > 0, true);
 
     const sca = await app.call('POST', `/api/gateway/sessions/${id}/authorize`, app.buyer.token, { method: 'pin', pin: PIN });
@@ -109,6 +110,7 @@ test('a buyer sends the checkout to their app by phone number and approves it th
     // The checkout page, which never signed in, sees it paid.
     const view = await app.call('GET', `/api/gateway/sessions/${id}`, '');
     assert.equal(view.body.session.status, 'paid');
+    assert.equal(view.body.session.escrow, false);
     assert.equal((await app.call('GET', '/api/shop-approvals', app.buyer.token)).body.requests.length, 0);
   } finally {
     await app.stop();

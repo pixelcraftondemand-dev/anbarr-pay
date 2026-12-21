@@ -158,6 +158,8 @@ export interface GatewayCheckoutSession {
   refundedAt?: string;
   /** The buyer declined this checkout in their Anbarr Pay app. */
   approvalDeclined?: boolean;
+  /** DealGuard: the shop is paid only after the buyer receives the order. */
+  escrow?: boolean;
 }
 
 /** A shop's checkout waiting for this person to approve it in the app. */
@@ -169,6 +171,7 @@ export interface ShopApproval {
   amount: number;
   requestedAt?: string;
   expiresAt: string;
+  escrow?: boolean;
 }
 
 export interface IntegrationOverview {

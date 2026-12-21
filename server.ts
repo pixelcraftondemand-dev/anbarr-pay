@@ -323,6 +323,8 @@ function toPublicGatewayCheckoutView(s: StoredCheckoutSession) {
     paidAt: s.paidAt,
     refundedAt: s.refundedAt,
     approvalDeclined: s.status === 'open' && Boolean(s.approvalDeclined),
+    // DealGuard: the shop is paid only after the buyer receives the order.
+    escrow: Boolean(s.escrow),
   };
 }
 
@@ -336,6 +338,7 @@ function toShopApproval(s: StoredCheckoutSession) {
     amount: s.amount,
     requestedAt: s.approvalRequestedAt,
     expiresAt: s.expiresAt,
+    escrow: Boolean(s.escrow),
   };
 }
 

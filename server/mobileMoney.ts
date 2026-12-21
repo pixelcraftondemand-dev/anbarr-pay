@@ -163,6 +163,14 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
    * screen), any Orange Money or Afrimoney number may pay it, and the network is filled in from
    * Monime's `payment_code.processed`.
    */
+  /** Keeps the network's real reason with the account (people see only the plain message). */
+  async function noteRailRefusal(m: { id: string; userId?: string | null }, err: Error) {
+    const owner = m.userId;
+    if (!owner) return;
+    await deps.recordSecurityEvent(owner, 'mobile_money_deposit', 'system', 'blocked',
+      `Rail refused ${m.id}: ${err.message}`.slice(0, 500)).catch(() => {});
+  }
+
   async function startDeposit(user: StoredUser, input: { channel?: unknown; phone?: unknown; amount: number; idempotencyKey: string }) {
     const open = input.phone === undefined || input.phone === null || String(input.phone).trim() === '';
     const phone = open ? '' : sierraLeonePhone(input.phone);
@@ -203,6 +211,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     } catch (err) {
       if (!(err instanceof RailUnavailableError)) throw err;
       Object.assign(m, { status: 'failed', failureReason: 'The mobile-money network did not accept the request. Try again.', updatedAt: now() });
+      await noteRailRefusal(m, err);
     }
     await db.updateRailMovement(m);
     return m;
@@ -430,6 +439,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     } catch (err) {
       if (!(err instanceof RailUnavailableError)) throw err;
       Object.assign(m, { status: 'failed', failureReason: 'The mobile-money network did not accept the request. Try again.', updatedAt: now() });
+      await noteRailRefusal(m, err);
     }
     await db.updateRailMovement(m);
     return { movement: m, session };
@@ -491,6 +501,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     } catch (err) {
       if (!(err instanceof RailUnavailableError)) throw err;
       Object.assign(m, { status: 'failed', failureReason: 'The mobile-money network did not accept the request. Try again.', updatedAt: now() });
+      await noteRailRefusal(m, err);
       const donation = await db.getFundraiserDonationByMovement(m.id);
       if (donation) await db.updateFundraiserDonation({ ...donation, status: 'failed' });
     }

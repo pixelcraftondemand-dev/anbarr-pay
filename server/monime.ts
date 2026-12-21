@@ -152,6 +152,19 @@ export function verifyMonimeSignature(
   return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
 }
 
+/** The readable part of a Monime error body, at most 200 characters. */
+export function monimeReason(body: string): string {
+  try {
+    const parsed = JSON.parse(body) as { messages?: unknown[]; error?: { message?: string; code?: string }; message?: string };
+    const parts = [parsed.error?.code, parsed.error?.message, parsed.message, ...(Array.isArray(parsed.messages) ? parsed.messages : [])]
+      .filter((part) => typeof part === 'string' && part.trim());
+    if (parts.length) return parts.join('; ').slice(0, 200);
+  } catch {
+    // not JSON
+  }
+  return body.trim().slice(0, 200) || 'no reason given';
+}
+
 export function failureText(detail: unknown): string {
   const d = (detail ?? {}) as { code?: string; message?: string };
   const text = [d.code, d.message].filter(Boolean).join(': ').trim();
@@ -213,7 +226,8 @@ export class MonimeRail implements MobileMoneyRail {
     if (!res.ok) {
       // Never log request headers: they carry the access token.
       console.error(`[monime] ${path} refused: HTTP ${res.status} ${text.slice(0, 300)}`);
-      const message = `Monime did not accept the request (HTTP ${res.status}).`;
+      // Monime's own words, kept (without headers) so a refusal can be explained later.
+      const message = `Monime did not accept the request (HTTP ${res.status}): ${monimeReason(text)}`;
       throw REFUSED.has(res.status) ? new RailRefusedError(message) : new RailUnavailableError(message);
     }
     try {
@@ -268,7 +282,21 @@ export class MonimeRail implements MobileMoneyRail {
       metadata: { reference: req.reference },
     };
     if (req.phoneE164) body.authorizedPhoneNumber = req.phoneE164;
-    const result = await this.post('/v1/payment-codes', body, req.idempotencyKey);
+    let result: Record<string, unknown>;
+    let lockedToPhone = Boolean(req.phoneE164);
+    try {
+      result = await this.post('/v1/payment-codes', body, req.idempotencyKey);
+    } catch (err) {
+      // Every live code tied to one phone and network was refused, while open codes were
+      // paid. When Monime says no to the tied code, ask once for one any Orange Money or
+      // Afrimoney phone can dial: the buyer still pays the same amount to the same order.
+      if (!(err instanceof RailRefusedError) || !req.phoneE164) throw err;
+      console.warn(`[monime] phone-locked code refused, trying an open one: ${err.message}`);
+      delete body.authorizedPhoneNumber;
+      body.authorizedProviders = Object.values(this.config.providerIds);
+      lockedToPhone = false;
+      result = await this.post('/v1/payment-codes', body, `${req.idempotencyKey}-open`);
+    }
     const id = String(result.id ?? '');
     if (!id) throw new RailUnavailableError('Monime returned no payment code id.');
     const ussd = String(result.ussdCode ?? '');
@@ -276,7 +304,7 @@ export class MonimeRail implements MobileMoneyRail {
       providerRef: id,
       instruction: !ussd
         ? undefined
-        : req.phoneE164
+        : lockedToPhone && req.phoneE164
           ? `Dial ${ussd} on ${localNumber(req.phoneE164)} and approve the payment.`
           : `Dial ${ussd} from your Orange Money or Afrimoney phone and approve the payment.`,
     };

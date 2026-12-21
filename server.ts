@@ -4892,7 +4892,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
           counterpartyName: freshPayer.name,
           counterpartyHandle: '@' + freshPayer.handle,
           note: sessionRecord.escrow
-            ? `Gateway checkout · ${sessionRecord.title} (held by DealGuard until released)`
+            ? `Gateway checkout · ${sessionRecord.title} (on hold until the buyer receives it)`
             : `Gateway checkout · ${sessionRecord.title} (SLE ${fromMinor(reserveMinor).toFixed(2)} held ${REFUND_HOLD_DAYS} days for refunds)`,
           orderId: sessionRecord.id,
           createdAt: nowIso,

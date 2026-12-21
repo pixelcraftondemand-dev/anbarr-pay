@@ -612,7 +612,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
         channel: m.network as StoredTransaction['channel'],
         counterpartyName: maskPhone(m.phone),
         note: session.escrow
-          ? `Gateway checkout · ${session.title} (held by DealGuard until released)`
+          ? `Gateway checkout · ${session.title} (on hold until the buyer receives it)`
           : `Gateway checkout · ${session.title} (SLE ${fromMinor(holdMinor).toFixed(2)} held ${REFUND_HOLD_DAYS} days for refunds)`,
         orderId: session.id,
         createdAt: at,
@@ -683,7 +683,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     const res = await db.runInTransaction(async () => {
       const session = await db.getCheckoutSessionById(sessionId, { forUpdate: true });
       if (!session || session.merchantId !== merchantId) throw new MobileMoneyError('Checkout session not found.', 404);
-      if (!session.escrow) throw new MobileMoneyError('This checkout is not held by DealGuard.', 409);
+      if (!session.escrow) throw new MobileMoneyError('This checkout is not on hold.', 409);
       if (session.escrowStatus === 'released') return { session, changed: false, released: 0 };
       if (session.status !== 'paid' || session.escrowStatus !== 'held') {
         throw new MobileMoneyError(`Nothing is held for this checkout (status ${session.status}).`, 409);
@@ -705,7 +705,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
         fee: 0,
         direction: 'credit',
         channel: 'anbarr',
-        counterpartyName: 'DealGuard',
+        counterpartyName: session.title,
         note: `Released · ${session.title}`,
         orderId: session.id,
         createdAt: now(),

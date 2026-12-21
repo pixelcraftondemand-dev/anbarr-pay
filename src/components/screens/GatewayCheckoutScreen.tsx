@@ -290,16 +290,6 @@ export const GatewayCheckoutScreen: React.FC = () => {
                 )}
               </div>
 
-              {session.escrow && session.status === 'open' && (
-                <div className="p-3.5 rounded-2xl bg-success-soft border border-success/20 flex items-start gap-2.5">
-                  <span className="material-symbols-outlined text-success text-[20px] shrink-0" aria-hidden="true">verified_user</span>
-                  <p className="text-xs text-ink leading-relaxed">
-                    <span className="font-semibold">Protected by DealGuard.</span> {session.merchantName} gets this money
-                    only after you receive your order. If it doesn’t come, you get your money back.
-                  </p>
-                </div>
-              )}
-
               {session.status === 'paid' && (paidTx || paidInApp) ? (
                 <div className="space-y-4 py-2">
                   <div className="p-4 rounded-2xl bg-success-soft border border-success/20 text-center space-y-2">

@@ -144,16 +144,6 @@ export const ShopApprovalSheet: React.FC<ShopApprovalSheetProps> = ({ snapshot, 
             )}
           </div>
 
-          {current.escrow && (
-            <div className="p-3 rounded-2xl bg-success-soft border border-success/20 flex items-start gap-2.5">
-              <span className="material-symbols-outlined text-success text-[20px] shrink-0" aria-hidden="true">verified_user</span>
-              <p className="text-xs text-ink leading-relaxed">
-                <span className="font-semibold">Protected by DealGuard.</span> {current.merchantName} is paid only after
-                you receive your order.
-              </p>
-            </div>
-          )}
-
           <p className="text-xs text-ink-muted leading-relaxed">
             Only approve if you just tried to pay {current.merchantName}. If you didn’t, decline it.
           </p>

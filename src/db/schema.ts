@@ -33,6 +33,8 @@ export const users = pgTable('users', {
   balanceMinor: bigint('balance_minor', { mode: 'number' }).notNull().default(0),
   reservedBalanceMinor: bigint('reserved_balance_minor', { mode: 'number' }).notNull().default(0),
   createdAt: text('created_at').notNull(),
+  /** 10 digits people can pay (src/lib/accountNumber.ts). Empty until the account first needs it. */
+  accountNumber: text('account_number').unique('uq_users_account_number'),
 });
 
 export const transactions = pgTable(

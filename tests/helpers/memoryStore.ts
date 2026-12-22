@@ -428,18 +428,17 @@ export class MemoryAnbarrDatabase {
     return null;
   }
 
-  public async searchDirectoryUsers(excludeId: string, q: string): Promise<StoredUser[]> {
-    const lower = q.toLowerCase();
-    return Array.from(this.users.values())
-      .filter(
-        (u) =>
-          u.id !== excludeId &&
-          !isClosedAccount(u) &&
-          (!q || u.handle.toLowerCase().includes(lower) || u.name.toLowerCase().includes(lower)),
-      )
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .slice(0, 20)
-      .map(clone);
+  public async getUserByAccountNumber(number: string): Promise<StoredUser | null> {
+    for (const u of this.users.values()) if (u.accountNumber === number) return clone(u);
+    return null;
+  }
+
+  public async giveAccountNumber(userId: string, number: string): Promise<string | null> {
+    const user = this.users.get(userId);
+    if (!user || user.accountNumber) return user?.accountNumber ?? null;
+    if (await this.getUserByAccountNumber(number)) return null;
+    user.accountNumber = number;
+    return number;
   }
 
   public async insertUser(user: StoredUser): Promise<void> {

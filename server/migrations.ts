@@ -124,6 +124,9 @@ export const MOBILE_MONEY_SCHEMA = [
   `CREATE INDEX IF NOT EXISTS idx_rail_movement_user ON rail_movements (user_id, updated_at)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_buyer ON orders (buyer_id, updated_at)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_seller ON orders (seller_id, updated_at)`,
+  // Account numbers people can send to (server/payees.ts).
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS account_number TEXT`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_users_account_number ON users (account_number)`,
 ];
 
 /**

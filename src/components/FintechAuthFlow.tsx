@@ -102,7 +102,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
   const [codeSentTo, setCodeSentTo] = useState('');
   const [testCode, setTestCode] = useState<string | null>(null);
   const [resendIn, setResendIn] = useState(0);
-  // Kept so that fixing a taken @name does not need a second code.
+  // Kept so that fixing a taken Anbarr ID does not need a second code.
   const [confirmed, setConfirmed] = useState<{ email: string; signupToken: string } | null>(null);
 
   const [busy, setBusy] = useState(false);
@@ -211,7 +211,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
   });
 
   const openHandleEditorFor = (err: unknown) => {
-    if (err instanceof Error && err.message.includes('@handle')) setEditingHandle(true);
+    if (err instanceof Error && err.message.includes('Anbarr ID')) setEditingHandle(true);
   };
 
   const completeSignup = async (signupToken: string) => {
@@ -227,7 +227,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
   const submitSignIn = (e: React.FormEvent) => {
     e.preventDefault();
     const errors: FieldErrors = {};
-    if (!identifier.trim()) errors.identifier = 'Enter your phone number, email or @name.';
+    if (!identifier.trim()) errors.identifier = 'Enter your phone number, email or Anbarr ID.';
     if (!password) errors.password = 'Enter your password.';
     if (reject(errors)) return;
     void run(async () => finish(await api.login({ identifier: identifier.trim(), password })));
@@ -241,7 +241,10 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
       errors.name = 'Enter your name.';
     } else if ((handle || handleFromName(name)).length < 3) {
       setEditingHandle(true);
-      errors.handle = 'Choose a name of at least 3 letters or numbers.';
+      errors.handle = 'Choose at least 3 letters or numbers.';
+    } else if (handle && !/[a-z]/.test(handle)) {
+      setEditingHandle(true);
+      errors.handle = 'Put at least one letter in your Anbarr ID.';
     }
     if (!isPhone(phone)) errors.phone = 'Enter a full number, like 076 123 456.';
     if (!EMAIL.test(cleanEmail)) errors.email = 'Enter a full email address, like you@gmail.com.';
@@ -430,7 +433,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
         {step === 'form' && tab === 'signin' && (
           <form onSubmit={submitSignIn} noValidate className="space-y-5">
             {heading('Welcome back', 'Sign in to your Anbarr Pay wallet.')}
-            <Field id="auth-identifier" label="Phone, email or @name" error={fieldErrors.identifier}>
+            <Field id="auth-identifier" label="Phone, email or Anbarr ID" error={fieldErrors.identifier}>
               <input
                 {...noteProps('identifier')}
                 type="text"
@@ -504,8 +507,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
               {handle && !editingHandle && (
                 <p className="mt-1 text-sm text-ink-muted flex items-center flex-wrap gap-x-2">
                   <span>
-                    People will pay you at{' '}
-                    <span className="font-semibold text-ink break-all">@{handle}</span>
+                    Your Anbarr ID: <span className="font-semibold text-ink break-all">@{handle}</span>
                   </span>
                   <button type="button" onClick={() => setEditingHandle(true)} className={linkButton}>
                     Change
@@ -517,7 +519,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
             {editingHandle && (
               <Field
                 id="auth-handle"
-                label="Your @name"
+                label="Your Anbarr ID"
                 hint={handleNote || 'Small letters, numbers and _ only.'}
                 error={fieldErrors.handle}
               >

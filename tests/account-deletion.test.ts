@@ -143,7 +143,7 @@ test('Deleting an account needs the PIN, ends every session and removes the pers
     assert.equal((await call('GET', '/api/fundraisers/FND-ONE')).status, 404);
     assert.equal((await call('GET', '/api/fundraisers/FND-ONE/photo')).status, 404);
     assert.equal((await call('GET', `/api/payment-requests/${link.data.paymentRequest?.code ?? 'X'}`)).status, 404);
-    const directory = await call('GET', '/api/directory?q=closed', b.token);
+    const directory = await call('GET', `/api/directory?q=${(await db.getUserById(a.id))!.handle}`, b.token);
     assert.equal(directory.data.users.length, 0);
   } finally {
     await stop();

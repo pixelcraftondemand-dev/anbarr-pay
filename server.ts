@@ -35,6 +35,7 @@ import { decideIdCheck, getIdCheck, readIdCheckDetails, saveIdCheck, toSubmissio
 import { createGuard, looksHostile, type Observed, type Queryable } from './server/guard.ts';
 import { deleteAccount, findDeletionBlockers } from './server/accountDeletion.ts';
 import { isAllowedPasskeyOrigin } from './server/passkeyOrigin.ts';
+import { anbarrIdProblem, ensureAccountNumber, findPayee } from './server/payees.ts';
 import { createIdempotencyMiddleware } from './server/idempotency.ts';
 import {
   KYC_TIER_LIMITS,
@@ -785,6 +786,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       id: user.id,
       name: user.name,
       handle: '@' + user.handle,
+      accountNumber: user.accountNumber,
       email: user.email,
       phone: user.phone,
       role: user.role,
@@ -830,6 +832,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     // The pulse is read before the rest: if something changes meanwhile, the app's next look differs and it loads again.
     const [found, pulse] = await Promise.all([db.getUserById(user.id), db.getWalletPulse(user.id)]);
     const freshUser = found ?? user;
+    await ensureAccountNumber(db, freshUser);
     const [
       publicUser,
       txPage,
@@ -1564,8 +1567,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.status(400).json({ error: 'Display or business name must be at least 2 characters.' });
       return;
     }
-    if (handle.length < 3 || handle.length > 24) {
-      res.status(400).json({ error: 'Handle must be 3–24 lowercase letters, numbers, or underscores.' });
+    const idProblem = anbarrIdProblem(handle);
+    if (idProblem) {
+      res.status(400).json({ error: idProblem });
       return;
     }
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -1586,7 +1590,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
 
     if (await db.isHandleRetired(handle)) {
-      res.status(409).json({ error: 'That @handle is already registered.' });
+      res.status(409).json({ error: 'That Anbarr ID is taken. Choose another one.' });
       return;
     }
     const existing = await db.findUserByHandleOrEmailExact(handle, email);
@@ -1594,7 +1598,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.status(409).json({
         error:
           existing.handle === handle
-            ? 'That @handle is already registered.'
+            ? 'That Anbarr ID is taken. Choose another one.'
             : 'An account with this email already exists.',
       });
       return;
@@ -1807,13 +1811,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
   app.get('/api/auth/handle-available', publicLookupLimiter, asyncHandler(async (req, res) => {
     const rawHandle = sanitizeText(req.query.handle, 40);
     const handle = normalizeHandle(rawHandle);
-    if (handle.length < 3 || handle.length > 24) {
-      res.json({
-        available: false,
-        handle,
-        reason: 'Use 3–24 lowercase letters, numbers, or underscores.',
-        suggestions: [],
-      });
+    const idProblem = anbarrIdProblem(handle);
+    if (idProblem) {
+      res.json({ available: false, handle, reason: idProblem, suggestions: [] });
       return;
     }
 
@@ -1838,7 +1838,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     res.json({
       available: false,
       handle,
-      reason: `@${handle} is already claimed.`,
+      reason: `@${handle} is taken.`,
       suggestions,
     });
   }));
@@ -1865,8 +1865,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.status(400).json({ error: 'Full or business name must be at least 2 characters.' });
       return;
     }
-    if (handle.length < 3 || handle.length > 24) {
-      res.status(400).json({ error: 'Handle must be 3–24 lowercase letters, numbers, or underscores.' });
+    const idProblem = anbarrIdProblem(handle);
+    if (idProblem) {
+      res.status(400).json({ error: idProblem });
       return;
     }
     if (optionalPassword && optionalPassword.length < 8) {
@@ -1896,13 +1897,13 @@ export async function createServerApp(options: AppServerOptions = {}) {
         }
 
         if (await db.isHandleRetired(handle)) {
-          throw new Error('CONFLICT:That @handle is already taken. Choose another one.');
+          throw new Error('CONFLICT:That Anbarr ID is taken. Choose another one.');
         }
         const existing = await db.findUserByHandleOrEmailExact(handle, finalEmail);
         if (existing) {
           throw new Error(
             existing.handle === handle
-              ? 'CONFLICT:That @handle is already taken. Choose another one.'
+              ? 'CONFLICT:That Anbarr ID is taken. Choose another one.'
               : 'CONFLICT:An account with this email already exists.',
           );
         }
@@ -1962,7 +1963,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     if (!identifier || !password) {
-      res.status(400).json({ error: 'Enter your phone, email or @handle, and your password.' });
+      res.status(400).json({ error: 'Enter your phone, email or Anbarr ID, and your password.' });
       return;
     }
 
@@ -2059,7 +2060,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
     const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
     if (!identifier || !isValidPin(pin)) {
-      res.status(400).json({ error: 'Account @handle or email and PIN are required.' });
+      res.status(400).json({ error: 'Enter your Anbarr ID or email, and your PIN.' });
       return;
     }
 
@@ -2765,14 +2766,11 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
   app.get('/api/directory', directoryLimiter, requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
-    const q = sanitizeText(req.query.q, 60).toLowerCase();
-    const usersList = await db.searchDirectoryUsers(user.id, q);
-    const matches = usersList.map((u) => ({
-      id: u.id,
-      name: u.name,
-      handle: '@' + u.handle,
-      role: u.role,
-    }));
+    const q = sanitizeText(req.query.q, 100);
+    const payee = q ? await findPayee(db, q) : null;
+    const matches = payee && payee.id !== user.id
+      ? [{ id: payee.id, name: payee.name, handle: '@' + payee.handle, role: payee.role }]
+      : [];
     res.json({ users: matches });
   }));
 
@@ -3209,7 +3207,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
     if (!recipientInput) {
-      res.status(400).json({ error: 'Recipient @handle, phone number, or account is required.' });
+      res.status(400).json({ error: 'Enter who you want to pay.' });
       return;
     }
     // Without a payout rail nobody would actually be paid, so production refuses, as cash-out does.
@@ -3257,17 +3255,17 @@ export async function createServerApp(options: AppServerOptions = {}) {
       const result = await db.runInTransaction(async () => {
         const nowIso = new Date().toISOString();
         if (channel === 'anbarr') {
-          const receiverFound = await db.getUserByEmailOrHandle(recipientInput);
+          const receiverFound = await findPayee(db, recipientInput);
           if (!receiverFound) {
-            throw new Error(`No Anbarr Pay account found matching "${recipientInput}".`);
+            throw new Error('No Anbarr Pay account has that ID or account number. Check it and try again.');
           }
           if (receiverFound.id === sender.id) {
-            throw new Error('You cannot transfer funds to your own wallet.');
+            throw new Error('That is your own Anbarr ID. Enter the ID of the person you want to pay.');
           }
           const lockedUsers = await db.getUsersByIdsForUpdate([sender.id, receiverFound.id]);
           const freshSender = lockedUsers.get(sender.id)!;
           const receiver = lockedUsers.get(receiverFound.id);
-          if (!receiver) throw new Error(`No Anbarr Pay account found matching "${recipientInput}".`);
+          if (!receiver) throw new Error('No Anbarr Pay account has that ID or account number. Check it and try again.');
 
           const limitCheck = await checkOutflowLimits(freshSender, totalDebit);
           if (limitCheck.ok === false) throw new Error(limitCheck.error);

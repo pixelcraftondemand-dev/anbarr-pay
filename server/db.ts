@@ -57,6 +57,12 @@ export function fromMinor(minor: number): number {
   return Math.round(minor) / 100;
 }
 
+/** Postgres said a value that must be unique is already there. */
+function isDuplicate(err: unknown): boolean {
+  const e = err as { code?: string; cause?: { code?: string } } | null;
+  return e?.code === '23505' || e?.cause?.code === '23505';
+}
+
 export interface StoredBiometricCredential {
   id: string;
   publicKeySpki: string;
@@ -89,6 +95,7 @@ export interface StoredUser {
   balance: number;
   reservedBalance: number;
   createdAt: string;
+  accountNumber?: string;
 }
 
 /** Who a deleted account belonged to, kept with its payment records until `keepUntil`. */
@@ -1111,6 +1118,7 @@ export class AnbarrDatabase {
       balance: fromMinor(Number(row.balanceMinor)),
       reservedBalance: fromMinor(Number(row.reservedBalanceMinor)),
       createdAt: row.createdAt,
+      accountNumber: row.accountNumber ?? undefined,
     };
   }
 
@@ -1220,26 +1228,32 @@ export class AnbarrDatabase {
     }
   }
 
-  public async searchDirectoryUsers(excludeId: string, q: string): Promise<StoredUser[]> {
+  public async getUserByAccountNumber(number: string): Promise<StoredUser | null> {
     try {
-      const pattern = `%${q}%`;
-      const notClosed = sql`${users.email} NOT LIKE '%@closed.invalid'`;
-      const rows = q
-        ? await this.conn
-            .select()
-            .from(users)
-            .where(and(ne(users.id, excludeId), notClosed, or(ilike(users.handle, pattern), ilike(users.name, pattern))))
-            .orderBy(desc(users.createdAt))
-            .limit(20)
-        : await this.conn
-            .select()
-            .from(users)
-            .where(and(ne(users.id, excludeId), notClosed))
-            .orderBy(desc(users.createdAt))
-            .limit(20);
-      return rows.map((r) => this.mapUserRow(r)!);
+      const rows = await this.conn.select().from(users).where(eq(users.accountNumber, number)).limit(1);
+      return this.mapUserRow(rows[0]);
     } catch (err) {
-      this.wrapDbError('searchDirectoryUsers', err);
+      this.wrapDbError('getUserByAccountNumber', err);
+    }
+  }
+
+  /**
+   * Gives an account its number if it has none yet. Answers with the number the account has now,
+   * or null when somebody else already has this one. Not for use inside a transaction.
+   */
+  public async giveAccountNumber(userId: string, number: string): Promise<string | null> {
+    try {
+      const given = await this.conn
+        .update(users)
+        .set({ accountNumber: number })
+        .where(and(eq(users.id, userId), isNull(users.accountNumber)))
+        .returning({ id: users.id });
+      if (given.length > 0) return number;
+      const rows = await this.conn.select({ number: users.accountNumber }).from(users).where(eq(users.id, userId)).limit(1);
+      return rows[0]?.number ?? null;
+    } catch (err) {
+      if (isDuplicate(err)) return null;
+      this.wrapDbError('giveAccountNumber', err);
     }
   }
 
@@ -1268,6 +1282,7 @@ export class AnbarrDatabase {
         balanceMinor: toMinor(user.balance),
         reservedBalanceMinor: toMinor(user.reservedBalance),
         createdAt: user.createdAt,
+        accountNumber: user.accountNumber ?? null,
       });
     } catch (err) {
       this.wrapDbError('insertUser', err);
@@ -1493,6 +1508,7 @@ export class AnbarrDatabase {
           pinLockoutTier: 0,
           biometricPreviewEnabled: false,
           biometricCredentialsJson: '[]',
+          accountNumber: null,
         })
         .where(eq(users.id, id));
 

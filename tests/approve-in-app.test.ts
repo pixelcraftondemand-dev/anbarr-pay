@@ -161,3 +161,65 @@ test('declining in the app tells the checkout page, and only the named buyer can
     await app.stop();
   }
 });
+
+test('a shop asks from its own server, so its buyers never open the checkout page', async () => {
+  const app = await start();
+  try {
+    const id = await app.newCheckout(150);
+    const ask = (token: string, phone: string, session = id) =>
+      app.call('POST', `/api/v1/checkout/sessions/${session}/request-approval`, token, { phone });
+
+    assert.equal((await ask('', app.buyer.phone)).status, 401);
+    assert.equal((await ask(app.buyer.token, app.buyer.phone)).status, 401);
+    assert.equal((await ask(SECRET, 'hello')).status, 400);
+    assert.equal((await ask(SECRET, app.buyer.phone, 'CHK-NOBODY')).status, 404);
+
+    // Another shop's key cannot reach this checkout.
+    const otherSecret = 'sk_anbarr_' + 'd'.repeat(48);
+    await app.memDb.insertMerchantKey({
+      id: 'KEY-OTHER', ownerId: app.buyer.userId, label: 'Other', publicKey: 'pk_anbarr_other',
+      secretKeyHash: hashSha256(otherSecret), secretKeyPrefix: otherSecret.slice(0, 16), webhookSecret: 'whsec_other',
+      allowedOrigins: ['https://other.example'], active: true, createdAt: new Date().toISOString(),
+    });
+    assert.equal((await ask(otherSecret, app.buyer.phone)).status, 404);
+
+    const sent = await ask(SECRET, app.buyer.phone);
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    assert.deepEqual(Object.keys(sent.body).sort(), ['expiresAt', 'sent']);
+    const inbox = await app.call('GET', '/api/shop-approvals', app.buyer.token);
+    assert.equal(inbox.body.requests[0].sessionId, id);
+
+    const sca = await app.call('POST', `/api/gateway/sessions/${id}/authorize`, app.buyer.token, { method: 'pin', pin: PIN });
+    const paid = await app.call('POST', `/api/gateway/sessions/${id}/pay`, app.buyer.token, { scaToken: sca.body.scaToken });
+    assert.equal(paid.status, 201, JSON.stringify(paid.body));
+    assert.equal((await app.call('GET', `/api/v1/checkout/sessions/${id}`, SECRET)).body.session.status, 'paid');
+    assert.equal((await ask(SECRET, app.buyer.phone)).status, 400, 'a paid checkout is closed');
+  } finally {
+    await app.stop();
+  }
+});
+
+test('a new request replaces the one before, and both ways share the limit of three', async () => {
+  const app = await start();
+  try {
+    const id = await app.newCheckout(70);
+    const v1 = (phone: string) => app.call('POST', `/api/v1/checkout/sessions/${id}/request-approval`, SECRET, { phone });
+    const inbox = async () => (await app.call('GET', '/api/shop-approvals', app.buyer.token)).body.requests.length;
+    const declined = async () => (await app.call('GET', `/api/v1/checkout/sessions/${id}`, SECRET)).body.session.approvalDeclined;
+
+    assert.equal((await v1(app.buyer.phone)).status, 200);
+    assert.equal((await app.call('POST', `/api/shop-approvals/${id}/decline`, app.buyer.token)).status, 200);
+    assert.equal(await declined(), true);
+
+    // Sent to a number without an account: the old answer goes, and the first buyer is not asked again.
+    assert.equal((await v1('079 999999')).status, 200);
+    assert.equal(await declined(), false);
+    assert.equal(await inbox(), 0);
+
+    assert.equal((await app.call('POST', `/api/gateway/sessions/${id}/request-approval`, '', { phone: app.buyer.phone })).status, 200);
+    assert.equal(await inbox(), 1);
+    assert.equal((await v1(app.buyer.phone)).status, 429);
+  } finally {
+    await app.stop();
+  }
+});

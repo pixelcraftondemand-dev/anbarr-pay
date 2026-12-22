@@ -4987,36 +4987,50 @@ export async function createServerApp(options: AppServerOptions = {}) {
     return null;
   };
 
-  app.post('/api/gateway/sessions/:sessionId/request-approval', approvalRequestLimiter, asyncHandler(async (req, res) => {
-    const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
-    const sessionRecord = await db.getCheckoutSessionById(cleanId);
-    if (!sessionRecord) {
-      res.status(404).json({ error: 'Checkout session not found.' });
-      return;
-    }
+  /** Shows an open checkout in the app of the account with this phone number. */
+  const sendToBuyersApp = async (
+    sessionRecord: StoredCheckoutSession | null,
+    phone: unknown,
+  ): Promise<{ status: number; body: Record<string, unknown> }> => {
+    if (!sessionRecord) return { status: 404, body: { error: 'Checkout session not found.' } };
     if (sessionRecord.status !== 'open' || Date.now() > Date.parse(sessionRecord.expiresAt)) {
-      res.status(400).json({ error: 'This checkout is no longer open. Go back to the shop and start again.' });
-      return;
+      return { status: 400, body: { error: 'This checkout is no longer open. Go back to the shop and start again.' } };
     }
-    if (!accountPhone(req.body?.phone)) {
-      res.status(400).json({ error: 'Enter the phone number on your Anbarr Pay account, e.g. 076 123456.' });
-      return;
+    if (!accountPhone(phone)) {
+      return { status: 400, body: { error: 'Enter the phone number on your Anbarr Pay account, e.g. 076 123456.' } };
     }
     if ((sessionRecord.approvalRequests ?? 0) >= APPROVAL_REQUESTS_PER_SESSION) {
-      res.status(429).json({ error: 'This checkout has been sent to an app too many times. Sign in on this page instead.' });
-      return;
+      return { status: 429, body: { error: 'This checkout has been sent to an app too many times. Sign in on this page instead.' } };
     }
 
-    const payer = await findAccountByPhone(req.body?.phone);
+    const payer = await findAccountByPhone(phone);
     sessionRecord.approvalRequests = (sessionRecord.approvalRequests ?? 0) + 1;
-    if (payer && payer.id !== sessionRecord.merchantId) {
-      sessionRecord.approvalUserId = payer.id;
-      sessionRecord.approvalRequestedAt = new Date().toISOString();
-      sessionRecord.approvalDeclined = false;
-    }
+    // Each request replaces the one before, answer included. A number without an account clears
+    // it just the same, so the checkout never shows whether a number has one.
+    const known = Boolean(payer && payer.id !== sessionRecord.merchantId);
+    sessionRecord.approvalUserId = known ? payer!.id : undefined;
+    sessionRecord.approvalRequestedAt = known ? new Date().toISOString() : undefined;
+    sessionRecord.approvalDeclined = false;
     await db.updateCheckoutSession(sessionRecord);
-    // The same answer either way, so this page never tells anyone whether a number has an account.
-    res.json({ sent: true, expiresAt: sessionRecord.expiresAt });
+    return { status: 200, body: { sent: true, expiresAt: sessionRecord.expiresAt } };
+  };
+
+  app.post('/api/gateway/sessions/:sessionId/request-approval', approvalRequestLimiter, asyncHandler(async (req, res) => {
+    const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
+    const { status, body } = await sendToBuyersApp(await db.getCheckoutSessionById(cleanId), req.body?.phone);
+    res.status(status).json(body);
+  }));
+
+  // The same from the shop's own server: the buyer typed their number in the shop's checkout and
+  // never has to open this one. All of a shop's buyers share its address, so this is limited per
+  // checkout and by the /api/v1 limit instead of per address.
+  app.post('/api/v1/checkout/sessions/:sessionId/request-approval', requireSecretApiKey, asyncHandler(async (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
+    const sessionRecord = await db.getCheckoutSessionById(cleanId);
+    const own = sessionRecord && sessionRecord.merchantId === merchant.id ? sessionRecord : null;
+    const { status, body } = await sendToBuyersApp(own, req.body?.phone);
+    res.status(status).json(body);
   }));
 
   app.get('/api/shop-approvals', requireAuth, asyncHandler(async (_req, res) => {

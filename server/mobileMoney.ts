@@ -12,16 +12,17 @@ import {
   type WebhookEventType,
 } from './db.ts';
 import { REFUND_HOLD_DAYS } from '../src/lib/refundHold.ts';
-import { RailRefusedError, RailUnavailableError, type MobileMoneyRail, type Network } from './monime.ts';
-import { networkFromStart } from '../src/lib/networks.ts';
+import { Refusal } from './features.ts';
+import { localNumber, RailRefusedError, RailUnavailableError, type Bank, type MobileMoneyRail, type Network, type PayoutTo } from './monime.ts';
+import { networkFromStart, NETWORK_NAMES } from '../src/lib/networks.ts';
 
 /**
- * Money between Anbarr Pay and a mobile-money phone, through the configured rail (Monime).
+ * Money between Anbarr Pay and a mobile-money phone or a bank, through the configured rail (Monime).
  *
  * Deposit (phone → wallet): the rail collects with a USSD payment code; the wallet is credited
  * only when a VERIFIED rail webhook confirms the exact amount.
  *
- * Withdrawal (wallet → phone): the wallet is debited FIRST (so nobody can withdraw money they do
+ * Withdrawal (wallet → phone or bank account): the wallet is debited FIRST (so nobody can withdraw money they do
  * not have), then the rail pays the phone. If the rail says the payout failed, the debit is
  * reversed. If the rail never answered, nothing is reversed (it may have paid): the sweep resends
  * with the SAME idempotency key, which the rail replays instead of paying twice.
@@ -60,11 +61,7 @@ export interface MobileMoneyDeps {
   ) => Promise<unknown>;
 }
 
-export class MobileMoneyError extends Error {
-  constructor(message: string, public readonly status: number) {
-    super(message);
-  }
-}
+export class MobileMoneyError extends Refusal {}
 
 const SUCCESS = new Set(['completed', 'success', 'succeeded', 'paid']);
 const FAILURE = new Set(['failed', 'expired', 'cancelled', 'canceled', 'declined', 'rejected']);
@@ -111,6 +108,23 @@ export function maskPhone(e164: string): string {
 /** A wallet top-up whose code any Orange Money or Afrimoney number may pay; set once Monime says who paid. */
 export const OPEN_NETWORK = 'mobile_money';
 
+/** A cash-out to a bank account: `phone` then holds the account number. */
+const BANK = 'bank';
+
+/** Shows only the end of a bank account number, and hides the middle of a phone number. */
+const maskPayee = (m: Pick<StoredRailMovement, 'network' | 'phone'>) =>
+  m.network === BANK ? `•••• ${m.phone.slice(-4)}` : maskPhone(m.phone);
+
+/** "0030 0123-4567" → "003001234567". */
+export function bankAccountNumber(raw: unknown): string {
+  const number = String(raw ?? '').replace(/[\s-]/g, '');
+  if (!/^\d{6,24}$/.test(number)) throw new MobileMoneyError('Check the account number. It has digits only.', 400);
+  return number;
+}
+
+/** What the PIN agrees to when money is sent to a bank. */
+export const bankTarget = (bankId: string, accountNumber: string) => `bank:${bankId}:${accountNumber}`.toLowerCase();
+
 /** How long the rail's payment codes last, for the countdown on the code screen. */
 let codeTtlMs = 10 * 60_000;
 
@@ -124,7 +138,8 @@ export function publicMovement(m: StoredRailMovement) {
     fee: m.fee,
     currency: 'SLE',
     network: m.network,
-    phone: maskPhone(m.phone),
+    phone: maskPayee(m),
+    payeeName: m.payeeName ?? null,
     payerInstruction: m.status === 'processing' && m.kind !== 'withdrawal' ? m.payerInstruction ?? null : null,
     codeExpiresAt: waitingOnPhone ? new Date(Date.parse(m.createdAt) + codeTtlMs).toISOString() : null,
     failureReason: m.status === 'failed' ? m.failureReason ?? null : null,
@@ -219,12 +234,48 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
 
   // ---------------- withdrawal ----------------
 
+  const railFor = (user: StoredUser) => (deps.rail && (!deps.mayUse || deps.mayUse(user)) ? deps.rail : null);
+
+  /** The banks somebody can send to. Asked again after ten minutes; a failed question keeps the last answer. */
+  let bankList: { at: number; banks: Bank[] } = { at: 0, banks: [] };
+  async function banksFor(user: StoredUser): Promise<Bank[]> {
+    const rail = railFor(user);
+    if (!rail?.banks) return [];
+    if (Date.now() - bankList.at > 10 * 60_000) {
+      try {
+        bankList = { at: Date.now(), banks: await rail.banks() };
+      } catch (err) {
+        console.warn('[mobile-money] banks not listed:', err instanceof Error ? err.message : err);
+        bankList = { at: Date.now() - 9 * 60_000, banks: bankList.banks };
+      }
+    }
+    return bankList.banks;
+  }
+
+  /** Where the money goes, checked: a mobile-money number, or an account at a bank that can be paid. */
+  async function readPayee(user: StoredUser, input: { channel?: unknown; phone?: unknown; bankId?: unknown }) {
+    if (input.channel !== BANK) {
+      const phoneE164 = sierraLeonePhone(input.phone);
+      const network = networkFor(input.channel, phoneE164);
+      return { to: { network, phoneE164 } as PayoutTo, network: network as string, account: phoneE164, where: NETWORK_NAMES[network] };
+    }
+    const accountNumber = bankAccountNumber(input.phone);
+    const bank = (await banksFor(user)).find((b) => b.id === String(input.bankId ?? ''));
+    if (!bank) throw new MobileMoneyError('We cannot send to that bank right now. Choose another one.', 409);
+    return { to: { bankId: bank.id, accountNumber } as PayoutTo, network: BANK, account: accountNumber, where: bank.name };
+  }
+
+  /** The name on the number or account, so people see who they are about to pay. Null when nobody can say. */
+  async function payeeName(user: StoredUser, input: { channel?: unknown; phone?: unknown; bankId?: unknown }): Promise<string | null> {
+    const { to } = await readPayee(user, input);
+    return (await railFor(user)?.holderName?.(to).catch(() => null)) ?? null;
+  }
+
   async function startWithdrawal(user: StoredUser, input: {
-    channel?: unknown; phone: unknown; amount: number; fee: number; idempotencyKey: string;
+    channel?: unknown; phone: unknown; bankId?: unknown; payeeName?: string; amount: number; fee: number; idempotencyKey: string;
   }) {
-    const phone = sierraLeonePhone(input.phone);
-    const network = networkFor(input.channel, phone);
-    requireRail(network, user);
+    const { to, network, account: phone, where } = await readPayee(user, input);
+    if ('network' in to) requireRail(to.network, user);
     const replay = await db.getRailMovementByKey('withdrawal', user.id, input.idempotencyKey);
     if (replay) return replay;
 
@@ -245,6 +296,8 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
         userId: fresh.id,
         network,
         phone,
+        bankId: 'bankId' in to ? to.bankId : undefined,
+        payeeName: input.payeeName || ('bankId' in to ? where : undefined),
         amount: input.amount,
         fee: input.fee,
         status: 'processing',
@@ -260,9 +313,11 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
         amount: input.amount,
         fee: input.fee,
         direction: 'debit',
-        channel: network,
-        counterpartyName: maskPhone(phone),
-        note: `Payout to ${maskPhone(phone)} (${network === 'orange' ? 'Orange Money' : 'Afrimoney'})`,
+        channel: network as StoredTransaction['channel'],
+        // The customer's own record: the full number, so they can see whom they paid.
+        counterpartyName: record.payeeName ?? localNumber(phone),
+        counterpartyHandle: 'bankId' in to ? maskPayee(record) : localNumber(phone),
+        note: `${where} · ${'bankId' in to ? maskPayee(record) : localNumber(phone)}`,
         createdAt: now(),
         balanceAfter: fresh.balance,
       };
@@ -274,7 +329,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     });
     if (!m) return (await db.getRailMovementByKey('withdrawal', user.id, input.idempotencyKey))!;
     await deps.recordSecurityEvent(user.id, 'mobile_money_withdrawal', 'system', 'success',
-      `Withdrawal ${m.id} of SLE ${input.amount.toFixed(2)} to ${maskPhone(phone)}`).catch(() => {});
+      `Withdrawal ${m.id} of SLE ${input.amount.toFixed(2)} to ${maskPayee(m)}`).catch(() => {});
     await sendPayout(m, true);
     return (await db.getRailMovement(m.id))!;
   }
@@ -289,8 +344,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     try {
       const result = await deps.rail.payout({
         reference: m.id,
-        network: m.network as Network,
-        phoneE164: m.phone,
+        to: m.network === BANK ? { bankId: m.bankId!, accountNumber: m.phone } : { network: m.network as Network, phoneE164: m.phone },
         amountMinor: toMinor(m.amount),
         currency: 'SLE',
         idempotencyKey: `${m.kind}-${m.id}-${m.attempt}`,
@@ -311,7 +365,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
         await applyPayoutOutcome(
           () => db.getRailMovement(m.id, { forUpdate: true }),
           'failed',
-          'The mobile-money network did not accept this cash-out. Your money is back in your wallet.',
+          `${m.network === BANK ? 'The bank' : 'The mobile-money network'} did not accept this cash-out. Your money is back in your wallet.`,
         );
         return;
       }
@@ -342,7 +396,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
         if (m.kind === 'withdrawal' && m.transactionId) await db.updateTransactionStatus(m.transactionId, 'completed');
       } else {
         m.status = 'failed';
-        m.failureReason = failureReason || 'The mobile-money network refused the payout.';
+        m.failureReason = failureReason || (m.network === BANK ? 'The bank refused the payout.' : 'The mobile-money network refused the payout.');
         if (m.kind === 'withdrawal' && m.userId) {
           // The phone was not paid: the money (and the fee) goes back to the wallet.
           const user = (await db.getUserById(m.userId, { forUpdate: true }))!;
@@ -860,6 +914,8 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     available: () => Boolean(deps.rail),
     live: () => Boolean(deps.rail?.live),
     startDeposit,
+    banksFor,
+    payeeName,
     startWithdrawal,
     startSessionCollection,
     startFundraiserDonation,

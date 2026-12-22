@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { MonimeRail, monimeConfigFromEnv, verifyMonimeSignature, type MobileMoneyRail } from './server/monime.ts';
-import { accountPhone, createMobileMoney, MobileMoneyError, publicMovement } from './server/mobileMoney.ts';
+import { accountPhone, bankAccountNumber, bankTarget, createMobileMoney, MobileMoneyError, publicMovement } from './server/mobileMoney.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,12 +10,10 @@ import {
   AnbarrDatabase,
   fromMinor,
   toMinor,
-  type StoredCard,
   type StoredCheckoutSession,
   type StoredListing,
   type StoredMerchantKey,
   type StoredMeter,
-  type StoredOrder,
   type StoredPaymentRequest,
   type StoredRecipient,
   type StoredSecurityEvent,
@@ -28,8 +26,14 @@ import {
 } from './server/db.ts';
 import { ACCOUNT_HELD_MESSAGE, accountIsHeld, createAdminRouter, isAdminAccount } from './server/admin.ts';
 import { payOutRefundHolds, refundHoldSummary } from './server/refundHold.ts';
+import { cashOutFee } from './src/lib/fees.ts';
 import { REFUND_HOLD_DAYS } from './src/lib/refundHold.ts';
+import { createAgents, ownDesk } from './server/agents.ts';
+import { createBills } from './server/bills.ts';
+import { createCardsRouter, publicCard } from './server/cards.ts';
+import type { FeatureDeps } from './server/features.ts';
 import { createFundraiserRouter, fundraiserAdmin, fundraiserIdFrom } from './server/fundraisers.ts';
+import { createSafePay } from './server/safePay.ts';
 import { loadIndexTemplate, renderFundraiserHtml } from './server/fundraiserShare.ts';
 import { decideIdCheck, getIdCheck, readIdCheckDetails, saveIdCheck, toSubmissionSummary } from './server/idChecks.ts';
 import { createGuard, looksHostile, type Observed, type Queryable } from './server/guard.ts';
@@ -46,9 +50,8 @@ import {
 import {
   dispatchExternalPayoutRail,
   dispatchPinResetOtp,
-  generateUtilityToken,
-  generateVirtualCardPanDetails,
   otpChannels,
+  sendOwnerNote,
   sendSecurityAlert,
 } from './server/rails.ts';
 import {
@@ -131,11 +134,7 @@ function newId(prefix: string): string {
   return `${prefix}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 }
 
-function computeTransferFee(channel: string, amount: number): number {
-  if (channel === 'anbarr' || channel === 'bank') return 0;
-  // 1% with no cap, matching Orange Money Sierra Leone's cash-out tariff (and below Afrimoney's).
-  return roundMoney(amount * 0.01);
-}
+const computeTransferFee = (channel: string, amount: number): number => (channel === 'anbarr' ? 0 : cashOutFee(amount));
 
 function sanitizeMetadata(raw: unknown): Record<string, string> | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
@@ -220,31 +219,6 @@ function verifyWebAuthnAssertionSignature(
   } catch {
     return false;
   }
-}
-
-function toPublicCard(card: StoredCard) {
-  return {
-    id: card.id,
-    userId: card.userId,
-    label: card.label,
-    last4: card.last4,
-    maskedNumber: card.maskedNumber,
-    expiry: card.expiry,
-    balance: roundMoney(card.balance),
-    monthlyLimit: roundMoney(card.monthlyLimit),
-    // Every card issued so far is a virtual Leone card for online use.
-    cardKind: 'virtual',
-    currency: 'SLE',
-    tier: 'virtual_sle',
-    network: 'VISA',
-    deliveryStatus: 'active',
-    allowOnline: true,
-    allowAtm: false,
-    allowPos: false,
-    allowInternational: true,
-    frozen: card.frozen,
-    createdAt: card.createdAt,
-  };
 }
 
 function toPublicGatewayKey(k: StoredMerchantKey) {
@@ -843,6 +817,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       metersList,
       refundHold,
       kycSubmission,
+      agent,
     ] = await Promise.all([
       toPublicProfile(freshUser),
       db.getUserTransactions(freshUser.id, { limit: 15, offset: 0 }),
@@ -853,19 +828,21 @@ export async function createServerApp(options: AppServerOptions = {}) {
       db.getUserMeters(freshUser.id),
       refundHoldSummary(db, freshUser),
       idCheckSummary(freshUser.id),
+      db.getAgent(freshUser.id),
     ]);
     return {
       version: pulse?.version ?? '',
       user: publicUser,
       refundHold,
       kycSubmission,
-      // The app reads this on several screens; it stays empty until linked banks are built.
+      agent: agent ? ownDesk(agent) : null,
+      // Phones that still have the app version before 2026-12-22 open would break without this.
       linkedBankAccounts: [],
       transactions: txPage.transactions,
       totalTransactions: txPage.total,
       orders: ordersList,
       paymentRequests: paymentRequestsList,
-      cards: cardsList.map(toPublicCard),
+      cards: cardsList.map(publicCard),
       recipients: recipientsList,
       meters: metersList,
     };
@@ -3083,11 +3060,26 @@ export async function createServerApp(options: AppServerOptions = {}) {
   );
 
   // ==================== WITHDRAWALS & TRANSFERS (ATOMIC + SCA + KYC LIMITS) ====================
+  app.get('/api/wallet/banks', requireAuth, asyncHandler(async (_req, res) => {
+    res.json({ banks: await mobileMoney.banksFor(res.locals.user as StoredUser) });
+  }));
+
+  // The name on a number or bank account, shown before any money moves. Null when nobody can say.
+  app.post('/api/wallet/payee-name', directoryLimiter, requireAuth, asyncHandler(async (req, res) => {
+    try {
+      const { channel, account, bankId } = req.body ?? {};
+      res.json({ name: await mobileMoney.payeeName(res.locals.user as StoredUser, { channel, phone: account, bankId }) });
+    } catch (err) {
+      sendMobileMoneyError(res, err);
+    }
+  }));
+
   app.post('/api/wallet/withdraw', walletSensitiveLimiter, requireAuth, idemp('wallet:withdraw'), asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const amount = parsePositiveAmount(req.body?.amount);
     const channel = typeof req.body?.channel === 'string' ? req.body.channel : 'orange';
     const destination = sanitizeText(req.body?.destination, 80);
+    const bankId = sanitizeText(req.body?.bankId, 40);
     const scaToken = sanitizeText(req.body?.scaToken, 128);
 
     if (amount === null) {
@@ -3103,7 +3095,16 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
 
-    const scaCheck = await consumeAndVerifySca(user.id, scaToken, 'withdraw', destination.toLowerCase(), toMinor(amount));
+    let target = destination.toLowerCase();
+    if (channel === 'bank' && bankId) {
+      try {
+        target = bankTarget(bankId, bankAccountNumber(destination));
+      } catch (err) {
+        sendMobileMoneyError(res, err);
+        return;
+      }
+    }
+    const scaCheck = await consumeAndVerifySca(user.id, scaToken, 'withdraw', target, toMinor(amount));
     if (scaCheck.ok === false) {
       res.status(403).json({ error: scaCheck.error });
       return;
@@ -3113,10 +3114,12 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const totalDebit = fromMinor(toMinor(amount) + toMinor(fee));
     const txId = newId('TXN');
 
-    if (mobileMoney.available() && (channel === 'orange' || channel === 'africell')) {
+    if (mobileMoney.available() && (channel === 'orange' || channel === 'africell' || (channel === 'bank' && bankId))) {
       try {
         const key = mobileMoney.idempotencyKeyFrom(req.headers['idempotency-key'] ?? `${user.id}:${txId}`);
-        const movement = await mobileMoney.startWithdrawal(user, { channel, phone: destination, amount, fee, idempotencyKey: key });
+        const movement = await mobileMoney.startWithdrawal(user, {
+          channel, phone: destination, bankId, payeeName: sanitizeText(req.body?.payeeName, 60), amount, fee, idempotencyKey: key,
+        });
         const fresh = (await db.getUserById(user.id))!;
         res.status(movement.status === 'failed' ? 200 : 202).json({
           movement: publicMovement(movement),
@@ -3195,7 +3198,6 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const recipientInput = sanitizeText(req.body?.recipient, 100);
     const recipientNameInput = sanitizeText(req.body?.recipientName, 80);
     const note = sanitizeText(req.body?.note, 120) || 'Wallet transfer';
-    const useEscrow = Boolean(req.body?.useEscrow);
     const scaToken = sanitizeText(req.body?.scaToken, 128);
 
     if (amount === null) {
@@ -3275,46 +3277,6 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
           freshSender.balance = fromMinor(toMinor(freshSender.balance) - toMinor(amount));
 
-          if (useEscrow) {
-            const orderId = newId('ORD');
-            const order: StoredOrder = {
-              id: orderId,
-              title: note,
-              buyerId: freshSender.id,
-              buyerName: freshSender.name,
-              buyerHandle: '@' + freshSender.handle,
-              sellerId: receiver.id,
-              sellerName: receiver.name,
-              sellerHandle: '@' + receiver.handle,
-              quantity: 1,
-              totalAmount: amount,
-              note,
-              status: 'in_escrow',
-              createdAt: nowIso,
-              updatedAt: nowIso,
-            };
-            const senderTx: StoredTransaction = {
-              id: txId,
-              userId: freshSender.id,
-              type: 'escrow_hold',
-              status: 'in_escrow',
-              amount,
-              fee: 0,
-              direction: 'debit',
-              channel: 'anbarr',
-              counterpartyName: receiver.name,
-              counterpartyHandle: '@' + receiver.handle,
-              note: `Escrow hold · ${note}`,
-              orderId,
-              createdAt: nowIso,
-              balanceAfter: freshSender.balance,
-            };
-            await db.updateUser(freshSender);
-            await db.insertOrder(order);
-            await db.insertTransaction(senderTx);
-            return { transaction: senderTx, order, snapshotUser: freshSender };
-          }
-
           receiver.balance = fromMinor(toMinor(receiver.balance) + toMinor(amount));
           const senderTx: StoredTransaction = {
             id: txId,
@@ -3383,7 +3345,6 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
       const body = {
         transaction: result.transaction,
-        ...(result.order ? { order: result.order } : {}),
         snapshot: await buildSnapshot(result.snapshotUser),
       };
       res.status(201).json(body);
@@ -3393,13 +3354,10 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
   }));
 
-  // ==================== FUNDRAISERS ====================
-  app.use('/api/fundraisers', createFundraiserRouter({
+  // ==================== FEATURES WITH THEIR OWN FILE ====================
+  const features: FeatureDeps = {
     db,
-    mobileMoney,
-    phoneGivingFor: (organiser) => mobileMoney.available() && mayUseMobileMoney(organiser),
     requireAuth,
-    getSessionUser,
     idemp,
     walletSensitiveLimiter,
     consumeAndVerifySca,
@@ -3407,10 +3365,35 @@ export async function createServerApp(options: AppServerOptions = {}) {
     checkBalanceCap,
     buildSnapshot,
     newId,
+    tellOwner: (title, detail) =>
+      keepAlive(sendOwnerNote(title, detail).catch((err) => console.error('[owner] note not sent:', err instanceof Error ? err.message : err))),
+  };
+
+  app.use('/api/fundraisers', createFundraiserRouter({
+    ...features,
+    mobileMoney,
+    phoneGivingFor: (organiser) => mobileMoney.available() && mayUseMobileMoney(organiser),
+    getSessionUser,
     sendMobileMoneyError,
   }));
 
-  // ==================== MARKETPLACE & ESCROW ====================
+  const safePay = createSafePay(features);
+  app.use('/api/orders', safePay.router);
+
+  const agents = createAgents(features);
+  app.use('/api/agents', agents.router);
+
+  const bills = createBills(features);
+  app.use('/api/bills', bills.router);
+
+  app.use('/api/cards', createCardsRouter({
+    ...features,
+    // No card company is connected yet, so the live app must not make cards or move money onto them.
+    cardsOn: !IS_PROD,
+    recordReveal: (userId, last4) => recordSecurityEvent(userId, 'card_revealed', 'pin', 'success', `Looked at card details ending ${last4}`),
+  }));
+
+  // ==================== LISTINGS ====================
   app.get('/api/marketplace/listings', asyncHandler(async (req, res) => {
     const q = sanitizeText(req.query.q, 80);
     const category = sanitizeText(req.query.category, 30);
@@ -3468,192 +3451,6 @@ export async function createServerApp(options: AppServerOptions = {}) {
     res.json({ ok: true });
   }));
 
-  app.post('/api/marketplace/checkout', walletSensitiveLimiter, requireAuth, idemp('marketplace:checkout'), asyncHandler(async (req, res) => {
-    const buyer = res.locals.user as StoredUser;
-    const listingId = sanitizeText(req.body?.listingId, 48);
-    const quantity = Math.min(100, Math.max(1, Math.floor(Number(req.body?.quantity) || 1)));
-    const note = sanitizeText(req.body?.note, 120);
-
-    try {
-      const result = await db.runInTransaction(async () => {
-        const listing = await db.getListingById(listingId);
-        if (!listing || !listing.active) throw new Error('Listing is no longer available.');
-        if (listing.sellerId === buyer.id) throw new Error('You cannot buy your own listing.');
-        const lockedUsers = await db.getUsersByIdsForUpdate([buyer.id, listing.sellerId]);
-        const seller = lockedUsers.get(listing.sellerId);
-        const freshBuyer = lockedUsers.get(buyer.id)!;
-        if (!seller) throw new Error('Seller wallet not found.');
-
-        const totalAmount = fromMinor(toMinor(listing.price) * quantity);
-        const limitCheck = await checkOutflowLimits(freshBuyer, totalAmount);
-        if (limitCheck.ok === false) throw new Error(limitCheck.error);
-        if (toMinor(freshBuyer.balance) < toMinor(totalAmount)) {
-          throw new Error(`Insufficient balance. Need SLE ${totalAmount.toFixed(2)}.`);
-        }
-
-        const nowIso = new Date().toISOString();
-        const orderId = newId('ORD');
-        freshBuyer.balance = fromMinor(toMinor(freshBuyer.balance) - toMinor(totalAmount));
-
-        const order: StoredOrder = {
-          id: orderId,
-          listingId: listing.id,
-          title: listing.title,
-          buyerId: freshBuyer.id,
-          buyerName: freshBuyer.name,
-          buyerHandle: '@' + freshBuyer.handle,
-          sellerId: seller.id,
-          sellerName: seller.name,
-          sellerHandle: '@' + seller.handle,
-          quantity,
-          totalAmount,
-          note: note || `${quantity}x ${listing.title}`,
-          status: listing.escrowEnabled ? 'in_escrow' : 'completed',
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        };
-
-        const buyerTx: StoredTransaction = {
-          id: newId('TXN'),
-          userId: freshBuyer.id,
-          type: listing.escrowEnabled ? 'escrow_hold' : 'transfer_out',
-          status: listing.escrowEnabled ? 'in_escrow' : 'completed',
-          amount: totalAmount,
-          fee: 0,
-          direction: 'debit',
-          channel: 'anbarr',
-          counterpartyName: seller.name,
-          counterpartyHandle: '@' + seller.handle,
-          note: `${quantity}x ${listing.title}`,
-          orderId,
-          createdAt: nowIso,
-          balanceAfter: freshBuyer.balance,
-        };
-
-        await db.updateUser(freshBuyer);
-        await db.insertOrder(order);
-        await db.insertTransaction(buyerTx);
-
-        if (!listing.escrowEnabled) {
-          seller.balance = fromMinor(toMinor(seller.balance) + toMinor(totalAmount));
-          await db.updateUser(seller);
-          await db.insertTransaction({
-            id: newId('TXN'),
-            userId: seller.id,
-            type: 'transfer_in',
-            status: 'completed',
-            amount: totalAmount,
-            fee: 0,
-            direction: 'credit',
-            channel: 'anbarr',
-            counterpartyName: freshBuyer.name,
-            counterpartyHandle: '@' + freshBuyer.handle,
-            note: `Marketplace order · ${quantity}x ${listing.title}`,
-            orderId,
-            createdAt: nowIso,
-            balanceAfter: seller.balance,
-          });
-        }
-
-        return { order, buyerTx, freshBuyer };
-      });
-
-      res.status(201).json({
-        order: result.order,
-        transaction: result.buyerTx,
-        snapshot: await buildSnapshot(result.freshBuyer),
-      });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Checkout failed.' });
-    }
-  }));
-
-  app.post('/api/orders/:id/release', walletSensitiveLimiter, requireAuth, idemp('order:release'), asyncHandler(async (req, res) => {
-    const user = res.locals.user as StoredUser;
-    const orderId = sanitizeText(req.params.id, 48);
-
-    try {
-      const order = await db.runInTransaction(async () => {
-        const existing = await db.getOrderById(orderId, { forUpdate: true });
-        if (!existing) throw new Error('Order not found.');
-        if (existing.buyerId !== user.id) throw new Error('Only the buyer can confirm delivery and release escrow.');
-        if (existing.status !== 'in_escrow') throw new Error('This order is no longer held in escrow.');
-        const seller = await db.getUserById(existing.sellerId, { forUpdate: true });
-        if (!seller) throw new Error('Seller account unavailable.');
-
-        const nowIso = new Date().toISOString();
-        seller.balance = fromMinor(toMinor(seller.balance) + toMinor(existing.totalAmount));
-        await db.updateUser(seller);
-        await db.updateOrderStatus(existing.id, 'completed', nowIso);
-        await db.updateEscrowHoldTxStatus(existing.id, existing.buyerId, 'completed');
-        await db.insertTransaction({
-          id: newId('TXN'),
-          userId: seller.id,
-          type: 'escrow_release',
-          status: 'completed',
-          amount: existing.totalAmount,
-          fee: 0,
-          direction: 'credit',
-          channel: 'anbarr',
-          counterpartyName: existing.buyerName,
-          counterpartyHandle: existing.buyerHandle,
-          note: `Escrow released · ${existing.title}`,
-          orderId: existing.id,
-          createdAt: nowIso,
-          balanceAfter: seller.balance,
-        });
-        return { ...existing, status: 'completed' as const, updatedAt: nowIso };
-      });
-      res.json({ order, snapshot: await buildSnapshot(user) });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Release failed.';
-      res.status(msg.includes('Only the buyer') ? 403 : msg.includes('not found') ? 404 : 400).json({ error: msg });
-    }
-  }));
-
-  app.post('/api/orders/:id/refund', walletSensitiveLimiter, requireAuth, idemp('order:refund'), asyncHandler(async (req, res) => {
-    const user = res.locals.user as StoredUser;
-    const orderId = sanitizeText(req.params.id, 48);
-
-    try {
-      const order = await db.runInTransaction(async () => {
-        const existing = await db.getOrderById(orderId, { forUpdate: true });
-        if (!existing) throw new Error('Order not found.');
-        if (existing.sellerId !== user.id) throw new Error('Only the seller can issue an escrow refund.');
-        if (existing.status !== 'in_escrow') throw new Error('Only in-escrow orders can be refunded.');
-        const buyer = await db.getUserById(existing.buyerId, { forUpdate: true });
-        if (!buyer) throw new Error('Buyer wallet not found.');
-
-        const nowIso = new Date().toISOString();
-        buyer.balance = fromMinor(toMinor(buyer.balance) + toMinor(existing.totalAmount));
-        await db.updateUser(buyer);
-        await db.updateOrderStatus(existing.id, 'refunded', nowIso);
-        await db.updateEscrowHoldTxStatus(existing.id, existing.buyerId, 'refunded');
-        await db.insertTransaction({
-          id: newId('TXN'),
-          userId: buyer.id,
-          type: 'escrow_refund',
-          status: 'refunded',
-          amount: existing.totalAmount,
-          fee: 0,
-          direction: 'credit',
-          channel: 'anbarr',
-          counterpartyName: existing.sellerName,
-          counterpartyHandle: existing.sellerHandle,
-          note: `Escrow refunded · ${existing.title}`,
-          orderId: existing.id,
-          createdAt: nowIso,
-          balanceAfter: buyer.balance,
-        });
-        return { ...existing, status: 'refunded' as const, updatedAt: nowIso };
-      });
-      res.json({ order, snapshot: await buildSnapshot(user) });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Refund failed.';
-      res.status(msg.includes('Only the seller') ? 403 : msg.includes('not found') ? 404 : 400).json({ error: msg });
-    }
-  }));
-
   // ==================== PAYMENT REQUESTS & UTILITIES ====================
   app.get('/api/payment-requests/:code', publicLookupLimiter, asyncHandler(async (req, res) => {
     const code = sanitizeText(req.params.code, 32).toUpperCase();
@@ -3688,16 +3485,36 @@ export async function createServerApp(options: AppServerOptions = {}) {
     res.status(201).json({ paymentRequest: pr, snapshot: await buildSnapshot(user) });
   }));
 
+  app.delete('/api/payment-requests/:code', requireAuth, asyncHandler(async (req, res) => {
+    const user = res.locals.user as StoredUser;
+    if (!(await db.cancelPaymentRequest(sanitizeText(req.params.code, 32).toUpperCase(), user.id))) {
+      res.status(409).json({ error: 'This request was already paid or taken back.' });
+      return;
+    }
+    res.json({ snapshot: await buildSnapshot(user) });
+  }));
+
   app.post('/api/payment-requests/:code/pay', walletSensitiveLimiter, requireAuth, idemp('payment_request:pay'), asyncHandler(async (req, res) => {
     const payer = res.locals.user as StoredUser;
     const code = sanitizeText(req.params.code, 32).toUpperCase();
+    const asked = await db.getPaymentRequestByCode(code);
+    if (asked?.status === 'open') {
+      const scaCheck = await consumeAndVerifySca(
+        payer.id, sanitizeText(req.body?.scaToken, 128), 'transfer', `request:${code.toLowerCase()}`, toMinor(asked.amount),
+      );
+      if (scaCheck.ok === false) {
+        res.status(403).json({ error: scaCheck.error });
+        return;
+      }
+    }
 
     try {
       const result = await db.runInTransaction(async () => {
         const pr = await db.getPaymentRequestByCode(code, { forUpdate: true });
-        if (!pr) throw new Error('Payment link not found.');
+        if (!pr) throw new Error('This payment request was not found.');
+        if (pr.status === 'cancelled') throw new Error(`${pr.creatorName} took this request back.`);
         if (pr.status !== 'open') throw new Error('This payment request has already been paid.');
-        if (pr.creatorId === payer.id) throw new Error('You cannot pay your own payment link.');
+        if (pr.creatorId === payer.id) throw new Error('This is your own payment request.');
 
         const lockedUsers = await db.getUsersByIdsForUpdate([payer.id, pr.creatorId]);
         const creator = lockedUsers.get(pr.creatorId);
@@ -3725,7 +3542,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
           channel: 'anbarr',
           counterpartyName: creator.name,
           counterpartyHandle: '@' + creator.handle,
-          note: `Paid link ${pr.code} · ${pr.title}`,
+          note: pr.title,
           createdAt: nowIso,
           balanceAfter: freshPayer.balance,
         };
@@ -3740,7 +3557,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
           channel: 'anbarr',
           counterpartyName: freshPayer.name,
           counterpartyHandle: '@' + freshPayer.handle,
-          note: `Link ${pr.code} · ${pr.title}`,
+          note: pr.title,
           createdAt: nowIso,
           balanceAfter: creator.balance,
         };
@@ -3798,283 +3615,6 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
     res.json({ snapshot: await buildSnapshot(user) });
-  }));
-
-  // No biller is connected yet: in production a bill payment would take the money and pay nobody.
-  const billsNotLive = (_req: Request, res: Response, next: NextFunction) =>
-    IS_PROD && process.env.BILL_PAYMENTS_LIVE !== 'true'
-      ? void res.status(403).json({ error: 'Bill payments are coming soon. Nothing was taken from your wallet.' })
-      : next();
-
-  app.post('/api/meters/:id/pay', billsNotLive, walletSensitiveLimiter, requireAuth, idemp('meter:pay'), asyncHandler(async (req, res) => {
-    const user = res.locals.user as StoredUser;
-    const meterId = sanitizeText(req.params.id, 48);
-    const amount = parsePositiveAmount(req.body?.amount, 1_000_000);
-    if (amount === null) {
-      res.status(400).json({ error: 'Enter a valid payment amount.' });
-      return;
-    }
-
-    try {
-      const result = await db.runInTransaction(async () => {
-        const meter = await db.getMeterByIdForUser(meterId, user.id);
-        if (!meter) throw new Error('Saved biller not found.');
-        const freshUser = (await db.getUserById(user.id, { forUpdate: true }))!;
-        const limitCheck = await checkOutflowLimits(freshUser, amount);
-        if (limitCheck.ok === false) throw new Error(limitCheck.error);
-        if (toMinor(freshUser.balance) < toMinor(amount)) {
-          throw new Error('Insufficient wallet balance.');
-        }
-
-        freshUser.balance = fromMinor(toMinor(freshUser.balance) - toMinor(amount));
-        const receiptToken =
-          meter.provider === 'EDSA' || meter.provider === 'Airtime' ? generateUtilityToken() : undefined;
-
-        const tx: StoredTransaction = {
-          id: newId('TXN'),
-          userId: freshUser.id,
-          type: 'bill_payment',
-          status: 'completed',
-          amount,
-          fee: 0,
-          direction: 'debit',
-          channel: 'anbarr',
-          counterpartyName: `${meter.provider} · ${meter.label}`,
-          counterpartyHandle: meter.accountNumber,
-          note: `${meter.provider} payment for ${meter.accountNumber}`,
-          receiptToken,
-          createdAt: new Date().toISOString(),
-          balanceAfter: freshUser.balance,
-        };
-        await db.updateUser(freshUser);
-        await db.insertTransaction(tx);
-        return { tx, freshUser };
-      });
-      res.status(201).json({ transaction: result.tx, snapshot: await buildSnapshot(result.freshUser) });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Bill payment failed.';
-      res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
-    }
-  }));
-
-  // ==================== VIRTUAL CARDS (ENCRYPTED AT REST, REDACTED BY DEFAULT, SCA REVEAL) ====================
-  // No card company is connected yet, so a live app must not create cards or move money onto them.
-  // Unloading stays open, so any balance already on a card can always come back to the wallet.
-  const cardsNotLive = (_req: Request, res: Response, next: NextFunction) =>
-    IS_PROD ? void res.status(403).json({ error: 'Cards are coming soon.' }) : next();
-
-  app.post('/api/cards', cardsNotLive, walletSensitiveLimiter, requireAuth, idemp('card:create'), asyncHandler(async (req, res) => {
-    const user = res.locals.user as StoredUser;
-    const label = sanitizeText(req.body?.label, 48);
-    const monthlyLimit = parsePositiveAmount(req.body?.monthlyLimit, 1_000_000);
-    const initialLoad =
-      req.body?.initialBalance === undefined || req.body?.initialBalance === 0
-        ? 0
-        : parsePositiveAmount(req.body.initialBalance, 1_000_000);
-
-    if (label.length < 2 || monthlyLimit === null || initialLoad === null) {
-      res.status(400).json({ error: 'Enter a card label, monthly limit, and valid initial load.' });
-      return;
-    }
-
-    try {
-      const card = await db.runInTransaction(async () => {
-        const freshUser = (await db.getUserById(user.id, { forUpdate: true }))!;
-        const existingCards = await db.getUserCards(freshUser.id);
-        const tier = freshUser.kycTier || 'standard';
-        const maxCards = KYC_TIER_LIMITS[tier].maxVirtualCards;
-        if (existingCards.length >= maxCards) {
-          throw new Error(`Maximum ${maxCards} virtual cards allowed on ${tier} tier.`);
-        }
-        if (toMinor(freshUser.balance) < toMinor(initialLoad)) {
-          throw new Error('Initial card load exceeds available wallet balance.');
-        }
-
-        const details = generateVirtualCardPanDetails();
-        const nowIso = new Date().toISOString();
-        const newCard: StoredCard = {
-          id: newId('CRD'),
-          userId: freshUser.id,
-          label,
-          last4: details.last4,
-          maskedNumber: details.maskedNumber,
-          fullNumber: details.fullNumber,
-          expiry: details.expiry,
-          cvv: details.cvv,
-          balance: initialLoad,
-          monthlyLimit,
-          frozen: false,
-          createdAt: nowIso,
-        };
-
-        if (initialLoad > 0) {
-          freshUser.balance = fromMinor(toMinor(freshUser.balance) - toMinor(initialLoad));
-          await db.updateUser(freshUser);
-          await db.insertTransaction({
-            id: newId('TXN'),
-            userId: freshUser.id,
-            type: 'card_load',
-            status: 'completed',
-            amount: initialLoad,
-            fee: 0,
-            direction: 'debit',
-            channel: 'anbarr',
-            counterpartyName: `${label} (••${details.last4})`,
-            note: 'Initial virtual card funding',
-            createdAt: nowIso,
-            balanceAfter: freshUser.balance,
-          });
-        }
-        await db.insertCard(newCard);
-        return newCard;
-      });
-      res.status(201).json({ card: toPublicCard(card), snapshot: await buildSnapshot(user) });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to issue virtual card.' });
-    }
-  }));
-
-  app.post('/api/cards/:id/reveal', walletSensitiveLimiter, requireAuth, asyncHandler(async (req, res) => {
-    const user = res.locals.user as StoredUser;
-    const cardId = sanitizeText(req.params.id, 48);
-    const scaToken = sanitizeText(req.body?.scaToken, 128);
-    const card = await db.getCardByIdForUser(cardId, user.id);
-    if (!card) {
-      res.status(404).json({ error: 'Card not found.' });
-      return;
-    }
-
-    const scaCheck = await consumeAndVerifySca(user.id, scaToken, 'card_reveal', card.id.toLowerCase(), 0);
-    if (scaCheck.ok === false) {
-      res.status(403).json({ error: scaCheck.error });
-      return;
-    }
-
-    await recordSecurityEvent(
-      user.id,
-      'card_revealed',
-      scaCheck.method,
-      'success',
-      `Revealed virtual card details ending ${card.last4}`,
-    );
-    res.json({
-      cardId: card.id,
-      fullNumber: card.fullNumber,
-      cvv: card.cvv,
-      expiry: card.expiry,
-    });
-  }));
-
-  app.post('/api/cards/:id/fund', cardsNotLive, walletSensitiveLimiter, requireAuth, idemp('card:fund'), asyncHandler(async (req, res) => {
-    const user = res.locals.user as StoredUser;
-    const cardId = sanitizeText(req.params.id, 48);
-    const amount = parsePositiveAmount(req.body?.amount, 1_000_000);
-    if (amount === null) {
-      res.status(400).json({ error: 'Enter a valid amount.' });
-      return;
-    }
-
-    try {
-      const card = await db.runInTransaction(async () => {
-        const existingCard = await db.getCardByIdForUser(cardId, user.id, { forUpdate: true });
-        if (!existingCard) throw new Error('Card not found.');
-        const freshUser = (await db.getUserById(user.id, { forUpdate: true }))!;
-        if (toMinor(freshUser.balance) < toMinor(amount)) {
-          throw new Error('Insufficient wallet balance.');
-        }
-
-        freshUser.balance = fromMinor(toMinor(freshUser.balance) - toMinor(amount));
-        existingCard.balance = fromMinor(toMinor(existingCard.balance) + toMinor(amount));
-        await db.updateUser(freshUser);
-        await db.updateCard(existingCard);
-        await db.insertTransaction({
-          id: newId('TXN'),
-          userId: freshUser.id,
-          type: 'card_load',
-          status: 'completed',
-          amount,
-          fee: 0,
-          direction: 'debit',
-          channel: 'anbarr',
-          counterpartyName: `${existingCard.label} (••${existingCard.last4})`,
-          note: 'Virtual card top-up',
-          createdAt: new Date().toISOString(),
-          balanceAfter: freshUser.balance,
-        });
-        return existingCard;
-      });
-      res.json({ card: toPublicCard(card), snapshot: await buildSnapshot(user) });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to load card.';
-      res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
-    }
-  }));
-
-  app.post('/api/cards/:id/unload', walletSensitiveLimiter, requireAuth, idemp('card:unload'), asyncHandler(async (req, res) => {
-    const user = res.locals.user as StoredUser;
-    const cardId = sanitizeText(req.params.id, 48);
-    const amount = parsePositiveAmount(req.body?.amount, 1_000_000);
-    if (amount === null) {
-      res.status(400).json({ error: 'Enter a valid amount.' });
-      return;
-    }
-
-    try {
-      const card = await db.runInTransaction(async () => {
-        const existingCard = await db.getCardByIdForUser(cardId, user.id, { forUpdate: true });
-        if (!existingCard) throw new Error('Card not found.');
-        if (toMinor(existingCard.balance) < toMinor(amount)) {
-          throw new Error('Amount exceeds card balance.');
-        }
-
-        const freshUser = (await db.getUserById(user.id, { forUpdate: true }))!;
-        existingCard.balance = fromMinor(toMinor(existingCard.balance) - toMinor(amount));
-        freshUser.balance = fromMinor(toMinor(freshUser.balance) + toMinor(amount));
-        await db.updateCard(existingCard);
-        await db.updateUser(freshUser);
-        await db.insertTransaction({
-          id: newId('TXN'),
-          userId: freshUser.id,
-          type: 'card_unload',
-          status: 'completed',
-          amount,
-          fee: 0,
-          direction: 'credit',
-          channel: 'anbarr',
-          counterpartyName: `${existingCard.label} (••${existingCard.last4})`,
-          note: 'Returned from virtual card to wallet',
-          createdAt: new Date().toISOString(),
-          balanceAfter: freshUser.balance,
-        });
-        return existingCard;
-      });
-      res.json({ card: toPublicCard(card), snapshot: await buildSnapshot(user) });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to unload card.';
-      res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
-    }
-  }));
-
-  app.patch('/api/cards/:id', requireAuth, asyncHandler(async (req, res) => {
-    const user = res.locals.user as StoredUser;
-    const card = await db.getCardByIdForUser(sanitizeText(req.params.id, 48), user.id);
-    if (!card) {
-      res.status(404).json({ error: 'Card not found.' });
-      return;
-    }
-    if (typeof req.body?.frozen === 'boolean') {
-      card.frozen = req.body.frozen;
-    }
-    if (req.body?.monthlyLimit !== undefined) {
-      const nextLimit = parsePositiveAmount(req.body.monthlyLimit, 1_000_000);
-      if (nextLimit === null) {
-        res.status(400).json({ error: 'Invalid monthly limit.' });
-        return;
-      }
-      card.monthlyLimit = nextLimit;
-    }
-    await db.updateCard(card);
-    res.json({ card: toPublicCard(card), snapshot: await buildSnapshot(user) });
   }));
 
   app.post('/api/recipients', requireAuth, asyncHandler(async (req, res) => {
@@ -5156,6 +4696,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
         },
         clientIp: extractClientIp,
         fundraisers: fundraiserAdmin(db),
+        safePay: safePay.admin,
+        agents: agents.admin,
+        bills: bills.admin,
       }),
     );
   }

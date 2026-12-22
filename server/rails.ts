@@ -39,16 +39,19 @@ async function sendEmail(to: string, subject: string, text: string) {
   }
 }
 
-/** Emails a high or critical security alert to SECURITY_ALERT_EMAIL, when email sending is set up. */
-export async function sendSecurityAlert(alert: { title: string; detail: string; advice: string; severity: string }) {
+/** Emails the owner at SECURITY_ALERT_EMAIL that something waits for them, when email sending is set up. */
+export async function sendOwnerNote(subject: string, text: string): Promise<void> {
   const to = process.env.SECURITY_ALERT_EMAIL?.trim();
   if (!to || !process.env.RESEND_API_KEY?.trim() || !process.env.OTP_FROM_EMAIL?.trim()) return;
-  await sendEmail(
-    to,
+  await sendEmail(to, subject, text);
+}
+
+/** The same for a high or critical security alert. */
+export const sendSecurityAlert = (alert: { title: string; detail: string; advice: string; severity: string }) =>
+  sendOwnerNote(
     `${alert.severity === 'critical' ? 'Urgent' : 'Security alert'}: ${alert.title}`,
     `${alert.detail}\n\nWhat to do: ${alert.advice}\n\nOpen your Anbarr Pay admin console for the details.`,
   );
-}
 
 export async function dispatchPinResetOtp(params: {
   channel: 'email' | 'phone';
@@ -159,11 +162,6 @@ export async function dispatchExternalPayoutRail(params: {
     throw new Error(`External payout rail rejected transfer (HTTP ${res.status}).`);
   }
   return { railMode: 'live', providerRef: params.reference };
-}
-
-export function generateUtilityToken(): string {
-  const groups = Array.from({ length: 5 }, () => String(crypto.randomInt(1000, 10000)));
-  return groups.join('-');
 }
 
 export function generateVirtualCardPanDetails(network: 'VISA' | 'MASTERCARD' = 'VISA') {

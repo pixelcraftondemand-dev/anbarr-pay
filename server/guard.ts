@@ -138,7 +138,7 @@ const PROBE_PATH = /\.(env|git|php|aspx?|sql|bak)\b|wp-(admin|login|content)|php
 const HOSTILE =
   /<script\b|\bunion\s+(all\s+)?select\b|['"]\s*or\s+['"]?\d+['"]?\s*=\s*['"]?\d|;\s*(drop|alter|truncate)\s+table\b|\$\{jndi:|(\.\.[\\/]){2,}|\bxp_cmdshell\b/i;
 const MONEY_PATH =
-  /^\/api\/(wallet\/withdraw|transfers|payment-requests\/[^/]+\/pay|marketplace\/checkout|gateway\/sessions\/[^/]+\/pay)$/;
+  /^\/api\/(wallet\/withdraw|transfers|orders|bills|agents\/cash-(in|out)|payment-requests\/[^/]+\/pay|gateway\/sessions\/[^/]+\/pay)$/;
 
 /** True when a request carries a known attack pattern. Secrets in the body are not inspected. */
 export function looksHostile(url: string, body: unknown): boolean {
@@ -481,17 +481,19 @@ export function createGuard({ db, perPaymentMax, notify, now = Date.now }: Guard
     const at = now();
     const user = await one(`SELECT id, kyc_tier, created_at FROM users WHERE id = $1`, [userId]);
     if (!user.id) return;
+    // The customer's side of an agent payment counts. An approved agent passing cash on all day is just their work.
     const [out, incoming, changes] = await Promise.all([
       db.query(
         `SELECT amount_minor, created_at FROM transactions
           WHERE user_id = $1 AND direction = 'debit' AND status NOT IN ('failed', 'refunded')
-            AND type IN ('withdrawal', 'transfer_out', 'gateway_checkout', 'escrow_hold') AND created_at >= $2
+            AND type IN ('withdrawal', 'transfer_out', 'gateway_checkout', 'escrow_hold', 'airtime', 'bill_payment', 'agent_cash_out')
+            AND created_at >= $2
           ORDER BY created_at DESC LIMIT 300`,
         [userId, iso(at - DAY)],
       ),
       one(
         `SELECT COALESCE(SUM(amount_minor), 0) AS total FROM transactions
-          WHERE user_id = $1 AND direction = 'credit' AND type IN ('deposit', 'transfer_in')
+          WHERE user_id = $1 AND direction = 'credit' AND type IN ('deposit', 'transfer_in', 'agent_cash_in')
             AND status = 'completed' AND created_at >= $2`,
         [userId, iso(at - 2 * HOUR)],
       ),

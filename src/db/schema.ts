@@ -93,6 +93,11 @@ export const orders = pgTable('orders', {
   status: text('status').notNull(),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
+  acceptedAt: text('accepted_at').default(''),
+  deliveredAt: text('delivered_at'),
+  problem: text('problem'),
+  problemBy: text('problem_by'),
+  problemAt: text('problem_at'),
 });
 
 export const paymentRequests = pgTable('payment_requests', {
@@ -123,6 +128,7 @@ export const cards = pgTable('cards', {
   monthlyLimitMinor: bigint('monthly_limit_minor', { mode: 'number' }).notNull(),
   frozen: boolean('frozen').notNull().default(false),
   createdAt: text('created_at').notNull(),
+  currency: text('currency').notNull().default('SLE'),
 });
 
 export const recipients = pgTable('recipients', {
@@ -398,6 +404,8 @@ export const railMovements = pgTable(
     failureReason: text('failure_reason'),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
+    bankId: text('bank_id'),
+    payeeName: text('payee_name'),
   },
   (table) => [
     uniqueIndex('uq_rail_movement_key').on(table.kind, table.userId, table.idempotencyKey),
@@ -517,5 +525,57 @@ export const fundraiserPhotos = pgTable('fundraiser_photos', {
   fundraiserId: text('fundraiser_id').primaryKey(),
   mime: text('mime').notNull(),
   dataBase64: text('data_base64').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+/** Shops that take in and give out cash for customers (server/agents.ts). */
+export const agents = pgTable(
+  'agents',
+  {
+    userId: text('user_id').primaryKey(),
+    status: text('status').notNull(),
+    shopName: text('shop_name').notNull(),
+    area: text('area').notNull(),
+    address: text('address').notNull(),
+    phone: text('phone').notNull(),
+    hours: text('hours').notNull().default(''),
+    isOpen: boolean('is_open').notNull().default(true),
+    reason: text('reason'),
+    appliedAt: text('applied_at').notNull(),
+    reviewedAt: text('reviewed_at'),
+    reviewedBy: text('reviewed_by'),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [index('idx_agents_status').on(table.status)],
+);
+
+/** Airtime and electricity somebody paid for (server/bills.ts). */
+export const billOrders = pgTable(
+  'bill_orders',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull(),
+    kind: text('kind').notNull(),
+    account: text('account').notNull(),
+    network: text('network'),
+    amountMinor: bigint('amount_minor', { mode: 'number' }).notNull(),
+    status: text('status').notNull(),
+    token: text('token'),
+    transactionId: text('transaction_id').notNull(),
+    failureReason: text('failure_reason'),
+    handledBy: text('handled_by'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    index('idx_bill_orders_status').on(table.status, table.createdAt),
+    index('idx_bill_orders_user').on(table.userId, table.createdAt),
+  ],
+);
+
+/** What the owner switches on and off in the admin console. */
+export const appSettings = pgTable('app_settings', {
+  name: text('name').primaryKey(),
+  value: text('value').notNull(),
   updatedAt: text('updated_at').notNull(),
 });

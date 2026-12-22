@@ -307,7 +307,7 @@ test('DealGuard checkout: a phone pays, the whole amount is held, released once;
     // Partial refund while held comes out of the hold and is paid back to the phone.
     const refund = await api('/api/v1/refunds', { sessionId, amount: 50, reason: 'Item missing' });
     assert.equal(refund.status, 201, await refund.clone().text());
-    assert.equal(app.rail.payouts.at(-1)!.phoneE164, '+23277123456');
+    assert.deepEqual(app.rail.payouts.at(-1)!.to, { network: 'africell', phoneE164: '+23277123456' });
     assert.equal(app.rail.payouts.at(-1)!.amountMinor, 5000);
     assert.deepEqual(await balanceOf(app.memDb, merchant.userId), { balance: 0, reserved: 200 });
 

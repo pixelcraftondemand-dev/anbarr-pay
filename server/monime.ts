@@ -17,6 +17,14 @@ import crypto from 'node:crypto';
 
 export type Network = 'orange' | 'africell';
 
+/** Where money is sent: a mobile-money number, or an account at one of the rail's banks. */
+export type PayoutTo = { network: Network; phoneE164: string } | { bankId: string; accountNumber: string };
+
+export interface Bank {
+  id: string;
+  name: string;
+}
+
 export interface CollectionRequest {
   reference: string;
   /** Omitted for an open code: any configured network may pay it. */
@@ -31,8 +39,7 @@ export interface CollectionRequest {
 
 export interface PayoutRequest {
   reference: string;
-  network: Network;
-  phoneE164: string;
+  to: PayoutTo;
   amountMinor: number;
   currency: 'SLE';
   idempotencyKey: string;
@@ -74,6 +81,10 @@ export interface MobileMoneyRail {
   payoutStatus?(providerRef: string): Promise<PayoutResult>;
   /** The same for money coming in. */
   collectionStatus?(providerRef: string): Promise<CollectionStatus>;
+  /** The banks that can be paid right now. */
+  banks?(): Promise<Bank[]>;
+  /** The name on the account or number, or null when the network does not say. */
+  holderName?(to: PayoutTo): Promise<string | null>;
   /** How long a payment code stays usable. */
   readonly codeTtlMs?: number;
   /** 'm17' → 'orange', for reading who paid an open code. */
@@ -331,11 +342,10 @@ export class MonimeRail implements MobileMoneyRail {
   async payout(req: PayoutRequest): Promise<PayoutResult> {
     const body: Record<string, unknown> = {
       amount: { currency: req.currency, value: req.amountMinor },
-      destination: {
-        type: 'momo',
-        providerId: this.config.providerIds[req.network],
-        phoneNumber: req.phoneE164,
-      },
+      destination:
+        'bankId' in req.to
+          ? { type: 'bank', providerId: req.to.bankId, accountNumber: req.to.accountNumber }
+          : { type: 'momo', providerId: this.config.providerIds[req.to.network], phoneNumber: req.to.phoneE164 },
       metadata: { reference: req.reference },
     };
     if (this.config.payoutFinancialAccountId) {
@@ -345,6 +355,29 @@ export class MonimeRail implements MobileMoneyRail {
     const id = String(result.id ?? '');
     if (!id) throw new RailUnavailableError('Monime returned no payout id.');
     return payoutResult(id, result);
+  }
+
+  async banks(): Promise<Bank[]> {
+    const { status, result } = await this.get('/v1/banks?country=SL&limit=50');
+    if (status !== 200) throw new RailUnavailableError(`Monime could not list the banks (HTTP ${status}).`);
+    const list = (Array.isArray(result) ? result : []) as Array<{
+      providerId?: string;
+      name?: string;
+      status?: { active?: boolean };
+      featureSet?: { payout?: { canPayTo?: boolean } };
+    }>;
+    return list
+      .filter((b) => b.providerId && b.name && b.status?.active !== false && b.featureSet?.payout?.canPayTo)
+      .map((b) => ({ id: b.providerId!, name: b.name! }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  async holderName(to: PayoutTo): Promise<string | null> {
+    const [provider, account] =
+      'bankId' in to ? [to.bankId, to.accountNumber] : [this.config.providerIds[to.network], to.phoneE164];
+    const { status, result } = await this.get(`/v1/provider-kyc/${encodeURIComponent(provider)}?accountId=${encodeURIComponent(account)}`);
+    if (status !== 200) return null;
+    return (result as { account?: { holderName?: string } } | null)?.account?.holderName?.trim() || null;
   }
 
   async payoutStatus(providerRef: string): Promise<PayoutResult> {

@@ -127,6 +127,62 @@ export const MOBILE_MONEY_SCHEMA = [
   // Account numbers people can send to (server/payees.ts).
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS account_number TEXT`,
   `CREATE UNIQUE INDEX IF NOT EXISTS uq_users_account_number ON users (account_number)`,
+  // Paying safely (server/safePay.ts): the seller agrees, delivers, and either side can report a problem.
+  // Orders from before sellers were asked start with '', which counts as agreed from the start.
+  `ALTER TABLE orders ADD COLUMN IF NOT EXISTS accepted_at TEXT DEFAULT ''`,
+  `ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivered_at TEXT`,
+  `ALTER TABLE orders ADD COLUMN IF NOT EXISTS problem TEXT`,
+  `ALTER TABLE orders ADD COLUMN IF NOT EXISTS problem_by TEXT`,
+  `ALTER TABLE orders ADD COLUMN IF NOT EXISTS problem_at TEXT`,
+  // One card in Leones and one in dollars (server/cards.ts).
+  `ALTER TABLE cards ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'SLE'`,
+  // Cash-outs to a bank account (server/mobileMoney.ts).
+  `ALTER TABLE rail_movements ADD COLUMN IF NOT EXISTS bank_id TEXT`,
+  `ALTER TABLE rail_movements ADD COLUMN IF NOT EXISTS payee_name TEXT`,
+  // Shops that take in and give out cash (server/agents.ts).
+  `CREATE TABLE IF NOT EXISTS agents (
+     user_id     TEXT PRIMARY KEY,
+     status      TEXT NOT NULL,
+     shop_name   TEXT NOT NULL,
+     area        TEXT NOT NULL,
+     address     TEXT NOT NULL,
+     phone       TEXT NOT NULL,
+     hours       TEXT NOT NULL DEFAULT '',
+     is_open     BOOLEAN NOT NULL DEFAULT TRUE,
+     reason      TEXT,
+     applied_at  TEXT NOT NULL,
+     reviewed_at TEXT,
+     reviewed_by TEXT,
+     updated_at  TEXT NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_agents_status ON agents (status)`,
+  `ALTER TABLE agents ENABLE ROW LEVEL SECURITY`,
+  // Airtime and electricity (server/bills.ts).
+  `CREATE TABLE IF NOT EXISTS bill_orders (
+     id             TEXT PRIMARY KEY,
+     user_id        TEXT NOT NULL,
+     kind           TEXT NOT NULL,
+     account        TEXT NOT NULL,
+     network        TEXT,
+     amount_minor   BIGINT NOT NULL,
+     status         TEXT NOT NULL,
+     token          TEXT,
+     transaction_id TEXT NOT NULL,
+     failure_reason TEXT,
+     handled_by     TEXT,
+     created_at     TEXT NOT NULL,
+     updated_at     TEXT NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_bill_orders_status ON bill_orders (status, created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_bill_orders_user ON bill_orders (user_id, created_at)`,
+  `ALTER TABLE bill_orders ENABLE ROW LEVEL SECURITY`,
+  // What the owner switches on and off in the admin console.
+  `CREATE TABLE IF NOT EXISTS app_settings (
+     name       TEXT PRIMARY KEY,
+     value      TEXT NOT NULL,
+     updated_at TEXT NOT NULL
+   )`,
+  `ALTER TABLE app_settings ENABLE ROW LEVEL SECURITY`,
 ];
 
 /**

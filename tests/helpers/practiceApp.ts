@@ -4,6 +4,7 @@ import { createServerApp, type AppServerOptions } from '../../server';
 import type { AnbarrDatabase, StoredUser } from '../../server/db';
 import { MonimeRail, signMonimeBody } from '../../server/monime';
 import { MemoryAnbarrDatabase } from './memoryStore';
+import { createMonitorStore } from './monitorStore';
 
 const PIN = '492716';
 const SECRET = 'practice-app-webhook-secret-0123456789abcdef';
@@ -78,13 +79,14 @@ async function makeDb(): Promise<AnbarrDatabase> {
 }
 
 /** A running Anbarr Pay for tests: made-up people, a stand-in mobile-money company, no real money. */
-export async function startPracticeApp(options: Omit<AppServerOptions, 'db' | 'mobileMoneyRail'> & { noRail?: boolean } = {}) {
+export async function startPracticeApp(options: Omit<AppServerOptions, 'db' | 'mobileMoneyRail'> & { noRail?: boolean; withConsole?: boolean } = {}) {
   process.env.MONIME_WEBHOOK_SECRET = SECRET;
-  const { noRail, ...serverOptions } = options;
+  const { noRail, withConsole, ...serverOptions } = options;
   const monime = await standInMonime();
   const db = await makeDb();
   const { app, close } = await createServerApp({
     isProd: false, attachVite: false, disableWorker: true, ...serverOptions, db, mobileMoneyRail: noRail ? null : monime.rail,
+    ...(withConsole ? { monitorStore: createMonitorStore() } : {}),
   });
   const server = http.createServer(app);
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
@@ -119,7 +121,8 @@ export async function startPracticeApp(options: Omit<AppServerOptions, 'db' | 'm
     assert.equal(reg.status, 201, JSON.stringify(reg.body));
     const who = { id: reg.body.snapshot.user.id, handle: `@${handle}`, token: reg.body.token, accountNumber: reg.body.snapshot.user.accountNumber } as Person;
     assert.equal((await post('/api/auth/pin', who, { pin: PIN })).status, 200);
-    if (more.balance || more.verified) await change(who, { balance: more.balance ?? 0, kycTier: more.verified ? 'verified' : 'standard' });
+    if (more.balance) await change(who, { balance: more.balance });
+    if (more.verified) await change(who, { kycTier: 'verified', idReference: 'NIN-123456' });
     return who;
   };
 
@@ -130,6 +133,13 @@ export async function startPracticeApp(options: Omit<AppServerOptions, 'db' | 'm
       const res = await post('/api/auth/sca-authorize', who, { action, target, amount, method: 'pin', pin: PIN });
       assert.equal(res.status, 200, JSON.stringify(res.body));
       return res.body.scaToken as string;
+    },
+    /** Makes this person the owner and opens the admin console with their PIN (start with `withConsole`). */
+    console: async (who: Person) => {
+      process.env.ADMIN_ACCOUNT_IDS = who.id;
+      const opened = await post('/api/admin/unlock', who, { pin: PIN });
+      assert.equal(opened.status, 200, JSON.stringify(opened.body));
+      return (method: string, path: string, body?: unknown) => call(method, `/api/admin${path}`, who, body, { 'X-Console-Pass': opened.body.pass });
     },
     balance: async (who: Pick<Person, 'id'>) => (await db.getUserById(who.id))!.balance,
     webhook: async (name: string, objectId: string, amountMinor: number) => {
@@ -145,6 +155,7 @@ export async function startPracticeApp(options: Omit<AppServerOptions, 'db' | 'm
       return (await res.json()) as Json;
     },
     stop: async () => {
+      if (withConsole) delete process.env.ADMIN_ACCOUNT_IDS;
       await new Promise<void>((r) => server.close(() => r()));
       await monime.stop();
       close();

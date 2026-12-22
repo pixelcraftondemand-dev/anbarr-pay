@@ -194,9 +194,9 @@ test('Each unfinished thing refuses the deletion and says what to do first', asy
       await app.db.insertRailMovement(movement(me, { kind: 'withdrawal', status: 'processing', transactionId: 'TXN-W' }));
       await app.db.insertTransaction({ id: 'TXN-W', userId: me, type: 'withdrawal', status: 'pending', amount: 50, fee: 0, direction: 'debit', channel: 'orange', counterpartyName: '076', note: '', createdAt: at, balanceAfter: 0 } as any);
     } },
-    { name: 'an order they are buying', code: 'PROTECTED_ORDER', says: /open protected order.*Confirm you received/, set: (app, me) => app.db.insertOrder(order(me, 'USR-X')) },
-    { name: 'an order they are selling', code: 'PROTECTED_ORDER', says: /open protected order.*Wait until/, set: (app, me) => app.db.insertOrder(order('USR-X', me)) },
-    { name: 'a shop checkout they paid', code: 'PROTECTED_ORDER', says: /open protected order/, set: (app, me) => app.db.insertCheckoutSession(checkout('USR-X', { payerId: me, escrow: true, escrowStatus: 'held' })) },
+    { name: 'an order they are buying', code: 'PROTECTED_ORDER', says: /safe payment that is not finished.*say you got what you paid for/, set: (app, me) => app.db.insertOrder(order(me, 'USR-X')) },
+    { name: 'an order they are selling', code: 'PROTECTED_ORDER', says: /safe payment that is not finished.*Wait until/, set: (app, me) => app.db.insertOrder(order('USR-X', me)) },
+    { name: 'a shop checkout they paid', code: 'PROTECTED_ORDER', says: /safe payment that is not finished/, set: (app, me) => app.db.insertCheckoutSession(checkout('USR-X', { payerId: me, escrow: true, escrowStatus: 'held' })) },
     { name: 'an active fundraiser', code: 'ACTIVE_FUNDRAISER', says: /fundraiser that is not closed.*close it/, set: (app, me) => app.db.insertFundraiser(fundraiser(me, { status: 'active' })) },
     { name: 'a paused fundraiser', code: 'ACTIVE_FUNDRAISER', says: /not closed/, set: (app, me) => app.db.insertFundraiser(fundraiser(me, { status: 'paused' })) },
     { name: 'money in a closed fundraiser', code: 'FUNDRAISER_BALANCE', says: /still has money.*withdraw/, set: (app, me) => app.db.insertFundraiser(fundraiser(me, { balance: 10 })) },

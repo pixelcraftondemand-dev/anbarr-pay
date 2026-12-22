@@ -493,6 +493,23 @@ export interface WebAuthnChallengeRecord {
   expiresAt: number;
 }
 
+/** What the open app compares to know whether to load the wallet again. */
+export interface WalletPulse {
+  version: string;
+  balance: number;
+  /** Top-ups from the last day that still wait for a phone. */
+  waitingTopUps: number;
+}
+
+export function walletPulse(input: { balanceMinor: number; waitingTopUps: number; marks: unknown[] }): WalletPulse {
+  const text = JSON.stringify([input.balanceMinor, ...input.marks.map((m) => (m === null || m === undefined ? '' : String(m)))]);
+  return {
+    version: hashSha256(text).slice(0, 16),
+    balance: fromMinor(input.balanceMinor),
+    waitingTopUps: input.waitingTopUps,
+  };
+}
+
 export type IdempotencyAcquireResult =
   | { outcome: 'acquired' }
   | { outcome: 'replay'; status: number; body: unknown }
@@ -693,6 +710,62 @@ export class AnbarrDatabase {
       return rows.map((r) => this.mapRailMovementRow(r));
     } catch (err) {
       this.wrapDbError('listWaitingPayouts', err);
+    }
+  }
+
+  /** Payments a phone was asked for that have no final answer yet, oldest first. */
+  public async listWaitingCollections(opts: {
+    since: string;
+    limit: number;
+    userId?: string;
+    kinds?: RailMovementKind[];
+  }): Promise<StoredRailMovement[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(railMovements)
+        .where(
+          and(
+            inArray(railMovements.kind, opts.kinds ?? ['deposit', 'checkout_collection', 'fundraiser_donation']),
+            eq(railMovements.status, 'processing'),
+            isNotNull(railMovements.providerRef),
+            gte(railMovements.createdAt, opts.since),
+            opts.userId ? eq(railMovements.userId, opts.userId) : undefined,
+          ),
+        )
+        .orderBy(asc(railMovements.createdAt))
+        .limit(opts.limit);
+      return rows.map((r) => this.mapRailMovementRow(r));
+    } catch (err) {
+      this.wrapDbError('listWaitingCollections', err);
+    }
+  }
+
+  /**
+   * One small question the open app asks every few seconds: has anything in this wallet changed?
+   * `version` is different whenever the balance, payments, orders or phone payments are.
+   */
+  public async getWalletPulse(userId: string): Promise<WalletPulse | null> {
+    try {
+      const since = new Date(Date.now() - 24 * 60 * 60_000).toISOString();
+      const res = await this.conn.execute(sql`
+        SELECT u.balance_minor AS balance, u.reserved_balance_minor AS reserved, u.kyc_tier AS tier, u.name AS name,
+          (SELECT t.id FROM transactions t WHERE t.user_id = u.id ORDER BY t.created_at DESC LIMIT 1) AS last_payment,
+          (SELECT COUNT(*) FROM transactions t WHERE t.user_id = u.id AND t.status IN ('pending', 'in_escrow')) AS open_payments,
+          (SELECT MAX(o.updated_at) FROM orders o WHERE o.buyer_id = u.id OR o.seller_id = u.id) AS last_order,
+          (SELECT MAX(m.updated_at) FROM rail_movements m WHERE m.user_id = u.id) AS last_phone_payment,
+          (SELECT COUNT(*) FROM rail_movements m WHERE m.user_id = u.id AND m.kind = 'deposit'
+             AND m.status = 'processing' AND m.provider_ref IS NOT NULL AND m.created_at >= ${since}) AS waiting
+        FROM users u WHERE u.id = ${userId}`);
+      const row = res.rows[0] as Record<string, unknown> | undefined;
+      if (!row) return null;
+      return walletPulse({
+        balanceMinor: Number(row.balance ?? 0),
+        waitingTopUps: Number(row.waiting ?? 0),
+        marks: [row.reserved, row.tier, row.name, row.last_payment, row.open_payments, row.last_order, row.last_phone_payment],
+      });
+    } catch (err) {
+      this.wrapDbError('getWalletPulse', err);
     }
   }
 

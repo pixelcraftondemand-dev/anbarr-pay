@@ -44,6 +44,17 @@ export interface PayoutResult {
   failureReason?: string;
 }
 
+/** Where a payment code stands when the rail is asked, instead of waiting for its webhook. */
+export interface CollectionStatus {
+  status: 'processing' | 'completed' | 'failed';
+  /** The rail's own word for it: "completed", "expired", "cancelled"… */
+  word: string;
+  amountMinor: number;
+  currency: string;
+  /** Who paid, once the rail knows. */
+  payer?: { providerId: string; accountId: string };
+}
+
 /** Thrown when the rail did not accept (or could not be asked): nothing moved; safe to retry the same key. */
 export class RailUnavailableError extends Error {}
 
@@ -61,6 +72,8 @@ export interface MobileMoneyRail {
   payout(req: PayoutRequest): Promise<PayoutResult>;
   /** Where a payout stands now, for when its webhook never came. */
   payoutStatus?(providerRef: string): Promise<PayoutResult>;
+  /** The same for money coming in. */
+  collectionStatus?(providerRef: string): Promise<CollectionStatus>;
   /** How long a payment code stays usable. */
   readonly codeTtlMs?: number;
   /** 'm17' → 'orange', for reading who paid an open code. */
@@ -204,15 +217,34 @@ export class MonimeRail implements MobileMoneyRail {
     return Object.keys(this.config.providerIds) as Network[];
   }
 
+  private readonly headers = () => ({
+    Authorization: `Bearer ${this.config.accessToken}`,
+    'Monime-Space-Id': this.config.spaceId,
+    'Monime-Version': this.config.apiVersion,
+  });
+
+  /** Reads something. Moves nothing, so it needs no idempotency key. */
+  private async get(path: string): Promise<{ status: number; result: unknown }> {
+    let res: Response;
+    try {
+      res = await this.fetchImpl(this.config.baseUrl + path, {
+        headers: this.headers(),
+        signal: AbortSignal.timeout(this.config.timeoutMs),
+      });
+    } catch {
+      throw new RailUnavailableError('Monime could not be reached.');
+    }
+    const body = (await res.json().catch(() => ({}))) as { result?: unknown };
+    return { status: res.status, result: body.result };
+  }
+
   private async post(path: string, body: unknown, idempotencyKey: string): Promise<Record<string, unknown>> {
     let res: Response;
     try {
       res = await this.fetchImpl(this.config.baseUrl + path, {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${this.config.accessToken}`,
-          'Monime-Space-Id': this.config.spaceId,
-          'Monime-Version': this.config.apiVersion,
+          ...this.headers(),
           'Idempotency-Key': monimeIdempotencyKey(idempotencyKey),
           'Content-Type': 'application/json',
         },
@@ -240,27 +272,13 @@ export class MonimeRail implements MobileMoneyRail {
 
   /** Read-only connection check: which providers the ids mean, and whether the token may use the Space. */
   async diagnose() {
-    const get = async (path: string) => {
-      try {
-        const res = await this.fetchImpl(this.config.baseUrl + path, {
-          headers: {
-            Authorization: `Bearer ${this.config.accessToken}`,
-            'Monime-Space-Id': this.config.spaceId,
-            'Monime-Version': this.config.apiVersion,
-          },
-          signal: AbortSignal.timeout(this.config.timeoutMs),
-        });
-        return { status: res.status, body: (await res.json().catch(() => ({}))) as { result?: unknown } };
-      } catch {
-        return { status: 0, body: {} as { result?: unknown } };
-      }
-    };
+    const get = (path: string) => this.get(path).catch(() => ({ status: 0, result: undefined as unknown }));
     const [momos, codes, payouts] = await Promise.all([
       get('/v1/momos?country=SL'),
       get('/v1/payment-codes?limit=1'),
       get('/v1/payouts?limit=1'),
     ]);
-    const list = Array.isArray(momos.body.result) ? (momos.body.result as Record<string, unknown>[]) : [];
+    const list = Array.isArray(momos.result) ? (momos.result as Record<string, unknown>[]) : [];
     return {
       mode: this.live ? 'live' : 'test',
       configuredProviders: this.config.providerIds,
@@ -330,21 +348,32 @@ export class MonimeRail implements MobileMoneyRail {
   }
 
   async payoutStatus(providerRef: string): Promise<PayoutResult> {
-    let res: Response;
-    try {
-      res = await this.fetchImpl(`${this.config.baseUrl}/v1/payouts/${encodeURIComponent(providerRef)}`, {
-        headers: {
-          Authorization: `Bearer ${this.config.accessToken}`,
-          'Monime-Space-Id': this.config.spaceId,
-          'Monime-Version': this.config.apiVersion,
-        },
-        signal: AbortSignal.timeout(this.config.timeoutMs),
-      });
-    } catch {
-      throw new RailUnavailableError('Monime could not be reached.');
-    }
-    if (!res.ok) throw new RailUnavailableError(`Monime could not report the payout (HTTP ${res.status}).`);
-    const body = (await res.json().catch(() => ({}))) as { result?: Record<string, unknown> };
-    return payoutResult(providerRef, body.result ?? {});
+    const { status, result } = await this.get(`/v1/payouts/${encodeURIComponent(providerRef)}`);
+    if (status !== 200) throw new RailUnavailableError(`Monime could not report the payout (HTTP ${status}).`);
+    return payoutResult(providerRef, (result ?? {}) as Record<string, unknown>);
+  }
+
+  async collectionStatus(providerRef: string): Promise<CollectionStatus> {
+    const { status, result } = await this.get(`/v1/payment-codes/${encodeURIComponent(providerRef)}`);
+    if (status !== 200) throw new RailUnavailableError(`Monime could not report the payment (HTTP ${status}).`);
+    const code = (result ?? {}) as {
+      status?: string;
+      amount?: { currency?: string; value?: number };
+      processedPaymentData?: {
+        amount?: { currency?: string; value?: number };
+        channelData?: { providerId?: string; accountId?: string };
+      };
+    };
+    const word = String(code.status ?? '').toLowerCase();
+    const paid = code.processedPaymentData;
+    const amount = paid?.amount ?? code.amount ?? {};
+    const payer = paid?.channelData;
+    return {
+      status: word === 'completed' ? 'completed' : word === 'expired' || word === 'cancelled' ? 'failed' : 'processing',
+      word,
+      amountMinor: Number(amount.value ?? -1),
+      currency: String(amount.currency ?? ''),
+      payer: payer?.providerId ? { providerId: String(payer.providerId), accountId: String(payer.accountId ?? '') } : undefined,
+    };
   }
 }

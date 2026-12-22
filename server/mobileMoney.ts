@@ -536,7 +536,11 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
       if (!m || (m.kind !== 'deposit' && m.kind !== 'checkout_collection' && m.kind !== 'fundraiser_donation')) {
         return { result: 'unknown_reference' as const };
       }
-      if (m.status !== 'processing') return { result: 'already_final' as const };
+      // A payment approved in the last second can be confirmed after its code was called expired.
+      // The phone has really paid then, so a confirmed payment still counts.
+      const paidAfterAll = m.status === 'failed' && SUCCESS.has(status);
+      if (m.status !== 'processing' && !paidAfterAll) return { result: 'already_final' as const };
+      if (paidAfterAll) m.failureReason = undefined;
       m.updatedAt = now();
       if (FAILURE.has(status)) {
         m.status = 'failed';
@@ -798,6 +802,60 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     return settled;
   }
 
+  /** When each waiting payment was last asked about, so a busy screen cannot flood the rail. */
+  const askedAt = new Map<string, number>();
+  const MISMATCH = 'rail_amount_mismatch';
+
+  /**
+   * Asks the rail about one payment that is still waiting for a phone, in case its webhook is late
+   * or never came. The rail's own answer goes through the same checks as its webhook. True once
+   * the payment has a final answer.
+   */
+  async function checkCollection(m: StoredRailMovement, minGapMs = 0): Promise<boolean> {
+    if (m.status !== 'processing') return true;
+    if (!deps.rail?.collectionStatus || !m.providerRef || m.failureReason?.startsWith(MISMATCH)) return false;
+    if (Date.now() - (askedAt.get(m.id) ?? 0) < minGapMs) return false;
+    if (askedAt.size > 2000) askedAt.clear();
+    askedAt.set(m.id, Date.now());
+    try {
+      const answer = await deps.rail.collectionStatus(m.providerRef);
+      if (answer.status === 'processing') return false;
+      if (answer.status === 'completed' && answer.payer) {
+        await notePayer(m.providerRef, answer.payer.providerId, answer.payer.accountId);
+      }
+      const result = await resolveCollection(m.providerRef, answer.word, answer.amountMinor, answer.currency);
+      return result === 'succeeded' || result === 'failed' || result === 'duplicate' || result === 'already_final';
+    } catch (err) {
+      console.warn(`[mobile-money] could not check payment ${m.id}:`, err instanceof Error ? err.message : err);
+      return false;
+    }
+  }
+
+  /** A code is asked about often while somebody is likely dialling it, and less often after that. */
+  const collectionGap = (m: StoredRailMovement) => (Date.now() - Date.parse(m.createdAt) < 3 * 60_000 ? 3_500 : 15_000);
+
+  /** One customer's top-ups from the last day that still wait. Returns how many now have an answer. */
+  async function refreshDepositsFor(userId: string): Promise<number> {
+    if (!deps.rail?.collectionStatus) return 0;
+    const since = new Date(Date.now() - 24 * 60 * 60_000).toISOString();
+    const waiting = await db.listWaitingCollections({ userId, kinds: ['deposit'], since, limit: 5 });
+    const answers = await Promise.all(waiting.map((m) => checkCollection(m, collectionGap(m))));
+    return answers.filter(Boolean).length;
+  }
+
+  /** The daily pass over every waiting top-up, checkout and gift, oldest first. */
+  async function checkWaitingCollections(limit = 60): Promise<number> {
+    if (!deps.rail?.collectionStatus) return 0;
+    const since = new Date(Date.now() - 14 * 24 * 60 * 60_000).toISOString();
+    const waiting = await db.listWaitingCollections({ since, limit });
+    let settled = 0;
+    for (let i = 0; i < waiting.length; i += 6) {
+      const answers = await Promise.all(waiting.slice(i, i + 6).map((m) => checkCollection(m)));
+      settled += answers.filter(Boolean).length;
+    }
+    return settled;
+  }
+
   return {
     available: () => Boolean(deps.rail),
     live: () => Boolean(deps.rail?.live),
@@ -813,6 +871,9 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     sweepUnsentPayouts,
     checkWaitingPayouts,
     refreshPayoutsFor,
+    checkCollection: (m: StoredRailMovement) => checkCollection(m, collectionGap(m)),
+    refreshDepositsFor,
+    checkWaitingCollections,
     idempotencyKeyFrom: (raw: unknown) => {
       const key = String(raw ?? '').trim();
       if (key.length < 8 || key.length > 128) {

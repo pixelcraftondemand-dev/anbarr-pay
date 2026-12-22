@@ -34,6 +34,7 @@ import { loadIndexTemplate, renderFundraiserHtml } from './server/fundraiserShar
 import { decideIdCheck, getIdCheck, readIdCheckDetails, saveIdCheck, toSubmissionSummary } from './server/idChecks.ts';
 import { createGuard, looksHostile, type Observed, type Queryable } from './server/guard.ts';
 import { deleteAccount, findDeletionBlockers } from './server/accountDeletion.ts';
+import { isAllowedPasskeyOrigin } from './server/passkeyOrigin.ts';
 import { createIdempotencyMiddleware } from './server/idempotency.ts';
 import {
   KYC_TIER_LIMITS,
@@ -80,6 +81,12 @@ const HOST = '0.0.0.0';
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7;
 const SCA_TTL_MS = 120 * 1000;
 const RESERVE_BPS = 1500; // 15% of settled gateway checkouts held for refunds; see server/refundHold.ts
+
+// What people read when a fingerprint does not work. The exact cause stays in the server's own records.
+const FINGERPRINT_TOO_SLOW = 'That took too long. Try your fingerprint again, or use your PIN.';
+const FINGERPRINT_NOT_CONFIRMED = 'We could not confirm your fingerprint. Use your PIN instead.';
+const FINGERPRINT_NOT_ON = 'Fingerprint is not turned on for this phone. Use your PIN instead.';
+const FINGERPRINT_NOT_SAVED = 'We could not turn on fingerprint for this phone. Please try again.';
 
 const PIN_LOCKOUT_STEPS_MS = [30 * 1000, 5 * 60 * 1000, 30 * 60 * 1000] as const;
 const MAX_PIN_ATTEMPTS_PER_ROUND = 5;
@@ -189,17 +196,6 @@ function resolveRpContext(req: Request): { rpId: string } {
     .trim();
   const rpId = rawHost.split(':')[0].toLowerCase();
   return { rpId };
-}
-
-function isAllowedWebAuthnOrigin(origin: string, rpId: string): boolean {
-  try {
-    const parsed = new URL(origin);
-    if (parsed.hostname.toLowerCase() !== rpId) return false;
-    if (parsed.protocol === 'https:') return true;
-    return parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
-  } catch {
-    return false;
-  }
 }
 
 function verifyWebAuthnAssertionSignature(
@@ -483,14 +479,31 @@ export async function createServerApp(options: AppServerOptions = {}) {
     next();
   });
 
-  const globalApiLimiter = createRateLimiter({
+  // Phones on one mobile network often share a single internet address. So each signed-in phone
+  // gets its own allowance, under a larger one for the address it comes from.
+  const perPhone = (req: Request) => {
+    const token = String(req.headers.authorization || '').replace(/^Bearer /, '').trim();
+    return token ? hashSha256(token).slice(0, 16) : undefined;
+  };
+  const perAccount = (req: Request) => {
+    const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
+    return identifier ? hashSha256(identifier).slice(0, 16) : undefined;
+  };
+  app.use('/api', createRateLimiter({
+    windowMs: 60 * 1000,
+    max: 1500,
+    bucket: 'api:address',
+    skip: (req) => req.path === '/health',
+    message: 'Too many API requests. Please slow down and try again shortly.',
+  }));
+  app.use('/api', createRateLimiter({
     windowMs: 60 * 1000,
     max: 300,
     bucket: 'api:global',
+    keySuffix: perPhone,
     skip: (req) => req.path === '/health',
     message: 'Too many API requests. Please slow down and try again shortly.',
-  });
-  app.use('/api', globalApiLimiter);
+  }));
 
   const registerLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
@@ -514,30 +527,42 @@ export async function createServerApp(options: AppServerOptions = {}) {
     windowMs: 15 * 60 * 1000,
     max: 20,
     bucket: 'auth:login-pin',
+    keySuffix: perAccount,
+    message: 'Too many PIN sign-in attempts. Wait a few minutes and try again.',
+  });
+  // One address trying PINs across many accounts.
+  const pinLoginAddressLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 300,
+    bucket: 'auth:login-pin-address',
     message: 'Too many PIN sign-in attempts. Wait a few minutes and try again.',
   });
   const pinVerifyLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 25,
     bucket: 'auth:pin-verify',
+    keySuffix: perPhone,
     message: 'Too many PIN verification attempts. Wait a few minutes and try again.',
   });
   const scaLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 30,
     bucket: 'auth:sca',
+    keySuffix: perPhone,
     message: 'Too many security verification attempts. Wait a few minutes and try again.',
   });
   const biometricAuthLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 25,
     bucket: 'auth:biometric-login',
+    keySuffix: perAccount,
     message: 'Too many biometric sign-in attempts. Try your PIN or wait a few minutes.',
   });
   const biometricEnrollLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 25,
     bucket: 'auth:biometric-enroll',
+    keySuffix: perPhone,
     message: 'Too many biometric enrollment attempts. Wait a few minutes and try again.',
   });
   const otpRequestLimiter = createRateLimiter({
@@ -575,6 +600,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     windowMs: 5 * 60 * 1000,
     max: 60,
     bucket: 'api:directory',
+    keySuffix: perPhone,
     message: 'Too many directory searches. Slow down and try again.',
   });
   const gatewaySessionCreateLimiter = createRateLimiter({
@@ -587,6 +613,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     windowMs: 5 * 60 * 1000,
     max: 40,
     bucket: 'wallet:sensitive',
+    keySuffix: perPhone,
     message: 'Too many high-risk wallet requests. Please wait a moment.',
   });
   const inboundWebhookLimiter = createRateLimiter({
@@ -800,7 +827,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
   }
 
   async function buildSnapshot(user: StoredUser) {
-    const freshUser = (await db.getUserById(user.id)) ?? user;
+    // The pulse is read before the rest: if something changes meanwhile, the app's next look differs and it loads again.
+    const [found, pulse] = await Promise.all([db.getUserById(user.id), db.getWalletPulse(user.id)]);
+    const freshUser = found ?? user;
     const [
       publicUser,
       txPage,
@@ -809,6 +838,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
       cardsList,
       recipientsList,
       metersList,
+      refundHold,
+      kycSubmission,
     ] = await Promise.all([
       toPublicProfile(freshUser),
       db.getUserTransactions(freshUser.id, { limit: 15, offset: 0 }),
@@ -817,11 +848,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
       db.getUserCards(freshUser.id),
       db.getUserRecipients(freshUser.id),
       db.getUserMeters(freshUser.id),
+      refundHoldSummary(db, freshUser),
+      idCheckSummary(freshUser.id),
     ]);
     return {
+      version: pulse?.version ?? '',
       user: publicUser,
-      refundHold: await refundHoldSummary(db, freshUser),
-      kycSubmission: await idCheckSummary(freshUser.id),
+      refundHold,
+      kycSubmission,
       // The app reads this on several screens; it stays empty until linked banks are built.
       linkedBankAccounts: [],
       transactions: txPage.transactions,
@@ -881,17 +915,20 @@ export async function createServerApp(options: AppServerOptions = {}) {
       };
     }
 
-    if (user.pinLockedUntil && now >= user.pinLockedUntil) {
+    const clearedLock = Boolean(user.pinLockedUntil && now >= user.pinLockedUntil);
+    if (clearedLock) {
       user.pinLockedUntil = undefined;
       user.failedPinAttempts = 0;
     }
 
     if (verifyPassword(pin, user.pinSalt, user.pinHash)) {
+      const hadFailures = user.failedPinAttempts > 0 || user.totalFailedPinAttempts > 0 || user.pinLockoutTier > 0 || clearedLock;
       user.failedPinAttempts = 0;
       user.totalFailedPinAttempts = 0;
       user.pinLockedUntil = undefined;
       user.pinLockoutTier = 0;
-      await db.updateUserSecurityState(user);
+      // Most right PINs follow no wrong ones, so there is nothing to clear and nothing to wait for.
+      if (hadFailures) await db.updateUserSecurityState(user);
       return { ok: true };
     }
 
@@ -949,12 +986,16 @@ export async function createServerApp(options: AppServerOptions = {}) {
   ): Promise<{ ok: true } | { ok: false; error: string }> {
     const record = await db.consumeWebAuthnChallenge(payload.challengeId);
     if (!record || record.type !== 'login' || record.userId !== user.id) {
-      return { ok: false, error: 'Biometric challenge expired or mismatched. Try again.' };
+      return { ok: false, error: FINGERPRINT_TOO_SLOW };
     }
     const cred = user.biometricCredentials.find((c) => c.id === payload.credentialId);
     if (!cred) {
-      return { ok: false, error: 'Biometric credential not linked to your wallet.' };
+      return { ok: false, error: FINGERPRINT_NOT_ON };
     }
+    const refuse = (cause: string) => {
+      console.warn(`[fingerprint] refused for ${user.id}: ${cause}`);
+      return { ok: false as const, error: FINGERPRINT_NOT_CONFIRMED };
+    };
     try {
       const clientData = JSON.parse(
         Buffer.from(payload.clientDataJSON, 'base64url').toString('utf8'),
@@ -963,25 +1004,25 @@ export async function createServerApp(options: AppServerOptions = {}) {
         clientData.type !== 'webauthn.get' ||
         clientData.challenge !== record.challenge ||
         !clientData.origin ||
-        !isAllowedWebAuthnOrigin(clientData.origin, record.rpId)
+        !isAllowedPasskeyOrigin(clientData.origin, record.rpId)
       ) {
-        return { ok: false, error: 'Biometric origin or challenge mismatch.' };
+        return refuse('origin or challenge mismatch');
       }
 
       const authData = Buffer.from(payload.authenticatorData, 'base64url');
       if (authData.length < 37) {
-        return { ok: false, error: 'Invalid authenticator assertion.' };
+        return refuse('short answer');
       }
       const expectedRpHash = crypto.createHash('sha256').update(record.rpId).digest();
       if (!crypto.timingSafeEqual(authData.subarray(0, 32), expectedRpHash)) {
-        return { ok: false, error: 'Biometric RP ID hash mismatch.' };
+        return refuse('site mismatch');
       }
       if ((authData[32] & 0x01) === 0 || (authData[32] & 0x04) === 0) {
-        return { ok: false, error: 'Biometric user verification (UP+UV) is required.' };
+        return refuse('finger was not checked');
       }
       const nextCounter = authData.readUInt32BE(33);
       if (cred.counter > 0 && nextCounter > 0 && nextCounter <= cred.counter) {
-        return { ok: false, error: 'We could not confirm your fingerprint. Use your PIN instead.' };
+        return { ok: false, error: FINGERPRINT_NOT_CONFIRMED };
       }
 
       const validSig = verifyWebAuthnAssertionSignature(
@@ -991,14 +1032,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
         payload.signature,
       );
       if (!validSig) {
-        return { ok: false, error: 'We could not confirm your fingerprint. Use your PIN instead.' };
+        return { ok: false, error: FINGERPRINT_NOT_CONFIRMED };
       }
 
       cred.counter = nextCounter;
       await db.updateUserSecurityState(user);
       return { ok: true };
     } catch {
-      return { ok: false, error: 'Unable to parse biometric assertion.' };
+      return refuse('unreadable answer');
     }
   }
 
@@ -1010,7 +1051,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     expectedAmountMinor: number,
   ): Promise<{ ok: true; method: 'pin' | 'biometric' } | { ok: false; error: string }> {
     if (!rawToken) {
-      return { ok: false, error: 'Strong Customer Authentication (PIN or fingerprint) is required.' };
+      return { ok: false, error: 'Confirm with your PIN or fingerprint first.' };
     }
     const rec = await db.consumeScaAuthorization(rawToken);
     if (
@@ -1027,7 +1068,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         'blocked',
         `Rejected ${expectedAction} (${expectedTarget}): invalid or mismatched SCA token`,
       );
-      return { ok: false, error: 'Security verification expired or did not match this action. Please re-verify.' };
+      return { ok: false, error: 'That confirmation has expired. Enter your PIN again.' };
     }
     return { ok: true, method: rec.method };
   }
@@ -2009,7 +2050,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     });
   }));
 
-  app.post('/api/auth/login-pin', pinLoginLimiter, asyncHandler(async (req, res) => {
+  app.post('/api/auth/login-pin', pinLoginAddressLimiter, pinLoginLimiter, asyncHandler(async (req, res) => {
     const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
     const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
     if (!identifier || !isValidPin(pin)) {
@@ -2029,9 +2070,12 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
 
-    await recordSecurityEvent(user.id, 'login_success', 'pin', 'success', 'Signed in via PIN');
-    const token = await createSession(user.id);
-    res.json({ token, snapshot: await buildSnapshot(user) });
+    const [token, snapshot] = await Promise.all([
+      createSession(user.id),
+      buildSnapshot(user),
+      recordSecurityEvent(user.id, 'login_success', 'pin', 'success', 'Signed in via PIN'),
+    ]);
+    res.json({ token, snapshot });
   }));
 
   app.post('/api/auth/pin', pinVerifyLimiter, requireAuth, asyncHandler(async (req, res) => {
@@ -2104,8 +2148,11 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.status(check.status).json({ error: check.error });
       return;
     }
-    await recordSecurityEvent(user.id, 'login_success', 'pin', 'success', 'Wallet unlocked with PIN');
-    res.json({ ok: true, snapshot: await buildSnapshot(user) });
+    const [snapshot] = await Promise.all([
+      buildSnapshot(user),
+      recordSecurityEvent(user.id, 'login_success', 'pin', 'success', 'Wallet unlocked with PIN'),
+    ]);
+    res.json({ ok: true, snapshot });
   }));
 
   app.post('/api/auth/pin-reset/request-otp', otpRequestLimiter, asyncHandler(async (req, res) => {
@@ -2259,7 +2306,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
     if (enabled && IS_PROD) {
       res.status(403).json({
-        error: 'Preview biometric simulator is disabled in production. Enroll a WebAuthn passkey on a top-level HTTPS origin.',
+        error: FINGERPRINT_NOT_SAVED,
       });
       return;
     }
@@ -2321,7 +2368,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
           userVerification: 'required',
           residentKey: 'preferred',
         },
-        excludeCredentials: user.biometricCredentials.map((c) => ({ id: c.id, type: 'public-key' })),
+        excludeCredentials: user.biometricCredentials.map((c) => ({ id: c.id, type: 'public-key', transports: ['internal'] })),
       },
     });
   }));
@@ -2338,7 +2385,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
     const record = await db.consumeWebAuthnChallenge(challengeId);
     if (!record || record.type !== 'register' || record.userId !== user.id) {
-      res.status(400).json({ error: 'Biometric enrollment challenge expired. Try again.' });
+      res.status(400).json({ error: FINGERPRINT_TOO_SLOW });
       return;
     }
 
@@ -2352,24 +2399,25 @@ export async function createServerApp(options: AppServerOptions = {}) {
         clientData.type !== 'webauthn.create' ||
         clientData.challenge !== record.challenge ||
         !clientData.origin ||
-        !isAllowedWebAuthnOrigin(clientData.origin, record.rpId)
+        !isAllowedPasskeyOrigin(clientData.origin, record.rpId)
       ) {
-        res.status(400).json({ error: 'Invalid WebAuthn origin or challenge.' });
+        console.warn(`[fingerprint] not saved for ${user.id}: origin ${String(clientData.origin).slice(0, 80)}`);
+        res.status(400).json({ error: FINGERPRINT_NOT_SAVED });
         return;
       }
 
       const authData = Buffer.from(authenticatorData, 'base64url');
       if (authData.length < 37) {
-        res.status(400).json({ error: 'Malformed authenticator payload.' });
+        res.status(400).json({ error: FINGERPRINT_NOT_SAVED });
         return;
       }
       const expectedRpHash = crypto.createHash('sha256').update(record.rpId).digest();
       if (!crypto.timingSafeEqual(authData.subarray(0, 32), expectedRpHash)) {
-        res.status(400).json({ error: 'RP ID verification failed.' });
+        res.status(400).json({ error: FINGERPRINT_NOT_SAVED });
         return;
       }
       if ((authData[32] & 0x01) === 0 || (authData[32] & 0x04) === 0) {
-        res.status(400).json({ error: 'Device user verification (UP+UV) is required for ISO compliance.' });
+        res.status(400).json({ error: 'Your phone did not check your fingerprint. Please try again.' });
         return;
       }
       crypto.createPublicKey({
@@ -2391,10 +2439,10 @@ export async function createServerApp(options: AppServerOptions = {}) {
       }
       user.biometricPreviewEnabled = true;
       await db.updateUserSecurityState(user);
-      await recordSecurityEvent(user.id, 'biometric_enrolled', 'biometric', 'success', `Enrolled ${deviceLabel} passkey`);
+      await recordSecurityEvent(user.id, 'biometric_enrolled', 'biometric', 'success', `Fingerprint turned on for ${deviceLabel}`);
       res.json({ snapshot: await buildSnapshot(user) });
     } catch {
-      res.status(400).json({ error: 'Failed to verify device biometric credential.' });
+      res.status(400).json({ error: FINGERPRINT_NOT_SAVED });
     }
   }));
 
@@ -2403,7 +2451,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const user = identifier ? await db.getUserByEmailOrHandle(identifier) : null;
 
     if (!user || user.biometricCredentials.length === 0) {
-      res.status(404).json({ error: 'No biometric passkey enrolled for this account on this device.' });
+      res.status(404).json({ error: FINGERPRINT_NOT_ON });
       return;
     }
 
@@ -2427,7 +2475,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
         rpId,
         timeout: 60000,
         userVerification: 'required',
-        allowCredentials: user.biometricCredentials.map((c) => ({ id: c.id, type: 'public-key' })),
+        // "internal": the fingerprint is on this phone, so never offer to use another device or a USB key.
+        allowCredentials: user.biometricCredentials.map((c) => ({ id: c.id, type: 'public-key', transports: ['internal'] })),
       },
     });
   }));
@@ -2441,14 +2490,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
     const record = await db.consumeWebAuthnChallenge(challengeId);
     if (!record || record.type !== 'login' || !record.userId) {
-      res.status(400).json({ error: 'Biometric sign-in challenge expired. Try again.' });
+      res.status(400).json({ error: FINGERPRINT_TOO_SLOW });
       return;
     }
 
     const user = await db.getUserById(record.userId);
     const cred = user?.biometricCredentials.find((c) => c.id === credentialId);
     if (!user || !cred) {
-      res.status(401).json({ error: 'Biometric credential not recognized.' });
+      res.status(401).json({ error: FINGERPRINT_NOT_ON });
       return;
     }
 
@@ -2462,31 +2511,32 @@ export async function createServerApp(options: AppServerOptions = {}) {
         clientData.type !== 'webauthn.get' ||
         clientData.challenge !== record.challenge ||
         !clientData.origin ||
-        !isAllowedWebAuthnOrigin(clientData.origin, record.rpId)
+        !isAllowedPasskeyOrigin(clientData.origin, record.rpId)
       ) {
-        res.status(401).json({ error: 'Invalid biometric origin or challenge.' });
+        console.warn(`[fingerprint] sign-in refused for ${user.id}: origin ${String(clientData.origin).slice(0, 80)}`);
+        res.status(401).json({ error: FINGERPRINT_NOT_CONFIRMED });
         return;
       }
 
       const authData = Buffer.from(authenticatorData, 'base64url');
       if (authData.length < 37) {
-        res.status(401).json({ error: 'Malformed authenticator assertion.' });
+        res.status(401).json({ error: FINGERPRINT_NOT_CONFIRMED });
         return;
       }
       const expectedRpHash = crypto.createHash('sha256').update(record.rpId).digest();
       if (!crypto.timingSafeEqual(authData.subarray(0, 32), expectedRpHash)) {
-        res.status(401).json({ error: 'RP ID verification failed.' });
+        res.status(401).json({ error: FINGERPRINT_NOT_CONFIRMED });
         return;
       }
       if ((authData[32] & 0x01) === 0 || (authData[32] & 0x04) === 0) {
-        res.status(401).json({ error: 'User verification (UP+UV) required.' });
+        res.status(401).json({ error: FINGERPRINT_NOT_CONFIRMED });
         return;
       }
 
       const nextCounter = authData.readUInt32BE(33);
       if (cred.counter > 0 && nextCounter > 0 && nextCounter <= cred.counter) {
         await recordSecurityEvent(user.id, 'login_failed', 'biometric', 'blocked', 'Biometric assertion replay counter rejected');
-        res.status(401).json({ error: 'We could not confirm your fingerprint. Use your PIN instead.' });
+        res.status(401).json({ error: FINGERPRINT_NOT_CONFIRMED });
         return;
       }
 
@@ -2498,7 +2548,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       );
       if (!validSig) {
         await recordSecurityEvent(user.id, 'login_failed', 'biometric', 'failure', 'Biometric signature verification failed');
-        res.status(401).json({ error: 'We could not confirm your fingerprint. Use your PIN instead.' });
+        res.status(401).json({ error: FINGERPRINT_NOT_CONFIRMED });
         return;
       }
 
@@ -2507,13 +2557,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
       user.totalFailedPinAttempts = 0;
       user.pinLockedUntil = undefined;
       user.pinLockoutTier = 0;
-      await db.updateUserSecurityState(user);
-      await recordSecurityEvent(user.id, 'biometric_verified', 'biometric', 'success', `Signed in via ${cred.deviceLabel}`);
-
-      const token = await createSession(user.id);
+      const [token] = await Promise.all([
+        createSession(user.id),
+        db.updateUserSecurityState(user),
+        recordSecurityEvent(user.id, 'biometric_verified', 'biometric', 'success', `Signed in via ${cred.deviceLabel}`),
+      ]);
       res.json({ token, snapshot: await buildSnapshot(user) });
     } catch {
-      res.status(401).json({ error: 'Biometric authentication failed.' });
+      res.status(401).json({ error: FINGERPRINT_NOT_CONFIRMED });
     }
   }));
 
@@ -2523,14 +2574,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const before = user.biometricCredentials.length;
     user.biometricCredentials = user.biometricCredentials.filter((c) => c.id !== credId);
     if (user.biometricCredentials.length === before) {
-      res.status(404).json({ error: 'Biometric device not found.' });
+      res.status(404).json({ error: 'That phone is not on your list any more.' });
       return;
     }
     if (user.biometricCredentials.length === 0) {
       user.biometricPreviewEnabled = false;
     }
     await db.updateUserSecurityState(user);
-    await recordSecurityEvent(user.id, 'biometric_removed', 'biometric', 'success', 'Removed enrolled passkey');
+    await recordSecurityEvent(user.id, 'biometric_removed', 'biometric', 'success', 'Fingerprint turned off for a phone');
     res.json({ snapshot: await buildSnapshot(user) });
   }));
 
@@ -2559,6 +2610,32 @@ export async function createServerApp(options: AppServerOptions = {}) {
       user = (await db.getUserById(user.id)) ?? user;
     }
     res.json(await buildSnapshot(user));
+  }));
+
+  /**
+   * The open app asks this every few seconds, so money shows up without anybody refreshing. It is
+   * small on purpose: the whole wallet is only loaded again when `version` has changed. While a
+   * top-up waits, it also asks the network about it, without holding the answer up for long.
+   */
+  app.get('/api/me/pulse', requireAuth, asyncHandler(async (_req, res) => {
+    const user = res.locals.user as StoredUser;
+    let [pulse, approvals] = await Promise.all([
+      db.getWalletPulse(user.id),
+      db.listApprovalRequests(user.id, new Date().toISOString()),
+    ]);
+    if (pulse && pulse.waitingTopUps > 0) {
+      const settled = await Promise.race([
+        mobileMoney.refreshDepositsFor(user.id),
+        new Promise<number>((resolve) => setTimeout(() => resolve(0), 2500).unref()),
+      ]);
+      if (settled > 0) pulse = await db.getWalletPulse(user.id);
+    }
+    if (!pulse) {
+      res.status(401).json({ error: 'Authentication required. Please sign in.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ...pulse, approvals: approvals.map(toShopApproval) });
   }));
 
   /** What still has to be finished before this account can be deleted. */
@@ -2751,8 +2828,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.status(404).json({ error: 'Not found.' });
       return;
     }
-    if (m.kind === 'withdrawal' && m.status === 'processing' && (await mobileMoney.checkWaitingPayouts(m)) > 0) {
-      m = (await db.getRailMovement(id))!;
+    if (m.status === 'processing') {
+      const settled = m.kind === 'deposit' ? await mobileMoney.checkCollection(m) : (await mobileMoney.checkWaitingPayouts(m)) > 0;
+      if (settled) m = (await db.getRailMovement(id))!;
     }
     res.json({ movement: publicMovement(m) });
   }));
@@ -2835,6 +2913,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
   };
   app.all('/api/internal/rail-sweep', requireCronSecret, asyncHandler(async (_req, res) => {
     const settled = await mobileMoney.checkWaitingPayouts();
+    const received = await mobileMoney.checkWaitingCollections();
     const resent = await mobileMoney.sweepUnsentPayouts();
     const refundHolds = await payOutRefundHolds(db, {
       newId,
@@ -2850,7 +2929,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       ),
     );
     await guard?.sweep().catch((err) => console.error('[guard] daily check failed:', err));
-    res.json({ resent, settled, refundHolds, webhooks: webhooks.length });
+    res.json({ resent, settled, received, refundHolds, webhooks: webhooks.length });
   }));
   // Operator check of the Monime connection. Never returns the token, Space id or secret.
   app.get('/api/internal/rail-status', requireCronSecret, asyncHandler(async (_req, res) => {

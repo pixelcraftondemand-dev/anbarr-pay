@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { Pool } from 'pg';
 
 /**
@@ -119,14 +120,44 @@ export const MOBILE_MONEY_SCHEMA = [
    )`,
   `CREATE INDEX IF NOT EXISTS idx_closed_accounts_handle ON closed_accounts (handle)`,
   `ALTER TABLE closed_accounts ENABLE ROW LEVEL SECURITY`,
+  // The open app asks every few seconds whether anything changed (AnbarrDatabase.getWalletPulse).
+  `CREATE INDEX IF NOT EXISTS idx_rail_movement_user ON rail_movements (user_id, updated_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_orders_buyer ON orders (buyer_id, updated_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_orders_seller ON orders (seller_id, updated_at)`,
 ];
+
+/**
+ * The app starts often (a serverless host starts a fresh copy whenever it has been quiet), and the
+ * first customer of each start waits for it. So once this exact list has been applied, a start
+ * asks one question instead of running every statement again.
+ */
+const SCHEMA_MARK = crypto.createHash('sha256').update(MOBILE_MONEY_SCHEMA.join('\n')).digest('hex').slice(0, 32);
+
+async function alreadyApplied(pool: Pool): Promise<boolean> {
+  try {
+    const { rows } = await pool.query(`SELECT mark FROM schema_marks WHERE name = 'app'`);
+    return rows[0]?.mark === SCHEMA_MARK;
+  } catch {
+    return false; // the first start: there is no mark yet
+  }
+}
 
 /** Applies {@link MOBILE_MONEY_SCHEMA}. Logs and continues if the database user may not alter tables. */
 export async function ensureMobileMoneySchema(pool: Pool): Promise<boolean> {
   try {
+    if (await alreadyApplied(pool)) return true;
     for (const statement of MOBILE_MONEY_SCHEMA) {
       await pool.query(statement);
     }
+    await pool.query(
+      `CREATE TABLE IF NOT EXISTS schema_marks (name TEXT PRIMARY KEY, mark TEXT NOT NULL, applied_at TEXT NOT NULL)`,
+    );
+    await pool.query(`ALTER TABLE schema_marks ENABLE ROW LEVEL SECURITY`);
+    await pool.query(
+      `INSERT INTO schema_marks (name, mark, applied_at) VALUES ('app', $1, $2)
+       ON CONFLICT (name) DO UPDATE SET mark = excluded.mark, applied_at = excluded.applied_at`,
+      [SCHEMA_MARK, new Date().toISOString()],
+    );
     return true;
   } catch (err) {
     console.error(

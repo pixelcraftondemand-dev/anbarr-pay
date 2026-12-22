@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import test from 'node:test';
 import { createServerApp } from '../server';
+import { androidOriginFor, isAllowedPasskeyOrigin } from '../server/passkeyOrigin';
 import { MemoryAnbarrDatabase } from './helpers/memoryStore';
 
 // Plays the phone's fingerprint sensor: a real P-256 key, signing exactly what a browser's
@@ -120,6 +122,71 @@ test('fingerprint unlock: register this phone, then sign in with it; replays and
     const removed = (await res.json()) as Record<string, any>;
     assert.equal(removed.snapshot.user.biometricsEnabled, false);
     assert.equal((await call('/api/auth/biometric/login/options', { identifier: 'fatmata@example.com' })).status, 404);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    close();
+  }
+});
+
+test('fingerprint inside our Android app: Android names the app instead of a web address, and only ours counts', async () => {
+  // The certificate the app is signed with, as our website lists it for Android.
+  const links = JSON.parse(fs.readFileSync('public/.well-known/assetlinks.json', 'utf8')) as Array<{ target: { sha256_cert_fingerprints?: string[] } }>;
+  const certificate = links.flatMap((l) => l.target.sha256_cert_fingerprints ?? [])[0];
+  const ours = androidOriginFor(certificate);
+  assert.match(ours, /^android:apk-key-hash:[A-Za-z0-9_-]{43}$/);
+  const someoneElse = androidOriginFor(crypto.randomBytes(32).toString('hex'));
+  assert.equal(isAllowedPasskeyOrigin(ours, 'anbarrpay.com'), true);
+  assert.equal(isAllowedPasskeyOrigin(ours, 'other-site.example'), false);
+  assert.equal(isAllowedPasskeyOrigin(someoneElse, 'anbarrpay.com'), false);
+
+  const { app, close } = await createServerApp({
+    db: new MemoryAnbarrDatabase().asAnbarrDatabase(), isProd: false, attachVite: false, disableWorker: true,
+  });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = server.address() as { port: number };
+  let ip = 60;
+  const call = async (path: string, body: unknown, token?: string) => {
+    const res = await fetch(`http://127.0.0.1:${port}${path}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json', 'X-Forwarded-For': `198.51.100.${ip++}`, 'X-Forwarded-Host': 'anbarrpay.com',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, body: (await res.json()) as Record<string, any> };
+  };
+  try {
+    const reg = await call('/api/auth/register', {
+      name: 'Ibrahim Koroma', handle: 'ibrahim_k', email: 'ibrahim@example.com', phone: '076 555 321', role: 'buyer', password: 'GoodPassword1',
+    });
+    const token = reg.body.token as string;
+    const phone = authenticator('anbarrpay.com');
+    const enrol = async (origin: string) => {
+      const opts = await call('/api/auth/biometric/register/options', {}, token);
+      assert.equal(opts.body.options.rp.id, 'anbarrpay.com');
+      return call('/api/auth/biometric/register/verify', {
+        challengeId: opts.body.challengeId, credentialId: phone.credentialId, publicKeySpki: phone.publicKeySpki,
+        algorithm: -7, deviceLabel: 'Tecno Spark', ...phone.create(opts.body.options.challenge, origin),
+      }, token);
+    };
+    const refused = await enrol(someoneElse);
+    assert.equal(refused.status, 400);
+    assert.doesNotMatch(refused.body.error, /webauthn|origin|passkey|challenge/i, 'people read plain words');
+    assert.equal((await enrol(ours)).status, 200);
+
+    const signIn = async (origin: string, counter: number) => {
+      const opts = await call('/api/auth/biometric/login/options', { identifier: '@ibrahim_k' });
+      assert.deepEqual(opts.body.options.allowCredentials[0].transports, ['internal']);
+      return call('/api/auth/biometric/login/verify', {
+        challengeId: opts.body.challengeId, credentialId: phone.credentialId, ...phone.get(opts.body.options.challenge, origin, counter),
+      });
+    };
+    assert.equal((await signIn(someoneElse, 1)).status, 401);
+    const unlocked = await signIn(ours, 2);
+    assert.equal(unlocked.status, 200, JSON.stringify(unlocked.body));
+    assert.equal(unlocked.body.snapshot.user.handle, '@ibrahim_k');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     close();

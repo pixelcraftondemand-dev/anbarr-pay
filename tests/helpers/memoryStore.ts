@@ -24,7 +24,7 @@ import type {
   StoredWebhookEndpoint,
   WebAuthnChallengeRecord,
 } from '../../server/db';
-import { emptyAccountShell, isClosedAccount, type ClosedAccount } from '../../server/db';
+import { emptyAccountShell, isClosedAccount, toMinor, walletPulse, type ClosedAccount, type WalletPulse } from '../../server/db';
 import { hashSha256 } from '../../server/security';
 
 interface MemorySession {
@@ -211,6 +211,35 @@ export class MemoryAnbarrDatabase {
       .filter((m) => (!userId || m.userId === userId) && (m.kind === 'withdrawal' || m.kind === 'refund_payout') && m.status === 'processing' && m.providerRef)
       .slice(0, limit)
       .map((m) => clone(m));
+  }
+
+  public async listWaitingCollections(opts: { since: string; limit: number; userId?: string; kinds?: RailMovementKind[] }): Promise<StoredRailMovement[]> {
+    const kinds = opts.kinds ?? ['deposit', 'checkout_collection', 'fundraiser_donation'];
+    return Array.from(this.railMovements.values())
+      .filter((m) => kinds.includes(m.kind) && m.status === 'processing' && m.providerRef && m.createdAt >= opts.since && (!opts.userId || m.userId === opts.userId))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .slice(0, opts.limit)
+      .map((m) => clone(m));
+  }
+
+  public async getWalletPulse(userId: string): Promise<WalletPulse | null> {
+    const u = this.users.get(userId);
+    if (!u) return null;
+    const payments = Array.from(this.transactions.values()).filter((t) => t.userId === userId);
+    const newest = [...payments].sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+    const latest = (stamps: string[]) => stamps.sort().at(-1);
+    const moves = Array.from(this.railMovements.values()).filter((m) => m.userId === userId);
+    const waiting = await this.listWaitingCollections({ since: new Date(Date.now() - 24 * 60 * 60_000).toISOString(), limit: 50, userId, kinds: ['deposit'] });
+    return walletPulse({
+      balanceMinor: toMinor(u.balance),
+      waitingTopUps: waiting.length,
+      marks: [
+        toMinor(u.reservedBalance), u.kycTier, u.name, newest?.id,
+        payments.filter((t) => t.status === 'pending' || t.status === 'in_escrow').length,
+        latest(Array.from(this.orders.values()).filter((o) => o.buyerId === userId || o.sellerId === userId).map((o) => o.updatedAt)),
+        latest(moves.map((m) => m.updatedAt)),
+      ],
+    });
   }
 
   public async claimRailWebhookEvent(provider: string, eventId: string): Promise<boolean> {

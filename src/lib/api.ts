@@ -47,6 +47,25 @@ export function getAuthToken(): string | null {
   return authToken;
 }
 
+/** Everything the PIN or fingerprint can agree to. Each confirmation is good for that one thing. */
+export type ScaAction = 'transfer' | 'withdraw' | 'card_reveal' | 'key_manage';
+
+/** Anbarr Pay answered, and the answer was no. `code` says which kind of no it was. */
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: string) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
+/** No answer at all: no internet, or it dropped on the way. */
+export class NoConnectionError extends Error {
+  constructor() {
+    super('We could not reach Anbarr Pay. Check your internet and try again.');
+    this.name = 'NoConnectionError';
+  }
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   if (init.body && !headers.has('Content-Type')) {
@@ -56,10 +75,16 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers.set('Authorization', `Bearer ${authToken}`);
   }
 
-  const res = await fetch(path, { ...init, headers });
-  const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
+  let res: Response;
+  try {
+    res = await fetch(path, { ...init, headers });
+  } catch {
+    throw new NoConnectionError();
+  }
+  const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string } & T;
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    const fallback = res.status >= 500 ? 'Anbarr Pay is not answering right now. Please try again in a moment.' : 'That did not work. Please try again.';
+    throw new ApiError(data.error || fallback, res.status, data.code);
   }
   return data;
 }
@@ -160,16 +185,6 @@ export const api = {
     });
   },
 
-  getUnlockProfile(identifier: string) {
-    return request<{
-      found: boolean;
-      profile?: {
-        handle: string;
-        biometricsEnabled: boolean;
-      };
-    }>(`/api/auth/unlock-profile?identifier=${encodeURIComponent(identifier)}`);
-  },
-
   loginWithPin(payload: { identifier: string; pin: string }) {
     return request<{ token: string; snapshot: WorkspaceSnapshot }>('/api/auth/login-pin', {
       method: 'POST',
@@ -209,13 +224,6 @@ export const api = {
     });
   },
 
-  setPreviewBiometricEnabled(payload: { enabled: boolean; pin?: string; deviceLabel?: string }) {
-    return request<{ snapshot: WorkspaceSnapshot }>('/api/auth/biometric/preview', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-  },
-
   biometricRegisterOptions() {
     return request<{
       challengeId: string;
@@ -226,7 +234,7 @@ export const api = {
         pubKeyCredParams: Array<{ type: 'public-key'; alg: number }>;
         timeout: number;
         authenticatorSelection: AuthenticatorSelectionCriteria;
-        excludeCredentials: Array<{ id: string; type: 'public-key' }>;
+        excludeCredentials: Array<{ id: string; type: 'public-key'; transports?: AuthenticatorTransport[] }>;
       };
     }>('/api/auth/biometric/register/options', { method: 'POST' });
   },
@@ -254,7 +262,7 @@ export const api = {
         rpId: string;
         timeout: number;
         userVerification: UserVerificationRequirement;
-        allowCredentials: Array<{ id: string; type: 'public-key' }>;
+        allowCredentials: Array<{ id: string; type: 'public-key'; transports?: AuthenticatorTransport[] }>;
       };
     }>('/api/auth/biometric/login/options', {
       method: 'POST',
@@ -300,6 +308,16 @@ export const api = {
 
   me() {
     return request<WorkspaceSnapshot>('/api/me');
+  },
+
+  /** The small question the open app asks every few seconds: has anything changed? */
+  pulse() {
+    return request<{ version: string; balance: number; waitingTopUps: number; approvals: ShopApproval[] }>('/api/me/pulse');
+  },
+
+  /** Wakes the server while the PIN is still being typed. The answer does not matter. */
+  wake() {
+    void fetch('/api/health').catch(() => {});
   },
 
   getKycStatus() {
@@ -391,7 +409,7 @@ export const api = {
   },
 
   authorizeScaAction(payload: {
-    action: 'transfer' | 'withdraw' | 'card_reveal' | 'key_manage';
+    action: ScaAction;
     target?: string;
     amount?: number;
     method: 'pin' | 'biometric';
@@ -970,10 +988,6 @@ export const api = {
       `/api/gateway/sessions/${encodeURIComponent(sessionId)}/request-approval`,
       { method: 'POST', body: JSON.stringify({ phone }) },
     );
-  },
-
-  listShopApprovals() {
-    return request<{ requests: ShopApproval[] }>('/api/shop-approvals');
   },
 
   declineShopApproval(sessionId: string) {

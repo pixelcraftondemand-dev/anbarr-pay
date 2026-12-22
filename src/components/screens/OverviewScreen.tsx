@@ -16,8 +16,8 @@ import {
   formatSLE,
   txTypeLabel,
 } from '../../lib/api';
-import { registerBiometricCredential } from '../../lib/biometrics';
-import { isPlatformBiometricsSupported } from '../../lib/webauthn';
+import { forgetFingerprint, savedFingerprint } from '../../lib/deviceFingerprint';
+import { FingerprintError, phoneHasFingerprint, turnOnFingerprint } from '../../lib/webauthn';
 import {
   LedgerTransaction,
   ScreenId,
@@ -156,7 +156,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
   };
 
   useEffect(() => {
-    isPlatformBiometricsSupported().then(setBiometricsSupported);
+    void phoneHasFingerprint().then(setBiometricsSupported);
   }, []);
 
   useEffect(() => {
@@ -269,19 +269,16 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
     setModalType(type);
   };
 
+  // Fingerprint is turned on phone by phone: this is the one in the person's hand.
+  const fingerprintHere = snapshot?.user.biometricDevices.find(
+    (d) => d.id === savedFingerprint(snapshot.user.handle),
+  );
+
   const handleToggleFingerprint = async () => {
     if (!snapshot) return;
     setBioError(null);
-    if (snapshot.user.biometricsEnabled) {
-      setEnrollingBio(true);
-      try {
-        const res = await api.setPreviewBiometricEnabled({ enabled: false });
-        onSnapshotUpdate(res.snapshot, 'Fingerprint unlock disabled');
-      } catch (err) {
-        setBioError(err instanceof Error ? err.message : 'Unable to disable fingerprint unlock.');
-      } finally {
-        setEnrollingBio(false);
-      }
+    if (fingerprintHere) {
+      await handleRemoveBiometric(fingerprintHere.id);
       return;
     }
 
@@ -302,15 +299,10 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
       pinWindowOpen = false;
       setShowBioPinGate(false);
       setEnrollingBio(true);
-      const reg = await registerBiometricCredential();
-      if (reg.snapshot) {
-        onSnapshotUpdate(reg.snapshot, 'Unlock with fingerprint enabled');
-      } else {
-        const previewRes = await api.setPreviewBiometricEnabled({ enabled: true, pin });
-        onSnapshotUpdate(previewRes.snapshot, 'Unlock with fingerprint enabled (Preview Mode)');
-      }
+      onSnapshotUpdate(await turnOnFingerprint(snapshot.user.handle), 'Fingerprint is on for this phone');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to enable fingerprint unlock.';
+      if (err instanceof FingerprintError && err.problem === 'cancelled') return;
+      const msg = err instanceof Error ? err.message : 'Fingerprint was not turned on. Please try again.';
       if (pinWindowOpen) {
         setBioGatePin('');
         setBioGateError(msg);
@@ -329,9 +321,10 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
     setRemovingBioId(credId);
     try {
       const res = await api.removeBiometric(credId);
-      onSnapshotUpdate(res.snapshot, 'Removed biometric passkey');
+      if (credId === fingerprintHere?.id) forgetFingerprint(snapshot.user.handle);
+      onSnapshotUpdate(res.snapshot, 'Fingerprint turned off');
     } catch (err) {
-      setBioError(err instanceof Error ? err.message : 'Unable to remove passkey.');
+      setBioError(err instanceof Error ? err.message : 'Fingerprint was not turned off. Please try again.');
     } finally {
       setRemovingBioId(null);
     }
@@ -557,7 +550,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
             </button>
           </div>
 
-          {biometricsSupported && user.hasPin && !user.biometricsEnabled && !fingerprintOfferHidden && (
+          {biometricsSupported && user.hasPin && !fingerprintHere && !fingerprintOfferHidden && (
             <section
               aria-labelledby="fingerprint-offer-title"
               className="bg-surface-card border border-border rounded-3xl p-5 flex items-start gap-4"
@@ -945,27 +938,27 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                     <div className="text-sm font-semibold text-ink">Unlock with fingerprint</div>
                     <div className="text-xs text-ink-muted">
                       {!biometricsSupported
-                        ? 'Platform biometrics unavailable on this device'
-                        : user.biometricsEnabled
-                          ? 'Requires PIN verification before turning on'
-                          : 'Enter your PIN to enable fingerprint unlock'}
+                        ? 'This phone has no fingerprint set up'
+                        : fingerprintHere
+                          ? 'On for this phone'
+                          : 'Off for this phone'}
                     </div>
                   </div>
                   {biometricsSupported && (
                     <button
                       type="button"
                       role="switch"
-                      aria-checked={user.biometricsEnabled}
+                      aria-checked={Boolean(fingerprintHere)}
                       aria-label="Unlock with fingerprint"
                       disabled={enrollingBio}
                       onClick={handleToggleFingerprint}
                       className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50 ${
-                        user.biometricsEnabled ? 'bg-primary' : 'bg-border-strong'
+                        fingerprintHere ? 'bg-primary' : 'bg-border-strong'
                       }`}
                     >
                       <span
                         className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
-                          user.biometricsEnabled ? 'translate-x-6' : 'translate-x-1'
+                          fingerprintHere ? 'translate-x-6' : 'translate-x-1'
                         }`}
                       />
                     </button>
@@ -1163,7 +1156,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
           <div className="w-full max-w-md bg-surface-card border border-border rounded-t-3xl sm:rounded-3xl p-6 shadow-2xl space-y-5">
             <div className="flex items-center justify-between pb-3 border-b border-border">
               <h2 className="font-display text-lg font-bold text-ink">
-                Confirm PIN for Fingerprint
+                Turn on fingerprint
               </h2>
               <button
                 type="button"
@@ -1175,24 +1168,14 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
               </button>
             </div>
 
-            {bioGateError && (
-              <div className="p-3 rounded-xl bg-danger-soft text-danger text-xs font-medium">
-                {bioGateError}
-              </div>
-            )}
-
             <PinPad
               value={bioGatePin}
               onChange={setBioGatePin}
               onComplete={handleConfirmBioEnableWithPin}
               length={APP_LOCK_CONFIG.pinLength}
               disabled={savingPin}
-              error={Boolean(bioGateError)}
-              label={
-                savingPin
-                  ? 'Verifying...'
-                  : `Enter your ${APP_LOCK_CONFIG.pinLength}-digit PIN to enable fingerprint unlock`
-              }
+              error={bioGateError}
+              label={savingPin ? 'One moment…' : 'Enter your PIN to turn on fingerprint'}
             />
           </div>
         </div>

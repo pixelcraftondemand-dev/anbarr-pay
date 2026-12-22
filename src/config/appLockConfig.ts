@@ -25,12 +25,9 @@ export const APP_LOCK_CONFIG = {
   inactivityTimeoutMs: 5 * 60 * 1000,
   defaultBackgroundLock: '30s' as BackgroundLockOption,
   biometricAutoPromptDelayMs: 400,
-  maxBiometricAutoFailures: 3,
   pbkdf2Iterations: 120_000,
-  dotScaleDurationMs: 100,
   keyPressFeedbackMs: 80,
   wrongPinShakeMs: 400,
-  unlockFadeOutMs: 220,
   hapticTapMs: 10,
   hapticErrorPattern: [45, 35, 45] as number[],
 } as const;

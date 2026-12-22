@@ -741,7 +741,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
   const requireAuth = asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
     const user = await getSessionUser(req);
     if (!user) {
-      res.status(401).json({ error: 'Authentication required. Please sign in.' });
+      res.status(401).json({ error: 'Authentication required. Please sign in.', code: 'signed_out' });
       return;
     }
     res.locals.user = user;
@@ -890,12 +890,13 @@ export async function createServerApp(options: AppServerOptions = {}) {
     return { ok: true };
   }
 
+  /** `code` tells the app what kind of refusal it is, so only a really wrong PIN counts as one. */
   async function verifyUserPinWithLockout(
     user: StoredUser,
     pin: string,
-  ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+  ): Promise<{ ok: true } | { ok: false; status: number; error: string; code: 'no_pin' | 'wrong_pin' | 'pin_wait' | 'pin_blocked' }> {
     if (!user.pinHash || !user.pinSalt) {
-      return { ok: false, status: 400, error: 'PIN is not set on this account.' };
+      return { ok: false, status: 400, code: 'no_pin', error: 'PIN is not set on this account.' };
     }
 
     const now = Date.now();
@@ -903,6 +904,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return {
         ok: false,
         status: 423,
+        code: 'pin_blocked',
         error: 'Too many failed PIN attempts. Sign in with your email and password to unlock.',
       };
     }
@@ -911,6 +913,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return {
         ok: false,
         status: 423,
+        code: 'pin_wait',
         error: `Too many failed attempts. Try again in ${secs}s.`,
       };
     }
@@ -942,6 +945,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return {
         ok: false,
         status: 423,
+        code: 'pin_blocked',
         error: 'Too many failed PIN attempts. Sign in with your email and password.',
       };
     }
@@ -961,7 +965,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       );
       await db.updateUserSecurityState(user);
       const secs = Math.ceil(lockMs / 1000);
-      return { ok: false, status: 423, error: `Too many failed attempts. Try again in ${secs}s.` };
+      return { ok: false, status: 423, code: 'pin_wait', error: `Too many failed attempts. Try again in ${secs}s.` };
     }
 
     const attemptsLeft = MAX_PIN_ATTEMPTS_PER_ROUND - user.failedPinAttempts;
@@ -970,6 +974,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     return {
       ok: false,
       status: 401,
+      code: 'wrong_pin',
       error: `Incorrect PIN. ${attemptsLeft} ${attemptsLeft === 1 ? 'attempt' : 'attempts'} left.`,
     };
   }
@@ -2060,13 +2065,13 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
     const user = await db.getUserByEmailOrHandle(identifier);
     if (!user) {
-      res.status(401).json({ error: 'Those details do not match an account. Check them and try again.' });
+      res.status(401).json({ error: 'Those details do not match an account. Check them and try again.', code: 'no_account' });
       return;
     }
 
     const check = await verifyUserPinWithLockout(user, pin);
     if (check.ok === false) {
-      res.status(check.status).json({ error: check.error });
+      res.status(check.status).json({ error: check.error, code: check.code });
       return;
     }
 
@@ -2106,7 +2111,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       } else if (!authorized && isValidPin(currentPin)) {
         const check = await verifyUserPinWithLockout(user, currentPin);
         if (check.ok === false) {
-          res.status(check.status).json({ error: check.error });
+          res.status(check.status).json({ error: check.error, code: check.code });
           return;
         }
         authorized = true;
@@ -2145,7 +2150,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
     const check = await verifyUserPinWithLockout(user, pin);
     if (check.ok === false) {
-      res.status(check.status).json({ error: check.error });
+      res.status(check.status).json({ error: check.error, code: check.code });
       return;
     }
     const [snapshot] = await Promise.all([
@@ -2269,7 +2274,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       }
       const check = await verifyUserPinWithLockout(user, pin);
       if (check.ok === false) {
-        res.status(check.status).json({ error: check.error });
+        res.status(check.status).json({ error: check.error, code: check.code });
         return;
       }
     } else {
@@ -2319,7 +2324,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       }
       const check = await verifyUserPinWithLockout(user, pin);
       if (check.ok === false) {
-        res.status(check.status).json({ error: check.error });
+        res.status(check.status).json({ error: check.error, code: check.code });
         return;
       }
       user.biometricPreviewEnabled = true;
@@ -2631,7 +2636,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       if (settled > 0) pulse = await db.getWalletPulse(user.id);
     }
     if (!pulse) {
-      res.status(401).json({ error: 'Authentication required. Please sign in.' });
+      res.status(401).json({ error: 'Authentication required. Please sign in.', code: 'signed_out' });
       return;
     }
     res.setHeader('Cache-Control', 'no-store');
@@ -2655,7 +2660,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
     const check = await verifyUserPinWithLockout(user, pin);
     if (check.ok === false) {
-      res.status(check.status).json({ error: check.error });
+      res.status(check.status).json({ error: check.error, code: check.code });
       return;
     }
 

@@ -491,6 +491,8 @@ export interface FundraiserUpdate {
 }
 
 export interface WorkspaceSnapshot {
+  /** Changes whenever the balance, payments or orders do (see useLiveWallet). */
+  version: string;
   user: UserProfile;
   /** Shops only: the 15% of recent sales kept back for refunds, and when the next part is paid. */
   refundHold?: { amount: number; nextAmount: number; nextPayoutAt: string; days: number } | null;

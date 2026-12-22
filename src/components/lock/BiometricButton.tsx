@@ -24,7 +24,7 @@ export const BiometricButton: React.FC<BiometricButtonProps> = ({
   }, []);
 
   if (!available) {
-    return <div className="w-[72px] h-[72px]" aria-hidden="true" />;
+    return <div className="w-(--key) h-(--key)" aria-hidden="true" />;
   }
 
   const handleClick = () => {
@@ -43,7 +43,7 @@ export const BiometricButton: React.FC<BiometricButtonProps> = ({
       disabled={disabled}
       aria-label="Use fingerprint"
       onClick={handleClick}
-      className={`w-[72px] h-[72px] rounded-full bg-transparent flex items-center justify-center select-none touch-manipulation transition-transform duration-[80ms] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary motion-reduce:transition-none motion-reduce:active:scale-100 ${
+      className={`w-(--key) h-(--key) rounded-full bg-transparent flex items-center justify-center select-none touch-manipulation transition-transform duration-[80ms] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary motion-reduce:transition-none motion-reduce:active:scale-100 ${
         pressed ? 'scale-95 motion-reduce:scale-100' : 'active:scale-95'
       } ${
         active

@@ -1,57 +1,27 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useState } from 'react';
 import { api, formatSLE } from '../lib/api';
 import { ShopApproval, WorkspaceSnapshot } from '../types';
 import { AddMoneyFlow } from './modals/AddMoneyFlow';
 import { SecurityChallengeContext, SecurityChallengeModal } from './SecurityChallengeModal';
 
 interface ShopApprovalSheetProps {
+  /** Shops waiting for an answer, kept fresh by useLiveWallet. */
+  requests: ShopApproval[];
   snapshot: WorkspaceSnapshot;
   onSnapshotUpdate: (snapshot: WorkspaceSnapshot, message?: string) => void;
 }
-
-const CHECK_EVERY_MS = 8000;
 
 /**
  * A shop asked this person to approve a payment ("send to my app" on the checkout page). It pops
  * up here, like a mobile-money prompt: they approve with their PIN or fingerprint, or decline.
  */
-export const ShopApprovalSheet: React.FC<ShopApprovalSheetProps> = ({ snapshot, onSnapshotUpdate }) => {
-  const [requests, setRequests] = useState<ShopApproval[]>([]);
+export const ShopApprovalSheet: React.FC<ShopApprovalSheetProps> = ({ requests, snapshot, onSnapshotUpdate }) => {
   const [hidden, setHidden] = useState<Set<string>>(() => new Set());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [topUpOpen, setTopUpOpen] = useState(false);
   const [challengeOpen, setChallengeOpen] = useState(false);
   const [challengeContext, setChallengeContext] = useState<SecurityChallengeContext | null>(null);
-  const checking = useRef(false);
-
-  const check = useCallback(async () => {
-    if (checking.current || document.visibilityState !== 'visible') return;
-    checking.current = true;
-    try {
-      const res = await api.listShopApprovals();
-      setRequests(res.requests);
-    } catch {
-      // Offline or signed out: try again on the next tick.
-    } finally {
-      checking.current = false;
-    }
-  }, []);
-
-  useEffect(() => {
-    void check();
-    const timer = window.setInterval(() => void check(), CHECK_EVERY_MS);
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') void check();
-    };
-    document.addEventListener('visibilitychange', onVisible);
-    window.addEventListener('focus', onVisible);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisible);
-      window.removeEventListener('focus', onVisible);
-    };
-  }, [check]);
 
   const current = requests.find((r) => !hidden.has(r.sessionId));
   if (!current) return null;
@@ -70,7 +40,6 @@ export const ShopApprovalSheet: React.FC<ShopApprovalSheetProps> = ({ snapshot, 
     try {
       await api.declineShopApproval(current.sessionId);
       hide(current.sessionId);
-      setRequests((prev) => prev.filter((r) => r.sessionId !== current.sessionId));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not decline. Try again.');
     } finally {
@@ -93,7 +62,7 @@ export const ShopApprovalSheet: React.FC<ShopApprovalSheetProps> = ({ snapshot, 
         setBusy(true);
         try {
           const res = await api.payGatewaySession(request.sessionId, scaToken);
-          setRequests((prev) => prev.filter((r) => r.sessionId !== request.sessionId));
+          hide(request.sessionId);
           onSnapshotUpdate(
             res.snapshot,
             `Paid ${formatSLE(request.amount)} to ${request.merchantName}`,

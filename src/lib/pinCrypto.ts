@@ -1,4 +1,5 @@
 import { APP_LOCK_CONFIG, BackgroundLockOption } from '../config/appLockConfig';
+import { forgetFingerprint } from './deviceFingerprint';
 
 export interface StoredPinDigest {
   saltB64: string;
@@ -265,12 +266,22 @@ export function clearRememberedProfile(): void {
   }
 }
 
-/** After an account is deleted, this phone must not offer to unlock it again. */
-export function forgetAccountOnDevice(userId: string): void {
-  clearRememberedProfile();
-  clearLockoutState(userId);
+/** The PIN changed on another phone: this one must ask the server again. */
+export function forgetPin(userId: string): void {
   try {
     localStorage.removeItem(`${PIN_DIGEST_KEY_PREFIX}${userId}`);
+  } catch {
+    // Storage may be unavailable.
+  }
+}
+
+/** After an account is deleted, this phone must not offer to unlock it again. */
+export function forgetAccountOnDevice(userId: string, handle: string): void {
+  clearRememberedProfile();
+  clearLockoutState(userId);
+  forgetPin(userId);
+  forgetFingerprint(handle);
+  try {
     localStorage.removeItem('anbarr_last_identifier');
   } catch {
     // Storage may be unavailable.

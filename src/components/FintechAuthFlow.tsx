@@ -49,14 +49,7 @@ function isPhone(raw: string): boolean {
 }
 
 function friendlyError(err: unknown): string {
-  if (err instanceof TypeError) {
-    return 'We could not reach Anbarr Pay. Check your data or Wi-Fi, then try again.';
-  }
-  const message = err instanceof Error ? err.message : '';
-  if (!message || message.startsWith('Request failed')) {
-    return 'Something went wrong on our side. Please try again in a minute.';
-  }
-  return message;
+  return err instanceof Error && err.message ? err.message : 'Something went wrong on our side. Please try again in a minute.';
 }
 
 const Field: React.FC<{

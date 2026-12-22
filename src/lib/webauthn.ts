@@ -1,5 +1,6 @@
 import { WorkspaceSnapshot } from '../types';
-import { api } from './api';
+import { api, ApiError, NoConnectionError } from './api';
+import { forgetFingerprint, rememberFingerprint, savedFingerprint, withFingerprintWindow } from './deviceFingerprint';
 
 function bufferToBase64Url(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
@@ -22,108 +23,109 @@ function base64UrlToUint8Array(b64u: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
-export async function isPlatformBiometricsSupported(): Promise<boolean> {
-  if (typeof window === 'undefined' || !window.PublicKeyCredential) {
-    return false;
-  }
+/** Whether this phone can check a fingerprint (or face) for a website or our app. */
+export async function phoneHasFingerprint(): Promise<boolean> {
+  if (typeof window === 'undefined' || !window.PublicKeyCredential || !navigator.credentials) return false;
   try {
-    if (typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable === 'function') {
-      return await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
-    }
-    return true;
+    return await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
   } catch {
     return false;
   }
 }
 
-export function detectDeviceLabel(): string {
-  if (typeof navigator === 'undefined') return 'This Device';
-  const ua = navigator.userAgent;
-  if (/iPhone|iPad/i.test(ua)) return 'Face ID / Touch ID';
-  if (/Android/i.test(ua)) return 'Android Fingerprint';
-  if (/Mac/i.test(ua)) return 'Mac Touch ID';
-  if (/Windows/i.test(ua)) return 'Windows Hello';
-  return 'Device Biometrics';
+/** A name people recognise in their list of phones. */
+export function detectDeviceLabel(userAgent = typeof navigator === 'undefined' ? '' : navigator.userAgent): string {
+  if (/iPhone/i.test(userAgent)) return 'iPhone';
+  if (/iPad/i.test(userAgent)) return 'iPad';
+  if (/Android/i.test(userAgent)) {
+    // "…; Android 13; TECNO KI5q Build/…" → "TECNO KI5q". Newer browsers only say "K".
+    const model = /Android[^;)]*;\s*([^;)]+?)(?:\s+Build\/[^;)]*)?[;)]/i.exec(userAgent)?.[1]?.trim();
+    return model && model.length > 1 && !/^(wv|mobile)$/i.test(model) ? model.slice(0, 40) : 'Android phone';
+  }
+  if (/Windows/i.test(userAgent)) return 'Windows computer';
+  if (/Mac/i.test(userAgent)) return 'Mac';
+  return 'This device';
 }
 
-function mapBiometricError(err: unknown): string {
-  if (err instanceof DOMException) {
-    if (err.name === 'NotAllowedError') {
-      return 'Biometric prompt was cancelled or blocked in this window. Use your PIN or open Anbarr Pay directly in your browser.';
-    }
-    if (err.name === 'SecurityError') {
-      return 'Device biometrics require a top-level HTTPS browser window or installed PWA. Use your PIN here.';
-    }
-    if (err.name === 'NotSupportedError') {
-      return 'This browser or device does not support fingerprint passkeys. Use your PIN instead.';
-    }
-    if (err.name === 'InvalidStateError') {
-      return 'This device fingerprint is already registered to your wallet.';
-    }
+/**
+ * cancelled: the person closed the window, or this phone had no matching fingerprint (the phone
+ * does not say which). off: fingerprint is not turned on for this phone.
+ */
+export type FingerprintProblem = 'cancelled' | 'off' | 'unsupported' | 'failed';
+
+export class FingerprintError extends Error {
+  constructor(readonly problem: FingerprintProblem, message: string) {
+    super(message);
+    this.name = 'FingerprintError';
   }
-  return err instanceof Error ? err.message : 'Unable to complete biometric verification.';
 }
 
-export async function enrollDeviceBiometric(): Promise<WorkspaceSnapshot> {
-  if (typeof window === 'undefined' || !window.PublicKeyCredential || !navigator.credentials) {
-    throw new Error('Biometric passkeys are not supported in this browser.');
-  }
+const USE_PIN = 'We could not confirm your fingerprint. Use your PIN instead.';
 
+function explain(err: unknown): Error {
+  if (err instanceof FingerprintError || err instanceof ApiError || err instanceof NoConnectionError) return err;
+  const name = err instanceof DOMException ? err.name : '';
+  if (name === 'NotAllowedError' || name === 'AbortError') return new FingerprintError('cancelled', '');
+  if (name === 'SecurityError' || name === 'NotSupportedError') {
+    return new FingerprintError('unsupported', 'This phone cannot use fingerprint here. Use your PIN instead.');
+  }
+  return new FingerprintError('failed', USE_PIN);
+}
+
+/** Turns fingerprint on for this phone. The person must be signed in. */
+export async function turnOnFingerprint(handle: string): Promise<WorkspaceSnapshot> {
+  if (!(await phoneHasFingerprint())) {
+    throw new FingerprintError('unsupported', 'Set up a fingerprint or face in your phone’s own settings first, then try again.');
+  }
   try {
     const { challengeId, options } = await api.biometricRegisterOptions();
-
-    const credential = (await navigator.credentials.create({
-      publicKey: {
-        challenge: base64UrlToUint8Array(options.challenge),
-        rp: options.rp,
-        user: {
-          id: base64UrlToUint8Array(options.user.id),
-          name: options.user.name,
-          displayName: options.user.displayName,
+    const credential = (await withFingerprintWindow(() =>
+      navigator.credentials.create({
+        publicKey: {
+          challenge: base64UrlToUint8Array(options.challenge),
+          rp: options.rp,
+          user: { ...options.user, id: base64UrlToUint8Array(options.user.id) },
+          pubKeyCredParams: options.pubKeyCredParams,
+          timeout: options.timeout,
+          authenticatorSelection: options.authenticatorSelection,
+          excludeCredentials: options.excludeCredentials.map((c) => ({
+            id: base64UrlToUint8Array(c.id),
+            type: 'public-key' as const,
+            transports: c.transports,
+          })),
         },
-        pubKeyCredParams: options.pubKeyCredParams,
-        timeout: options.timeout,
-        authenticatorSelection: options.authenticatorSelection,
-        excludeCredentials: options.excludeCredentials.map((c) => ({
-          id: base64UrlToUint8Array(c.id),
-          type: 'public-key',
-        })),
-      },
-    })) as PublicKeyCredential | null;
-
-    if (!credential) {
-      throw new Error('No biometric credential returned.');
-    }
+      }),
+    )) as PublicKeyCredential | null;
+    if (!credential) throw new FingerprintError('cancelled', '');
 
     const response = credential.response as AuthenticatorAttestationResponse;
-    const publicKeyBuf =
-      typeof response.getPublicKey === 'function' ? response.getPublicKey() : null;
-    const authDataBuf =
-      typeof response.getAuthenticatorData === 'function' ? response.getAuthenticatorData() : null;
-    const alg =
-      typeof response.getPublicKeyAlgorithm === 'function' ? response.getPublicKeyAlgorithm() : -7;
-
-    if (!publicKeyBuf || !authDataBuf) {
-      throw new Error('Your browser does not expose standard WebAuthn public keys.');
+    const publicKey = response.getPublicKey?.();
+    const authData = response.getAuthenticatorData?.();
+    if (!publicKey || !authData) {
+      throw new FingerprintError('unsupported', 'This browser is too old for fingerprint. Update it, or use your PIN.');
     }
-
-    const verified = await api.biometricRegisterVerify({
+    const { snapshot } = await api.biometricRegisterVerify({
       challengeId,
       credentialId: credential.id,
       clientDataJSON: bufferToBase64Url(response.clientDataJSON),
-      authenticatorData: bufferToBase64Url(authDataBuf),
-      publicKeySpki: bufferToBase64Url(publicKeyBuf),
-      algorithm: alg,
+      authenticatorData: bufferToBase64Url(authData),
+      publicKeySpki: bufferToBase64Url(publicKey),
+      algorithm: response.getPublicKeyAlgorithm?.() ?? -7,
       deviceLabel: detectDeviceLabel(),
     });
-
-    return verified.snapshot;
+    rememberFingerprint(handle, credential.id);
+    return snapshot;
   } catch (err) {
-    throw new Error(mapBiometricError(err));
+    if (err instanceof DOMException && err.name === 'InvalidStateError') {
+      // It is already on for this phone, from before phones remembered it: one touch finds out which.
+      await askFingerprint(handle);
+      return api.me();
+    }
+    throw explain(err);
   }
 }
 
-export interface BiometricAssertionPayload {
+export interface FingerprintAnswer {
   challengeId: string;
   credentialId: string;
   clientDataJSON: string;
@@ -131,61 +133,59 @@ export interface BiometricAssertionPayload {
   signature: string;
 }
 
-export async function captureBiometricAssertion(
-  identifier: string,
-  signal?: AbortSignal,
-): Promise<BiometricAssertionPayload> {
-  if (typeof window === 'undefined' || !window.PublicKeyCredential || !navigator.credentials) {
-    throw new Error('Biometric passkeys are not supported in this browser.');
-  }
-  if (signal?.aborted) {
-    throw new DOMException('Biometric listener aborted.', 'AbortError');
-  }
-
+/** Asks for the finger. Only this phone's own fingerprint is offered when we know it. */
+export async function askFingerprint(handle: string, signal?: AbortSignal): Promise<FingerprintAnswer> {
   try {
-    const { challengeId, options } = await api.biometricLoginOptions(identifier);
-    if (signal?.aborted) {
-      throw new DOMException('Biometric listener aborted.', 'AbortError');
+    const { challengeId, options } = await api.biometricLoginOptions(handle);
+    if (signal?.aborted) throw new FingerprintError('cancelled', '');
+
+    const mine = savedFingerprint(handle);
+    const known = options.allowCredentials.filter((c) => c.id === mine);
+    if (mine && known.length === 0) {
+      // It was turned off from another phone, or by a new password.
+      forgetFingerprint(handle);
+      throw new FingerprintError('off', 'Fingerprint is not turned on for this phone any more. Use your PIN.');
     }
 
-    const assertion = (await navigator.credentials.get({
-      signal,
-      publicKey: {
-        challenge: base64UrlToUint8Array(options.challenge),
-        rpId: options.rpId,
-        timeout: options.timeout,
-        userVerification: options.userVerification,
-        allowCredentials: options.allowCredentials.map((c) => ({
-          id: base64UrlToUint8Array(c.id),
-          type: 'public-key',
-        })),
-      },
-    })) as PublicKeyCredential | null;
+    const answer = (await withFingerprintWindow(() =>
+      navigator.credentials.get({
+        signal,
+        publicKey: {
+          challenge: base64UrlToUint8Array(options.challenge),
+          rpId: options.rpId,
+          timeout: options.timeout,
+          userVerification: options.userVerification,
+          allowCredentials: (known.length > 0 ? known : options.allowCredentials).map((c) => ({
+            id: base64UrlToUint8Array(c.id),
+            type: 'public-key' as const,
+            transports: c.transports,
+          })),
+        },
+      }),
+    )) as PublicKeyCredential | null;
+    if (!answer) throw new FingerprintError('cancelled', '');
 
-    if (!assertion) {
-      throw new Error('Biometric verification cancelled.');
-    }
-
-    const response = assertion.response as AuthenticatorAssertionResponse;
+    rememberFingerprint(handle, answer.id);
+    const response = answer.response as AuthenticatorAssertionResponse;
     return {
       challengeId,
-      credentialId: assertion.id,
+      credentialId: answer.id,
       clientDataJSON: bufferToBase64Url(response.clientDataJSON),
       authenticatorData: bufferToBase64Url(response.authenticatorData),
       signature: bufferToBase64Url(response.signature),
     };
   } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw err;
+    if (err instanceof ApiError && err.status === 404) {
+      forgetFingerprint(handle);
+      throw new FingerprintError('off', err.message);
     }
-    throw new Error(mapBiometricError(err));
+    throw explain(err);
   }
 }
 
-export async function signInWithDeviceBiometric(
-  identifier: string,
+export async function signInWithFingerprint(
+  handle: string,
   signal?: AbortSignal,
 ): Promise<{ token: string; snapshot: WorkspaceSnapshot }> {
-  const assertion = await captureBiometricAssertion(identifier, signal);
-  return await api.biometricLoginVerify(assertion);
+  return api.biometricLoginVerify(await askFingerprint(handle, signal));
 }

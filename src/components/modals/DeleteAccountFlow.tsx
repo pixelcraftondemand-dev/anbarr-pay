@@ -63,7 +63,7 @@ export const DeleteAccountFlow: React.FC<DeleteAccountFlowProps> = ({ userId, ha
     setError(null);
     try {
       await api.deleteAccount(entered);
-      forgetAccountOnDevice(userId);
+      forgetAccountOnDevice(userId, handle);
       setStep('done');
     } catch (err) {
       setPin('');
@@ -106,7 +106,7 @@ export const DeleteAccountFlow: React.FC<DeleteAccountFlowProps> = ({ userId, ha
           </button>
         </div>
 
-        {error && (
+        {error && !inPin && (
           <div role="alert" className="p-3 rounded-xl bg-danger-soft text-danger text-sm font-medium">
             {error}
           </div>
@@ -191,7 +191,7 @@ export const DeleteAccountFlow: React.FC<DeleteAccountFlowProps> = ({ userId, ha
             onComplete={(entered) => void confirm(entered)}
             length={APP_LOCK_CONFIG.pinLength}
             disabled={busy}
-            error={Boolean(error)}
+            error={error}
             label={busy ? 'Deleting your account...' : `Your account is deleted when you enter your ${APP_LOCK_CONFIG.pinLength}-digit PIN`}
           />
         )}

@@ -12,10 +12,14 @@ import {
   BACKGROUND_LOCK_MS,
   BackgroundLockOption,
 } from './config/appLockConfig';
-import { api, setAuthToken } from './lib/api';
+import { checkPinWithServer } from './hooks/useAppLock';
+import { useLiveWallet } from './hooks/useLiveWallet';
+import { api, ApiError, setAuthToken } from './lib/api';
+import { fingerprintWindowOpen } from './lib/deviceFingerprint';
 import {
   clearLockoutState,
   clearRememberedProfile,
+  forgetPin,
   loadBackgroundLockSetting,
   loadRememberedProfile,
   RememberedUserProfile,
@@ -26,9 +30,8 @@ import { LedgerTransaction, ScreenId, WorkspaceSnapshot } from './types';
 import { infoPageFor, infoPagePath, type InfoPageId } from './lib/infoPages';
 import { closeTopmost, isNativeApp, tellAppTheme } from './lib/nativeApp';
 
-const OverviewScreen = lazy(() =>
-  import('./components/screens/OverviewScreen').then((m) => ({ default: m.OverviewScreen })),
-);
+const loadOverview = () => import('./components/screens/OverviewScreen');
+const OverviewScreen = lazy(() => loadOverview().then((m) => ({ default: m.OverviewScreen })));
 const ServicesScreen = lazy(() =>
   import('./components/screens/ServicesScreen').then((m) => ({ default: m.ServicesScreen })),
 );
@@ -85,6 +88,7 @@ export default function App() {
     loadRememberedProfile(),
   );
   const [isLocked, setIsLocked] = useState(false);
+  const [lockNotice, setLockNotice] = useState<string | null>(null);
   const [securityOnboardingActive, setSecurityOnboardingActive] = useState(false);
   const [backgroundLockOption, setBackgroundLockOption] = useState<BackgroundLockOption>(() =>
     loadBackgroundLockSetting(),
@@ -161,9 +165,16 @@ export default function App() {
     saveBackgroundLockSetting(next);
   };
 
-  // Auto-lock on background visibility timeout or 5-minute inactivity; mask balances immediately when hidden
+  const hasPin = snapshot?.user.hasPin === true;
+
+  // The home screen is fetched while the PIN is being typed, so it is there when the PIN is right.
   useEffect(() => {
-    if (!snapshot || isLocked || securityOnboardingActive || !snapshot.user.hasPin) {
+    if (isLocked || (!snapshot && rememberedProfile)) void loadOverview().catch(() => {});
+  }, [isLocked, snapshot, rememberedProfile]);
+
+  // Locks after 5 minutes without a touch, or some time in the background; hides the balance at once.
+  useEffect(() => {
+    if (isLocked || securityOnboardingActive || !hasPin) {
       setIsBackgroundHidden(false);
       return;
     }
@@ -183,24 +194,23 @@ export default function App() {
 
     const handleVisibility = () => {
       if (document.visibilityState === 'hidden') {
+        hiddenAtRef.current = Date.now();
+        // The phone's own fingerprint window is on top: nobody left the app.
+        if (fingerprintWindowOpen()) return;
         setIsBackgroundHidden(true);
-        if (bgDelayMs === 0) {
-          setIsLocked(true);
-        } else {
-          hiddenAtRef.current = Date.now();
-        }
+        if (bgDelayMs === 0) setIsLocked(true);
       } else if (document.visibilityState === 'visible') {
         setIsBackgroundHidden(false);
-        if (hiddenAtRef.current && Date.now() - hiddenAtRef.current >= bgDelayMs) {
-          setIsLocked(true);
-        }
+        const hiddenAt = hiddenAtRef.current;
         hiddenAtRef.current = null;
+        const allowed = fingerprintWindowOpen() ? Math.max(bgDelayMs, 60_000) : bgDelayMs;
+        if (hiddenAt && Date.now() - hiddenAt >= allowed) setIsLocked(true);
         resetIdleTimer();
       }
     };
 
     const handleWindowBlur = () => {
-      setIsBackgroundHidden(true);
+      if (!fingerprintWindowOpen()) setIsBackgroundHidden(true);
     };
 
     const handleWindowFocus = () => {
@@ -222,14 +232,15 @@ export default function App() {
       window.removeEventListener('blur', handleWindowBlur);
       window.removeEventListener('focus', handleWindowFocus);
     };
-  }, [snapshot, isLocked, securityOnboardingActive, backgroundLockOption]);
+  }, [hasPin, isLocked, securityOnboardingActive, backgroundLockOption]);
 
   const showToast = (message: string) => {
     const id = Date.now();
     setToast({ id, message });
+    // Long enough to read twice: names and amounts take longer than "PIN saved".
     setTimeout(() => {
       setToast((prev) => (prev?.id === id ? null : prev));
-    }, 3000);
+    }, Math.max(3000, message.length * 100));
   };
 
   const handleNavigate = (screen: ScreenId) => {
@@ -251,13 +262,33 @@ export default function App() {
     }
   };
 
-  const handleUnlockSuccess = (nextSnapshot?: WorkspaceSnapshot) => {
-    if (nextSnapshot) {
-      setSnapshot(nextSnapshot);
-      syncRememberedUser(nextSnapshot);
-    }
+  const openWallet = () => {
     setIsLocked(false);
+    setLockNotice(null);
     setIsBackgroundHidden(false);
+  };
+
+  const handleUnlockSuccess = (nextSnapshot: WorkspaceSnapshot) => {
+    setSnapshot(nextSnapshot);
+    syncRememberedUser(nextSnapshot);
+    openWallet();
+  };
+
+  /** This phone recognised the PIN, so the wallet opens at once; the server confirms it meanwhile. */
+  const handleQuickUnlock = (pin: string) => {
+    if (!snapshot) return;
+    const { id, handle } = snapshot.user;
+    openWallet();
+    checkPinWithServer({ handle, pin, hasActiveSession: true }).then(
+      (next) => handleSnapshotUpdate(next),
+      (err) => {
+        // Without internet the last known wallet stays readable; paying needs the server anyway.
+        if (!(err instanceof ApiError) || !err.code) return;
+        forgetPin(id);
+        setLockNotice(err.code === 'wrong_pin' ? 'Your PIN was changed. Enter your new PIN.' : err.message);
+        setIsLocked(true);
+      },
+    );
   };
 
   const handleSecurityComplete = (nextSnapshot: WorkspaceSnapshot) => {
@@ -278,6 +309,13 @@ export default function App() {
     setIsLocked(true);
   };
 
+  const live = useLiveWallet({
+    snapshot,
+    active: !isLocked && !securityOnboardingActive && hasPin,
+    onChange: handleSnapshotUpdate,
+    onSignedOut: handleLockWallet,
+  });
+
   const handleLogout = async () => {
     try {
       await api.logout();
@@ -289,6 +327,7 @@ export default function App() {
     setRememberedProfile(null);
     setSnapshot(null);
     setIsLocked(false);
+    setLockNotice(null);
     setSecurityOnboardingActive(false);
     setSelectedTx(null);
     handleNavigate('overview');
@@ -392,7 +431,9 @@ export default function App() {
         user={snapshot.user}
         initialMode={mode}
         hasActiveSession
+        notice={lockNotice}
         onUnlockSuccess={handleUnlockSuccess}
+        onQuickUnlock={handleQuickUnlock}
         onSetupSuccess={handleSecurityComplete}
         onRequireFullLogin={handleLogout}
       />
@@ -532,13 +573,13 @@ export default function App() {
         <BottomNav currentScreen={currentScreen} onNavigate={handleNavigate} />
       </div>
 
-      <ShopApprovalSheet snapshot={snapshot} onSnapshotUpdate={handleSnapshotUpdate} />
+      <ShopApprovalSheet requests={live.approvals} snapshot={snapshot} onSnapshotUpdate={handleSnapshotUpdate} />
 
       {toast && (
         <div
           role="status"
           aria-live="polite"
-          className="no-print fixed bottom-22 md:bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-full bg-ink text-surface text-xs font-semibold shadow-xl whitespace-nowrap"
+          className="no-print fixed bottom-22 md:bottom-6 left-1/2 -translate-x-1/2 z-50 w-max max-w-[calc(100vw-2rem)] px-5 py-3 rounded-2xl bg-ink text-surface text-sm font-semibold text-center shadow-xl"
         >
           {toast.message}
         </div>

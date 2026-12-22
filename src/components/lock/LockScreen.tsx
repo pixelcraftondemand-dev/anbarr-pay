@@ -6,7 +6,6 @@ import {
   useAppLock,
 } from '../../hooks/useAppLock';
 import { api, setAuthToken } from '../../lib/api';
-import { registerPreviewBiometricPrompt } from '../../lib/biometrics';
 import { RememberedUserProfile } from '../../lib/pinCrypto';
 import { UserProfile, WorkspaceSnapshot } from '../../types';
 import { Keypad } from './Keypad';
@@ -18,35 +17,31 @@ interface LockScreenProps {
   user: LockScreenUser;
   initialMode: LockFlowMode;
   hasActiveSession?: boolean;
-  onUnlockSuccess: (snapshot?: WorkspaceSnapshot) => void;
+  /** Why the wallet is locked, when that needs saying (the PIN was changed on another phone). */
+  notice?: string | null;
+  onUnlockSuccess: (snapshot: WorkspaceSnapshot) => void;
+  /** Opens at once with a PIN this phone knows; the caller confirms it with the server. */
+  onQuickUnlock?: (pin: string) => void;
   onSetupSuccess: (snapshot: WorkspaceSnapshot) => void;
   onRequireFullLogin: () => void;
   onCancelChange?: () => void;
-}
-
-interface PreviewPromptRequest {
-  reason: string;
-  deviceLabel: string;
-  resolve: (approved: boolean) => void;
 }
 
 export const LockScreen: React.FC<LockScreenProps> = ({
   user,
   initialMode,
   hasActiveSession = true,
+  notice = null,
   onUnlockSuccess,
+  onQuickUnlock = () => {},
   onSetupSuccess,
   onRequireFullLogin,
   onCancelChange,
 }) => {
-  const [fadingOut, setFadingOut] = useState(false);
   const [resetToken, setResetToken] = useState<string | null>(null);
   const [accountPassword, setAccountPassword] = useState('');
   const [codeChannels, setCodeChannels] = useState({ email: false, phone: false });
   const [flowModeOverride, setFlowModeOverride] = useState<LockFlowMode | null>(null);
-
-  // Preview biometric confirmation overlay (used only if iframe policy blocks native WebAuthn)
-  const [previewPrompt, setPreviewPrompt] = useState<PreviewPromptRequest | null>(null);
 
   // Forgot PIN identity re-verification state
   const [forgotOpen, setForgotOpen] = useState(false);
@@ -59,17 +54,8 @@ export const LockScreen: React.FC<LockScreenProps> = ({
   const [forgotError, setForgotError] = useState<string | null>(null);
   const [forgotBusy, setForgotBusy] = useState(false);
 
-  useEffect(() => {
-    registerPreviewBiometricPrompt(
-      (ctx) =>
-        new Promise<boolean>((resolve) => {
-          setPreviewPrompt({ ...ctx, resolve });
-        }),
-    );
-    return () => {
-      registerPreviewBiometricPrompt(null);
-    };
-  }, []);
+  // While the PIN is being typed, the server wakes up, so checking the PIN does not wait for it.
+  useEffect(() => api.wake(), []);
 
   const effectiveMode = flowModeOverride ?? initialMode;
 
@@ -81,18 +67,9 @@ export const LockScreen: React.FC<LockScreenProps> = ({
     initialMode: effectiveMode,
     pinLength: APP_LOCK_CONFIG.pinLength,
     resetToken,
-    onUnlockSuccess: (snap) => {
-      setFadingOut(true);
-      window.setTimeout(() => {
-        onUnlockSuccess(snap);
-      }, APP_LOCK_CONFIG.unlockFadeOutMs);
-    },
-    onSetupSuccess: (snap) => {
-      setFadingOut(true);
-      window.setTimeout(() => {
-        onSetupSuccess(snap);
-      }, APP_LOCK_CONFIG.unlockFadeOutMs);
-    },
+    onUnlockSuccess,
+    onQuickUnlock,
+    onSetupSuccess,
     onRequireFullLogin,
     accountPassword,
   });
@@ -110,10 +87,10 @@ export const LockScreen: React.FC<LockScreenProps> = ({
       });
   }, [forgotOpen]);
 
-  // Physical keyboard support (disabled when Forgot PIN dialog or preview prompt is open)
+  // Physical keyboard support (not while the Forgot PIN sheet is open)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (forgotOpen || previewPrompt) return;
+      if (forgotOpen) return;
       const activeTag = document.activeElement?.tagName;
       if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') {
         return;
@@ -131,12 +108,12 @@ export const LockScreen: React.FC<LockScreenProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [forgotOpen, previewPrompt, lock]);
+  }, [forgotOpen, lock]);
 
   const firstName = user.name.trim().split(/\s+/)[0] || user.name;
 
   let headingText = `Welcome back, ${firstName}`;
-  let helperText = 'Enter your PIN to continue';
+  let helperText = lock.busy ? 'Opening your wallet…' : (notice ?? 'Enter your PIN');
 
   if (lock.mode === 'setup-create') {
     headingText = 'Create your PIN';
@@ -223,14 +200,9 @@ export const LockScreen: React.FC<LockScreenProps> = ({
   };
 
   return (
-    <div
-      className={`fixed inset-0 z-50 h-[100dvh] w-full overflow-hidden bg-surface text-ink transition-opacity duration-[220ms] motion-reduce:transition-none ${
-        fadingOut ? 'opacity-0 pointer-events-none' : 'opacity-100'
-      }`}
-    >
-      <div className="mx-auto h-full w-full max-w-[430px] min-w-[320px] px-6 pb-safe flex flex-col justify-between">
-        {/* Top section (~35% height): 48px top space, 48px logo, greeting, helper, PIN dots */}
-        <div className="pt-[48px] flex flex-col items-center justify-start text-center">
+    <div className="fixed inset-0 z-50 h-[100dvh] w-full overflow-y-auto bg-surface text-ink">
+      <div className="mx-auto min-h-full w-full max-w-[430px] min-w-[320px] px-6 pb-safe flex flex-col justify-between">
+        <div className="pt-[clamp(20px,6dvh,56px)] flex flex-col items-center justify-start text-center">
           <img src="/icon.svg" alt="" width="48" height="48" className="w-12 h-12 shrink-0" />
 
           <h1 className="mt-5 text-[22px] font-semibold leading-tight tracking-tight text-ink">
@@ -271,7 +243,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
           ) : (
             <>
               <Keypad
-                disabled={lock.isLockedOut || lock.busy || fadingOut}
+                disabled={lock.isLockedOut || lock.busy}
                 canBackspace={lock.digits.length > 0}
                 biometricAvailable={lock.biometricAvailable}
                 biometricPrompting={lock.biometricPrompting}
@@ -514,48 +486,6 @@ export const LockScreen: React.FC<LockScreenProps> = ({
         </div>
       )}
 
-      {/* Clearly labeled Preview Biometric Dialog (active only when iframe WebAuthn is blocked) */}
-      {previewPrompt && (
-        <div
-          className="fixed inset-0 z-50 bg-black/50 flex items-end sm:items-center justify-center p-0 sm:p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="preview-bio-title"
-        >
-          <div className="w-full max-w-[400px] bg-surface-card text-ink rounded-t-3xl sm:rounded-3xl p-6 pb-safe space-y-4">
-            <h2 id="preview-bio-title" className="text-[17px] font-semibold">
-              {previewPrompt.deviceLabel} (Preview Mode)
-            </h2>
-            <p className="text-[13px] text-ink-muted">
-              {previewPrompt.reason}
-            </p>
-            <div className="flex gap-3 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  const p = previewPrompt;
-                  setPreviewPrompt(null);
-                  p.resolve(false);
-                }}
-                className="flex-1 min-h-[48px] rounded-full bg-surface-muted text-ink text-[14px] font-medium cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const p = previewPrompt;
-                  setPreviewPrompt(null);
-                  p.resolve(true);
-                }}
-                className="flex-1 min-h-[48px] rounded-full bg-primary text-on-primary text-[14px] font-semibold cursor-pointer"
-              >
-                Confirm fingerprint
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

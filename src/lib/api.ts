@@ -1069,7 +1069,7 @@ export function channelLabel(channel: PaymentChannel): string {
     case 'orange':
       return 'Orange Money';
     case 'africell':
-      return 'Afrimoney (Africell)';
+      return 'Afrimoney';
     case 'qmoney':
       return 'QMoney';
     case 'bank':

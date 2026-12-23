@@ -256,7 +256,7 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
             <p className="text-xs text-ink-muted mt-1">
               {channel === 'anbarr' && useEscrow
                 ? 'We hold it until you confirm the item arrived'
-                : `Sent by ${channelLabel(channel)}`}
+                : 'Sent by Anbarr Pay'}
             </p>
           </div>
 
@@ -269,8 +269,16 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
             </div>
             <div className="py-3 flex justify-between gap-4">
               <dt className="text-ink-muted">Sent by</dt>
-              <dd className="text-ink font-medium">{channelLabel(channel)}</dd>
+              <dd className="text-ink font-medium">Anbarr Pay</dd>
             </div>
+            {channel !== 'anbarr' && (
+              <div className="py-3 flex justify-between gap-4">
+                <dt className="text-ink-muted">Goes to their</dt>
+                <dd className="text-ink font-medium">
+                  {channel === 'bank' ? 'Bank account' : `${channelLabel(channel)} account`}
+                </dd>
+              </div>
+            )}
             <div className="py-3 flex justify-between gap-4">
               <dt className="text-ink-muted">They get</dt>
               <dd className="font-mono font-semibold text-ink tabular-nums">

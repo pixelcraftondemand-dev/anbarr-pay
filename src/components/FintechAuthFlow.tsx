@@ -1,37 +1,44 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { loadAuthOptions, useAuthOptions } from '../hooks/useAuthOptions';
 import { api, setAuthToken } from '../lib/api';
-import { AccountRole, WorkspaceSnapshot } from '../types';
+import { useBackSteps } from '../lib/backButton';
+import type { WorkspaceSnapshot } from '../types';
+import { Field, Icon, inputLook, List, MainButton, Notice, QuietButton, Row, Switch, TextButton } from './ui';
 
-type Tab = 'signin' | 'signup';
-type Step = 'form' | 'confirm-email' | 'forgot' | 'new-password';
-type FieldName = 'identifier' | 'name' | 'handle' | 'phone' | 'email' | 'password' | 'code';
-type FieldErrors = Partial<Record<FieldName, string>>;
+/** Opening an account is three short pages: name, how to reach you, password. Then the PIN. */
+type Step = 'start' | 'signin' | 'name' | 'reach' | 'password' | 'code' | 'forgot' | 'new-password';
+
+/** Where Back goes from each page. */
+const BEFORE: Partial<Record<Step, Step>> = {
+  signin: 'start',
+  name: 'start',
+  reach: 'name',
+  password: 'reach',
+  code: 'password',
+  forgot: 'signin',
+  'new-password': 'forgot',
+};
+
+const stepsIn = (step: Step, root: Step): number => {
+  const before = step === root ? undefined : BEFORE[step];
+  return before ? 1 + stepsIn(before, root) : 0;
+};
 
 interface FintechAuthFlowProps {
-  initialTab?: Tab;
   defaultIdentifier?: string;
+  /** On a shop's payment page: open here, with `onBack` going back to the payment. */
+  first?: 'signin' | 'name';
+  onBack?: () => void;
   onSuccess: (snapshot: WorkspaceSnapshot) => void;
   onRememberIdentifier?: (handle: string) => void;
 }
 
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-const inputClass = (invalid: boolean) =>
-  `w-full h-13 px-4 rounded-xl border bg-surface-card text-base text-ink placeholder:text-ink-subtle focus:outline-2 focus:outline-offset-0 focus:outline-primary ${
-    invalid ? 'border-danger' : 'border-border-strong'
-  }`;
-
-const primaryButton =
-  'w-full h-13 rounded-full bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-base font-semibold font-display transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary';
-
-const linkButton =
-  'min-h-11 text-sm font-semibold text-primary hover:underline cursor-pointer disabled:opacity-60 disabled:no-underline';
-
 function handleFromName(name: string): string {
   const clean = name
     .normalize('NFD')
-    .replace(/[̀-ͯ]/g, '')
+    .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '')
@@ -48,73 +55,75 @@ function isPhone(raw: string): boolean {
   return (digits.startsWith('0') && digits.length === 9) || digits.length === 8;
 }
 
-function friendlyError(err: unknown): string {
-  return err instanceof Error && err.message ? err.message : 'Something went wrong on our side. Please try again in a minute.';
-}
-
-const Field: React.FC<{
-  id: string;
-  label: string;
-  hint?: string;
-  error?: string;
-  children: React.ReactNode;
-}> = ({ id, label, hint, error, children }) => (
-  <div>
-    <label htmlFor={id} className="block text-sm font-semibold text-ink mb-1.5">
-      {label}
-    </label>
-    {children}
-    {error ? (
-      <p id={`${id}-note`} className="mt-1.5 text-sm text-danger">
-        {error}
-      </p>
-    ) : hint ? (
-      <p id={`${id}-note`} className="mt-1.5 text-sm text-ink-muted">
-        {hint}
-      </p>
-    ) : null}
-  </div>
-);
+const said = (err: unknown) => (err instanceof Error && err.message ? err.message : 'Something went wrong. Please try again in a minute.');
 
 export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
-  initialTab = 'signin',
   defaultIdentifier = '',
+  first,
+  onBack,
   onSuccess,
   onRememberIdentifier,
 }) => {
   const options = useAuthOptions();
-  const [tab, setTab] = useState<Tab>(initialTab);
-  const [step, setStep] = useState<Step>('form');
-
+  const root = first ?? 'start';
+  const [step, setStep] = useState<Step>(first ?? (defaultIdentifier ? 'signin' : 'start'));
   const [identifier, setIdentifier] = useState(defaultIdentifier);
   const [name, setName] = useState('');
+  const [business, setBusiness] = useState(false);
   const [handle, setHandle] = useState('');
-  const [editingHandle, setEditingHandle] = useState(false);
-  const [handleNote, setHandleNote] = useState<string | null>(null);
+  const [choosing, setChoosing] = useState(false);
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
-  const [role, setRole] = useState<AccountRole>('buyer');
   const [password, setPassword] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
-  const [acceptedTerms, setAcceptedTerms] = useState(false);
-
+  const [shown, setShown] = useState(false);
+  const [agreed, setAgreed] = useState(false);
   const [code, setCode] = useState('');
-  const [codeSentTo, setCodeSentTo] = useState('');
+  const [codeTo, setCodeTo] = useState('');
   const [testCode, setTestCode] = useState<string | null>(null);
   const [resendIn, setResendIn] = useState(0);
   // Kept so that fixing a taken Anbarr ID does not need a second code.
-  const [confirmed, setConfirmed] = useState<{ email: string; signupToken: string } | null>(null);
-
+  const [proved, setProved] = useState<{ email: string; signupToken: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
-  const formRef = useRef<HTMLDivElement>(null);
+  const [wrong, setWrong] = useState<{ field: string; text: string } | null>(null);
+  const page = useRef<HTMLDivElement>(null);
+  useBackSteps(stepsIn(step, root));
 
   useEffect(() => {
     if (resendIn <= 0) return;
-    const timer = window.setTimeout(() => setResendIn((s) => s - 1), 1000);
+    const timer = window.setTimeout(() => setResendIn((left) => left - 1), 1000);
     return () => window.clearTimeout(timer);
   }, [resendIn]);
+
+  const go = (next: Step) => {
+    setStep(next);
+    setError(null);
+    setWrong(null);
+    setCode('');
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  };
+
+  /** Says what to change, under the field itself, and puts the cursor there. */
+  const point = (field: string, text: string) => {
+    setError(null);
+    setWrong({ field, text });
+    window.setTimeout(() => page.current?.querySelector<HTMLElement>(`#auth-${field}`)?.focus(), 0);
+  };
+  const problem = (field: string) => (wrong?.field === field ? wrong.text : null);
+
+  const run = async (work: () => Promise<void>) => {
+    if (busy) return;
+    setError(null);
+    setWrong(null);
+    setBusy(true);
+    try {
+      await work();
+    } catch (err) {
+      setError(said(err));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const finish = (res: { token: string; snapshot: WorkspaceSnapshot }) => {
     setAuthToken(res.token);
@@ -122,582 +131,416 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
     onSuccess(res.snapshot);
   };
 
-  const run = async (work: () => Promise<void>) => {
-    if (busy) return;
-    setError(null);
-    setBusy(true);
-    try {
-      await work();
-    } catch (err) {
-      setError(friendlyError(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  /** Shows the messages and puts the cursor in the first field that needs fixing. */
-  const reject = (errors: FieldErrors): boolean => {
-    setError(null);
-    setFieldErrors(errors);
-    const first = (Object.keys(errors) as FieldName[])[0];
-    if (!first) return false;
-    window.setTimeout(() => formRef.current?.querySelector<HTMLElement>(`#auth-${first}`)?.focus(), 0);
-    return true;
-  };
-
-  const edit =
-    (field: FieldName, set: (v: string) => void) => (e: React.ChangeEvent<HTMLInputElement>) => {
-      set(e.target.value);
-      if (fieldErrors[field]) setFieldErrors((prev) => ({ ...prev, [field]: undefined }));
-    };
-
-  const goTo = (nextStep: Step, nextTab: Tab = tab) => {
-    setTab(nextTab);
-    setStep(nextStep);
-    setError(null);
-    setFieldErrors({});
-    setCode('');
-    setTestCode(null);
-  };
-
-  const noteProps = (field: FieldName, hasHint = false) => ({
-    id: `auth-${field}`,
-    'aria-invalid': Boolean(fieldErrors[field]),
-    'aria-describedby': fieldErrors[field] || hasHint ? `auth-${field}-note` : undefined,
-  });
-
-  const settleHandle = async (wanted: string, chosenByUser: boolean) => {
-    if (wanted.length < 3) return;
-    try {
-      const res = await api.checkHandleAvailable(wanted);
-      if (res.available) {
-        setHandleNote(null);
-      } else if (!chosenByUser && res.suggestions[0]) {
-        setHandle(res.suggestions[0]);
-      } else {
-        setHandleNote(
-          res.suggestions.length
-            ? `@${wanted} is taken. @${res.suggestions[0]} is free.`
-            : res.reason || `@${wanted} is taken.`,
-        );
-      }
-    } catch {
-      // The server checks again when the account is created.
-    }
-  };
-
-  const handleNameBlur = () => {
-    if (editingHandle) return;
-    const suggested = handleFromName(name);
-    setHandle(suggested);
-    if (suggested) void settleHandle(suggested, false);
-  };
-
   const sendCode = async (contact: string) => {
     const res = await api.startAuthOtp(contact);
-    if (!res.ok) throw new Error(res.message || 'We could not send the code. Try again in a minute.');
-    setCodeSentTo(res.contact);
+    if (!res.ok) throw new Error(res.message || 'We could not send the code. Please try again in a minute.');
+    setCodeTo(res.contact);
     setTestCode(res.sandboxCode || null);
     setCode('');
     setResendIn(30);
   };
 
-  const accountDetails = () => ({
-    name: name.trim(),
-    handle: handle || handleFromName(name),
-    phone: phone.trim(),
-    role,
-    password,
-  });
+  // ---------------- opening an account ----------------
 
-  const openHandleEditorFor = (err: unknown) => {
-    if (err instanceof Error && err.message.includes('Anbarr ID')) setEditingHandle(true);
+  /** A free Anbarr ID made from the name, unless they typed one themselves. */
+  const suggestId = async () => {
+    if (choosing || !name.trim()) return;
+    const wanted = handleFromName(name);
+    setHandle(wanted);
+    if (wanted.length < 3) return;
+    const res = await api.checkHandleAvailable(wanted).catch(() => null);
+    if (res && !res.available && res.suggestions[0]) setHandle(res.suggestions[0]);
   };
 
-  const completeSignup = async (signupToken: string) => {
-    try {
-      finish(await api.completeOnboarding({ signupToken, ...accountDetails() }));
-    } catch (err) {
-      goTo('form', 'signup');
-      openHandleEditorFor(err);
-      throw err;
-    }
-  };
-
-  const submitSignIn = (e: React.FormEvent) => {
+  const submitName = (e: React.FormEvent) => {
     e.preventDefault();
-    const errors: FieldErrors = {};
-    if (!identifier.trim()) errors.identifier = 'Enter your phone number, email or Anbarr ID.';
-    if (!password) errors.password = 'Enter your password.';
-    if (reject(errors)) return;
-    void run(async () => finish(await api.login({ identifier: identifier.trim(), password })));
+    if (name.trim().length < 2) return point('name', 'Type your name.');
+    const id = handle || handleFromName(name);
+    if (id.length < 3 || !/[a-z]/.test(id)) {
+      setChoosing(true);
+      return point('handle', 'Use at least 3 letters or numbers, with one letter in it.');
+    }
+    void run(async () => {
+      // Without an answer it is checked again when the account is made.
+      const res = await api.checkHandleAvailable(id).catch(() => null);
+      if (res && !res.available) {
+        setChoosing(true);
+        setHandle(res.suggestions[0] ?? id);
+        return point('handle', res.suggestions[0] ? `@${id} is taken. @${res.suggestions[0]} is free.` : `@${id} is taken. Choose another one.`);
+      }
+      setHandle(id);
+      go('reach');
+    });
   };
 
-  const submitSignUp = (e: React.FormEvent) => {
+  const submitReach = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanEmail = email.trim().toLowerCase();
-    const errors: FieldErrors = {};
-    if (name.trim().length < 2) {
-      errors.name = 'Enter your name.';
-    } else if ((handle || handleFromName(name)).length < 3) {
-      setEditingHandle(true);
-      errors.handle = 'Choose at least 3 letters or numbers.';
-    } else if (handle && !/[a-z]/.test(handle)) {
-      setEditingHandle(true);
-      errors.handle = 'Put at least one letter in your Anbarr ID.';
-    }
-    if (!isPhone(phone)) errors.phone = 'Enter a full number, like 076 123 456.';
-    if (!EMAIL.test(cleanEmail)) errors.email = 'Enter a full email address, like you@gmail.com.';
-    if (password.length < 8) errors.password = 'Use at least 8 characters.';
-    if (reject(errors)) return;
-    if (!acceptedTerms) {
-      setError('Accept the Terms of Service to create your account.');
-      return;
-    }
+    if (!isPhone(phone)) return point('phone', 'Type the whole number, like 076 123456.');
+    if (!EMAIL.test(email.trim())) return point('email', 'Type the whole email, like you@gmail.com.');
+    go('password');
+  };
 
+  const details = () => ({ name: name.trim(), handle, phone: phone.trim(), role: business ? ('merchant' as const) : ('buyer' as const), password });
+
+  /** Opens the page that holds what the server did not accept. */
+  const backTo = (err: unknown) => {
+    const text = said(err);
+    if (/Anbarr ID/.test(text)) {
+      go('name');
+      setChoosing(true);
+    } else if (/phone|email/i.test(text)) {
+      go('reach');
+    } else if (step === 'code') {
+      go('password');
+    }
+    throw err;
+  };
+
+  const submitPassword = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (password.length < 8) return point('password', 'Use at least 8 letters or numbers.');
+    const address = email.trim().toLowerCase();
     void run(async () => {
       const { codes } = await loadAuthOptions();
-      if (codes.email) {
-        if (confirmed?.email === cleanEmail) {
-          await completeSignup(confirmed.signupToken);
-          return;
-        }
-        await sendCode(cleanEmail);
-        setStep('confirm-email');
-        return;
-      }
       try {
-        finish(await api.register({ ...accountDetails(), email: cleanEmail }));
+        if (!codes.email) finish(await api.register({ ...details(), email: address }));
+        else if (proved?.email === address) finish(await api.completeOnboarding({ signupToken: proved.signupToken, ...details() }));
+        else {
+          await sendCode(address);
+          go('code');
+        }
       } catch (err) {
-        openHandleEditorFor(err);
-        throw err;
+        backTo(err);
       }
     });
   };
 
-  const submitEmailCode = (e: React.FormEvent) => {
+  const submitCode = (e: React.FormEvent) => {
     e.preventDefault();
-    if (reject(code.length === 6 ? {} : { code: 'Enter all 6 digits.' })) return;
     void run(async () => {
-      const res = await api.verifyAuthOtp({ contact: codeSentTo, code });
+      const res = await api.verifyAuthOtp({ contact: codeTo, code });
       if (res.status === 'existing_user') {
         // This email already has a wallet, and the code proved it is theirs.
         finish(res);
         return;
       }
-      setConfirmed({ email: codeSentTo, signupToken: res.signupToken });
-      await completeSignup(res.signupToken);
+      setProved({ email: codeTo, signupToken: res.signupToken });
+      try {
+        finish(await api.completeOnboarding({ signupToken: res.signupToken, ...details() }));
+      } catch (err) {
+        backTo(err);
+      }
     });
+  };
+
+  // ---------------- signing in ----------------
+
+  const submitSignIn = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!identifier.trim()) return point('identifier', 'Type your phone number, email or Anbarr ID.');
+    if (!password) return point('password', 'Type your password.');
+    void run(async () => finish(await api.login({ identifier: identifier.trim(), password })));
   };
 
   const submitForgot = (e: React.FormEvent) => {
     e.preventDefault();
     const target = identifier.trim();
     const byPhone = !target.includes('@') && isPhone(target);
-    if (byPhone && !options?.codes.phone) {
-      reject({ identifier: 'Use your email address. Codes by text message are not on yet.' });
-      return;
-    }
-    if (!byPhone && !EMAIL.test(target)) {
-      reject({ identifier: 'Enter the email address on your account.' });
-      return;
-    }
-    reject({});
+    if (byPhone ? !options?.codes.phone : !EMAIL.test(target)) return point('identifier', 'Type the email on your account.');
     void run(async () => {
       await sendCode(target);
       setPassword('');
-      setStep('new-password');
+      go('new-password');
     });
   };
 
   const submitNewPassword = (e: React.FormEvent) => {
     e.preventDefault();
-    const errors: FieldErrors = {};
-    if (code.length !== 6) errors.code = 'Enter all 6 digits.';
-    if (password.length < 8) errors.password = 'Use at least 8 characters.';
-    if (reject(errors)) return;
-    void run(async () => finish(await api.resetPassword({ contact: codeSentTo, code, password })));
+    if (password.length < 8) return point('password', 'Use at least 8 letters or numbers.');
+    void run(async () => finish(await api.resetPassword({ contact: codeTo, code, password })));
   };
 
+  // ---------------- pieces ----------------
+
+  const input = (field: string) => ({
+    id: `auth-${field}`,
+    'aria-invalid': wrong?.field === field,
+    className: `${inputLook} ${wrong?.field === field ? '!border-danger' : ''}`,
+  });
+
   const passwordField = (label: string, autoComplete: string, hint?: string) => (
-    <Field id="auth-password" label={label} hint={hint} error={fieldErrors.password}>
+    <Field id="auth-password" label={label} hint={hint} error={problem('password')}>
       <div className="relative">
         <input
-          {...noteProps('password', Boolean(hint))}
-          type={showPassword ? 'text' : 'password'}
+          {...input('password')}
+          type={shown ? 'text' : 'password'}
           autoComplete={autoComplete}
           value={password}
-          onChange={edit('password', setPassword)}
-          className={`${inputClass(Boolean(fieldErrors.password))} pr-18`}
+          onChange={(e) => setPassword(e.target.value)}
+          className={`${input('password').className} pr-20`}
         />
         <button
           type="button"
-          aria-label={showPassword ? 'Hide password' : 'Show password'}
-          onClick={() => setShowPassword((v) => !v)}
-          className="absolute right-1 top-1/2 -translate-y-1/2 h-11 px-3 text-sm font-semibold text-ink-muted hover:text-ink cursor-pointer"
+          aria-label={shown ? 'Hide password' : 'Show password'}
+          onClick={() => setShown(!shown)}
+          className="absolute top-1/2 right-2 h-11 -translate-y-1/2 px-3 text-base font-semibold text-primary cursor-pointer"
         >
-          {showPassword ? 'Hide' : 'Show'}
+          {shown ? 'Hide' : 'Show'}
         </button>
       </div>
     </Field>
   );
 
   const codeField = (
-    <div className="space-y-2">
-      <Field id="auth-code" label="6-digit code" error={fieldErrors.code}>
+    <div>
+      <Field id="auth-code" label="Code" hint={testCode ? `Test mode, nothing was sent. Code: ${testCode}` : '6 digits. Look in spam if it is not there.'}>
         <input
-          {...noteProps('code')}
+          {...input('code')}
           type="text"
           inputMode="numeric"
           autoComplete="one-time-code"
           autoFocus
           maxLength={6}
           value={code}
-          onChange={(e) => {
-            setCode(e.target.value.replace(/\D/g, ''));
-            if (fieldErrors.code) setFieldErrors((prev) => ({ ...prev, code: undefined }));
-          }}
-          className={`${inputClass(Boolean(fieldErrors.code))} tabular-nums tracking-[0.4em] font-semibold`}
+          onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
+          className={`${inputLook} tabular-nums`}
         />
       </Field>
-      {testCode && (
-        <p className="text-sm text-ink-muted">
-          Test mode, no email sent. Code:{' '}
-          <span className="font-semibold text-ink tabular-nums">{testCode}</span>
-        </p>
-      )}
-      <button
-        type="button"
-        disabled={busy || resendIn > 0}
-        onClick={() => void run(() => sendCode(codeSentTo))}
-        className={`${linkButton} tabular-nums`}
-      >
-        {resendIn > 0 ? `Send a new code in ${resendIn}s` : 'Send a new code'}
-      </button>
+      <TextButton className="-ml-2 mt-1 tabular-nums" disabled={busy || resendIn > 0} onClick={() => void run(() => sendCode(codeTo))}>
+        {resendIn > 0 ? `Send it again in ${resendIn} s` : 'Send it again'}
+      </TextButton>
     </div>
   );
 
-  const heading = (title: string, text?: React.ReactNode) => (
-    <div className="space-y-1.5">
-      <h2 className="font-display text-2xl font-semibold text-ink">{title}</h2>
-      {text && <p className="text-base text-ink-muted leading-relaxed">{text}</p>}
+  const before = step === root ? undefined : BEFORE[step];
+  const back = before ? () => go(before) : onBack;
+  // A payment page already has its heading: the amount.
+  const Title = first ? 'h2' : 'h1';
+  const head = (title: string, text?: React.ReactNode) => (
+    <div className="mb-6">
+      {back && (
+        <button
+          type="button"
+          aria-label="Back"
+          onClick={back}
+          className="-ml-3 mb-1 flex h-12 w-12 items-center justify-center rounded-full text-ink hover:bg-surface-muted cursor-pointer"
+        >
+          <Icon name="arrow_back" className="text-[26px]" />
+        </button>
+      )}
+      <Title className={`font-display leading-tight font-bold text-ink ${first ? 'text-xl' : 'text-[1.75rem]'}`}>{title}</Title>
+      {text && <p className="mt-2 text-base break-words text-ink-muted">{text}</p>}
     </div>
   );
+  const notice = error && <Notice tone="bad">{error}</Notice>;
 
   return (
-    <div ref={formRef} className="space-y-6">
-      {step === 'form' && (
-        <div
-          role="tablist"
-          aria-label="Sign in or create an account"
-          className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-surface-muted"
-        >
-          {(
-            [
-              ['signin', 'Sign in'],
-              ['signup', 'Create account'],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              id={`auth-tab-${id}`}
-              aria-selected={tab === id}
-              aria-controls="auth-panel"
-              onClick={() => goTo('form', id)}
-              className={`h-11 rounded-lg text-sm font-semibold transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${
-                tab === id ? 'bg-surface-card text-ink shadow-xs' : 'text-ink-muted hover:text-ink'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+    <div ref={page}>
+      {step === 'start' && (
+        <>
+          {head('Your money, on your phone', 'Send, receive and pay with Leones. Cash out when you need to.')}
+          <div className="space-y-3">
+            <MainButton onClick={() => go('name')}>Open an account</MainButton>
+            <QuietButton onClick={() => go('signin')}>I have an account</QuietButton>
+          </div>
+          <p className="mt-5 text-center text-[15px] text-ink-muted">It is free to open.</p>
+        </>
       )}
 
-      {error && (
-        <p
-          role="alert"
-          className="px-4 py-3 rounded-xl bg-danger-soft text-danger text-sm font-medium leading-relaxed"
-        >
-          {error}
-        </p>
-      )}
-
-      <div
-        id="auth-panel"
-        role={step === 'form' ? 'tabpanel' : undefined}
-        aria-labelledby={step === 'form' ? `auth-tab-${tab}` : undefined}
-      >
-        {step === 'form' && tab === 'signin' && (
-          <form onSubmit={submitSignIn} noValidate className="space-y-5">
-            {heading('Welcome back', 'Sign in to your Anbarr Pay wallet.')}
-            <Field id="auth-identifier" label="Phone, email or Anbarr ID" error={fieldErrors.identifier}>
+      {step === 'signin' && (
+        <form onSubmit={submitSignIn} noValidate>
+          {head('Sign in')}
+          <div className="space-y-6">
+            <Field id="auth-identifier" label="Phone number, email or Anbarr ID" error={problem('identifier')}>
               <input
-                {...noteProps('identifier')}
+                {...input('identifier')}
                 type="text"
                 autoComplete="username"
                 autoCapitalize="none"
                 spellCheck={false}
                 value={identifier}
-                onChange={edit('identifier', setIdentifier)}
-                placeholder="076 123 456"
-                className={inputClass(Boolean(fieldErrors.identifier))}
+                onChange={(e) => setIdentifier(e.target.value)}
               />
             </Field>
             <div>
               {passwordField('Password', 'current-password')}
-              <button type="button" onClick={() => goTo('forgot')} className={linkButton}>
-                Forgot password?
-              </button>
+              <TextButton className="-ml-2 mt-1" onClick={() => go('forgot')}>
+                I forgot my password
+              </TextButton>
             </div>
-            <button type="submit" disabled={busy} className={primaryButton}>
-              {busy ? 'Signing in…' : 'Sign in'}
-            </button>
-          </form>
-        )}
+            {notice}
+            <MainButton type="submit" busy={busy && 'Signing in…'}>
+              Sign in
+            </MainButton>
+          </div>
+        </form>
+      )}
 
-        {step === 'form' && tab === 'signup' && (
-          <form onSubmit={submitSignUp} noValidate className="space-y-5">
-            {heading('Open your wallet', 'Free to open. You will set a PIN after this step.')}
-            <fieldset>
-              <legend className="text-sm font-semibold text-ink mb-1.5">Who is this wallet for?</legend>
-              <div className="grid grid-cols-2 gap-2">
-                {(
-                  [
-                    ['buyer', 'Myself'],
-                    ['merchant', 'My business'],
-                  ] as const
-                ).map(([value, label]) => (
-                  <label
-                    key={value}
-                    className="h-12 px-4 rounded-xl border border-border-strong bg-surface-card flex items-center gap-2.5 text-base text-ink cursor-pointer has-checked:border-primary has-checked:bg-primary-soft has-checked:font-semibold has-focus-visible:outline-2 has-focus-visible:outline-primary"
-                  >
-                    <input
-                      type="radio"
-                      name="auth-role"
-                      value={value}
-                      checked={role === value}
-                      onChange={() => setRole(value)}
-                      className="w-4 h-4 accent-primary"
-                    />
-                    {label}
-                  </label>
-                ))}
-              </div>
-            </fieldset>
-
-            <div>
-              <Field
-                id="auth-name"
-                label={role === 'merchant' ? 'Business name' : 'Full name'}
-                error={fieldErrors.name}
-              >
-                <input
-                  {...noteProps('name')}
-                  type="text"
-                  autoComplete={role === 'merchant' ? 'organization' : 'name'}
-                  value={name}
-                  onChange={edit('name', setName)}
-                  onBlur={handleNameBlur}
-                  className={inputClass(Boolean(fieldErrors.name))}
+      {step === 'name' && (
+        <form onSubmit={submitName} noValidate>
+          {head('What is your name?')}
+          <div className="space-y-6">
+            <Field id="auth-name" label={business ? 'Name of the business' : 'Full name'} error={problem('name')}>
+              <input
+                {...input('name')}
+                type="text"
+                autoComplete={business ? 'organization' : 'name'}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                onBlur={() => void suggestId()}
+              />
+            </Field>
+            {!first && (
+              <List>
+                <Row
+                  title="This is for a business"
+                  detail="Get paid on a website, and see your sales"
+                  end={<Switch on={business} label="This is for a business" onChange={() => setBusiness(!business)} />}
                 />
-              </Field>
-              {handle && !editingHandle && (
-                <p className="mt-1 text-sm text-ink-muted flex items-center flex-wrap gap-x-2">
-                  <span>
-                    Your Anbarr ID: <span className="font-semibold text-ink break-all">@{handle}</span>
-                  </span>
-                  <button type="button" onClick={() => setEditingHandle(true)} className={linkButton}>
-                    Change
-                  </button>
-                </p>
-              )}
-            </div>
-
-            {editingHandle && (
+              </List>
+            )}
+            {choosing ? (
               <Field
                 id="auth-handle"
                 label="Your Anbarr ID"
-                hint={handleNote || 'Small letters, numbers and _ only.'}
-                error={fieldErrors.handle}
+                hint="People type this to send you money. Small letters, numbers and _ only."
+                error={problem('handle')}
               >
                 <input
-                  {...noteProps('handle', true)}
+                  {...input('handle')}
                   type="text"
-                  autoFocus
                   autoCapitalize="none"
                   autoComplete="off"
                   spellCheck={false}
                   value={handle}
-                  onChange={(e) => {
-                    setHandle(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 24));
-                    setHandleNote(null);
-                    if (fieldErrors.handle) setFieldErrors((prev) => ({ ...prev, handle: undefined }));
-                  }}
-                  onBlur={() => void settleHandle(handle, true)}
-                  className={inputClass(Boolean(fieldErrors.handle))}
+                  onChange={(e) => setHandle(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 24))}
                 />
               </Field>
+            ) : (
+              handle && (
+                <p className="flex flex-wrap items-center gap-x-1 text-base text-ink-muted">
+                  <span>
+                    People will send you money at <strong className="break-all text-ink">@{handle}</strong>
+                  </span>
+                  <TextButton onClick={() => setChoosing(true)}>Change</TextButton>
+                </p>
+              )
             )}
+            {notice}
+            <MainButton type="submit" busy={busy && 'One moment…'}>
+              Continue
+            </MainButton>
+          </div>
+        </form>
+      )}
 
-            <Field id="auth-phone" label="Mobile number" error={fieldErrors.phone}>
+      {step === 'reach' && (
+        <form onSubmit={submitReach} noValidate>
+          {head('How do we reach you?')}
+          <div className="space-y-6">
+            <Field id="auth-phone" label="Phone number" error={problem('phone')}>
               <input
-                {...noteProps('phone')}
+                {...input('phone')}
                 type="tel"
                 autoComplete="tel"
                 value={phone}
-                onChange={edit('phone', setPhone)}
-                placeholder="076 123 456"
-                className={inputClass(Boolean(fieldErrors.phone))}
+                onChange={(e) => setPhone(e.target.value)}
+                placeholder="076 123456"
               />
             </Field>
-
-            <Field id="auth-email" label="Email" error={fieldErrors.email}>
-              <input
-                {...noteProps('email')}
-                type="email"
-                autoComplete="email"
-                value={email}
-                onChange={edit('email', setEmail)}
-                className={inputClass(Boolean(fieldErrors.email))}
-              />
+            <Field id="auth-email" label="Email" error={problem('email')}>
+              <input {...input('email')} type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} />
             </Field>
+            {notice}
+            <MainButton type="submit">Continue</MainButton>
+          </div>
+        </form>
+      )}
 
-            {passwordField('Password', 'new-password', 'At least 8 characters. You will choose a PIN next.')}
-
-            <div className="flex items-start gap-3">
-              <button
-                type="button"
-                role="switch"
-                aria-checked={acceptedTerms}
-                aria-labelledby="auth-terms-label"
-                onClick={() => {
-                  setAcceptedTerms((v) => !v);
-                  setError(null);
-                }}
-                className={`relative mt-0.5 h-7 w-12 shrink-0 rounded-full border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${
-                  acceptedTerms ? 'bg-primary border-primary' : 'bg-surface-muted border-border-strong'
-                }`}
-              >
-                <span
-                  aria-hidden="true"
-                  className={`absolute top-0.5 left-0.5 h-5.5 w-5.5 rounded-full bg-white shadow-xs transition-transform ${
-                    acceptedTerms ? 'translate-x-5' : ''
-                  }`}
-                />
-              </button>
-              <span
-                id="auth-terms-label"
-                onClick={() => setAcceptedTerms((v) => !v)}
-                className="text-sm text-ink-muted leading-relaxed cursor-pointer select-none"
-              >
-                I accept the Anbarr Pay{' '}
-                <a
-                  href="/terms"
-                  target="_blank"
-                  rel="noreferrer"
-                  onClick={(event) => event.stopPropagation()}
-                  className="font-semibold text-primary underline-offset-2 hover:underline"
-                >
-                  Terms of Service
+      {step === 'password' && (
+        <form onSubmit={submitPassword} noValidate>
+          {head('Make a password', 'You need it when you get a new phone. After this you choose a short PIN for every day.')}
+          <div className="space-y-6">
+            {passwordField('Password', 'new-password', 'At least 8 letters or numbers.')}
+            <div className="flex items-center gap-4">
+              <Switch on={agreed} label="I agree to the Terms and the Privacy Policy" onChange={() => setAgreed(!agreed)} />
+              <p className="text-base text-ink">
+                I agree to the{' '}
+                <a href="/terms" target="_blank" rel="noreferrer" className="font-semibold text-primary underline">
+                  Terms
                 </a>{' '}
-                and{' '}
-                <a
-                  href="/privacy"
-                  target="_blank"
-                  rel="noreferrer"
-                  onClick={(event) => event.stopPropagation()}
-                  className="font-semibold text-primary underline-offset-2 hover:underline"
-                >
+                and the{' '}
+                <a href="/privacy" target="_blank" rel="noreferrer" className="font-semibold text-primary underline">
                   Privacy Policy
                 </a>
-                .
-              </span>
+              </p>
             </div>
+            {notice}
+            <MainButton type="submit" disabled={!agreed} busy={busy && 'One moment…'}>
+              Open my account
+            </MainButton>
+          </div>
+        </form>
+      )}
 
-            <button type="submit" disabled={busy || !acceptedTerms} className={primaryButton}>
-              {busy ? 'One moment…' : 'Create account'}
-            </button>
-          </form>
-        )}
-
-        {step === 'confirm-email' && (
-          <form onSubmit={submitEmailCode} noValidate className="space-y-5">
-            {heading(
-              'Check your email',
-              <>
-                We sent a code to <span className="font-semibold text-ink break-all">{codeSentTo}</span>.
-                Look in spam if it is not there.
-              </>,
-            )}
+      {step === 'code' && (
+        <form onSubmit={submitCode} noValidate>
+          {head('Check your email', <>We sent a code to {codeTo}.</>)}
+          <div className="space-y-6">
             {codeField}
-            <button type="submit" disabled={busy} className={primaryButton}>
-              {busy ? 'Checking…' : 'Confirm and create account'}
-            </button>
-            <button type="button" onClick={() => goTo('form', 'signup')} className={linkButton}>
-              Back to my details
-            </button>
-          </form>
-        )}
+            {notice}
+            <MainButton type="submit" disabled={code.length < 6} busy={busy && 'Checking…'}>
+              Continue
+            </MainButton>
+          </div>
+        </form>
+      )}
 
-        {step === 'forgot' &&
-          (options && !options.codes.email && !options.codes.phone ? (
-            <div className="space-y-5">
-              {heading(
-                'We cannot reset passwords yet',
-                'A reset needs a code sent to your email, and those emails are not switched on yet. Your account and money are not affected.',
-              )}
-              <button type="button" onClick={() => goTo('form', 'signin')} className={primaryButton}>
-                Back to sign in
-              </button>
-            </div>
-          ) : (
-            <form onSubmit={submitForgot} noValidate className="space-y-5">
-              {heading('Reset your password', 'We will send a code to the email on your account.')}
-              <Field id="auth-identifier" label="Email" error={fieldErrors.identifier}>
+      {step === 'forgot' &&
+        (options && !options.codes.email && !options.codes.phone ? (
+          <>
+            {head(
+              'We cannot do this yet',
+              'A new password needs a code sent to your email, and those emails are not switched on. Your account and your money are not affected.',
+            )}
+            <MainButton onClick={() => go('signin')}>OK</MainButton>
+          </>
+        ) : (
+          <form onSubmit={submitForgot} noValidate>
+            {head('Make a new password', 'We send a code to your email first.')}
+            <div className="space-y-6">
+              <Field id="auth-identifier" label="Your email" error={problem('identifier')}>
                 <input
-                  {...noteProps('identifier')}
+                  {...input('identifier')}
                   type="text"
                   inputMode="email"
                   autoComplete="email"
                   autoCapitalize="none"
-                  autoFocus
                   value={identifier}
-                  onChange={edit('identifier', setIdentifier)}
-                  className={inputClass(Boolean(fieldErrors.identifier))}
+                  onChange={(e) => setIdentifier(e.target.value)}
                 />
               </Field>
-              <button type="submit" disabled={busy} className={primaryButton}>
-                {busy ? 'Sending…' : 'Send code'}
-              </button>
-              <button type="button" onClick={() => goTo('form', 'signin')} className={linkButton}>
-                Back to sign in
-              </button>
-            </form>
-          ))}
-
-        {step === 'new-password' && (
-          <form onSubmit={submitNewPassword} noValidate className="space-y-5">
-            {heading(
-              'Choose a new password',
-              <>
-                If <span className="font-semibold text-ink break-all">{codeSentTo}</span> has an account, a
-                code is on its way.
-              </>,
-            )}
-            {codeField}
-            {passwordField('New password', 'new-password', 'At least 8 characters. You will choose a new PIN next.')}
-            <button type="submit" disabled={busy} className={primaryButton}>
-              {busy ? 'Saving…' : 'Save and sign in'}
-            </button>
-            <button type="button" onClick={() => goTo('form', 'signin')} className={linkButton}>
-              Back to sign in
-            </button>
+              {notice}
+              <MainButton type="submit" busy={busy && 'Sending…'}>
+                Send me a code
+              </MainButton>
+            </div>
           </form>
-        )}
-      </div>
+        ))}
+
+      {step === 'new-password' && (
+        <form onSubmit={submitNewPassword} noValidate>
+          {head('Make a new password', <>If {codeTo} has an account, a code is on its way.</>)}
+          <div className="space-y-6">
+            {codeField}
+            {passwordField('New password', 'new-password', 'At least 8 letters or numbers. You choose a new PIN next.')}
+            {notice}
+            <MainButton type="submit" disabled={code.length < 6} busy={busy && 'Saving…'}>
+              Save and sign in
+            </MainButton>
+          </div>
+        </form>
+      )}
     </div>
   );
 };

@@ -171,7 +171,7 @@ export function PayFlow<R extends PaymentOutcome>({ plan, snapshot, onSnapshotUp
       target: plan.target,
       amount,
       title: plan.confirm,
-      subtitle: [detail, fee > 0 ? `fee ${formatSLE(fee)} · ${formatSLE(total)} in total` : 'no fee'].filter(Boolean).join(' · '),
+      subtitle: [detail, fee > 0 ? `Fee ${formatSLE(fee)}. ${formatSLE(total)} in total.` : 'No fee'].filter(Boolean).join('\n'),
       onAuthorized: (scaToken) => deliver({ amount, note: note.trim(), scaToken, key: key.current }),
     });
   };
@@ -215,7 +215,7 @@ export function PayFlow<R extends PaymentOutcome>({ plan, snapshot, onSnapshotUp
         >
           Check now
         </MainButton>
-        <QuietButton onClick={() => onOpen('activity')}>See my last payments</QuietButton>
+        <QuietButton onClick={() => onOpen('activity', undefined, true)}>See my last payments</QuietButton>
       </Result>
     );
   }
@@ -227,11 +227,14 @@ export function PayFlow<R extends PaymentOutcome>({ plan, snapshot, onSnapshotUp
       : moving && plan.onItsWay
         ? plan.onItsWay(outcome.amount)
         : plan.done(outcome.amount, outcome.result);
-    const { transaction } = outcome.result;
+    const { result } = outcome;
+    const transaction = result.transaction ?? result.snapshot.transactions.find((tx) => tx.id === movement?.transactionId);
     return (
       <Result tone={failed ? 'bad' : moving ? 'waiting' : 'good'} title={words.title} detail={words.detail} extra={words.extra}>
         <MainButton onClick={onDone}>Done</MainButton>
-        {transaction && !failed && <QuietButton onClick={() => onOpen('receipt', { transaction })}>See receipt</QuietButton>}
+        {transaction && !failed && (
+          <QuietButton onClick={() => onOpen('receipt', { transaction }, true)}>See receipt</QuietButton>
+        )}
       </Result>
     );
   }

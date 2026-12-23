@@ -1,45 +1,40 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { useBackSteps } from '../../lib/backButton';
 import { api } from '../../lib/api';
-import type { FundraiserCampaign, FundraiserCategory, LedgerTransaction, WorkspaceSnapshot } from '../../types';
+import type { FundraiserCampaign, FundraiserCategory, OpenScreen, WorkspaceSnapshot } from '../../types';
+import { amountFrom, AmountInput, Empty, Field, inputLook, MainButton, Notice, Page, QuietButton, TextButton, Waiting } from '../ui';
 import { FundraiserPage } from './FundraiserPage';
-import { CATEGORIES, fieldClass, FundraiserCard, Icon, preparePhoto } from './shared';
+import { CATEGORIES, FundraiserCard, Icon, preparePhoto } from './shared';
 
 interface FundraisersHomeProps {
-  snapshot: WorkspaceSnapshot | null;
-  /** Open this fundraiser first (from a shared link the person signed in to give to). */
-  initialFundraiserId?: string | null;
+  snapshot: WorkspaceSnapshot;
+  /** Open this fundraiser first: from a shared link the person signed in to give to. */
+  first: string | null;
   onSnapshotUpdate: (snapshot: WorkspaceSnapshot, toast?: string) => void;
+  onOpen: OpenScreen;
   onBack: () => void;
-  onSignIn: () => void;
 }
 
-/** Services → Fundraisers: start one, see your own, and find others to support. */
-export const FundraisersHome: React.FC<FundraisersHomeProps> = ({
-  snapshot,
-  initialFundraiserId,
-  onSnapshotUpdate,
-  onBack,
-  onSignIn,
-}) => {
-  const [campaigns, setCampaigns] = useState<FundraiserCampaign[]>([]);
-  const [mine, setMine] = useState<FundraiserCampaign[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState(false);
-  const [filter, setFilter] = useState<'All' | FundraiserCategory>('All');
-  const [openId, setOpenId] = useState<string | null>(initialFundraiserId ?? null);
-  const [justCreated, setJustCreated] = useState(false);
+/** With this many, people look for a kind. With fewer, they look at all of them. */
+const MANY = 8;
+
+/** Services → Fundraisers: start one, see your own, and find others to give to. */
+export const FundraisersHome: React.FC<FundraisersHomeProps> = ({ snapshot, first, onSnapshotUpdate, onOpen, onBack }) => {
+  const [found, setFound] = useState<{ others: FundraiserCampaign[]; mine: FundraiserCampaign[] } | null>(null);
+  const [problem, setProblem] = useState(false);
+  const [kind, setKind] = useState<FundraiserCategory | null>(null);
+  const [openId, setOpenId] = useState<string | null>(first);
+  const [justStarted, setJustStarted] = useState(false);
   const [starting, setStarting] = useState(false);
+  useBackSteps(openId ? 1 : 0);
 
   const load = useCallback(async () => {
+    setProblem(false);
     try {
-      const res = await api.listFundraisers();
-      setCampaigns(res.campaigns);
-      setMine(res.myCampaigns);
-      setLoadError(false);
+      const { campaigns, myCampaigns } = await api.listFundraisers();
+      setFound({ others: campaigns.filter((one) => !one.isOwner), mine: myCampaigns });
     } catch {
-      setLoadError(true);
-    } finally {
-      setLoading(false);
+      setProblem(true);
     }
   }, []);
 
@@ -47,173 +42,128 @@ export const FundraisersHome: React.FC<FundraisersHomeProps> = ({
     void load();
   }, [load]);
 
-  useEffect(() => {
-    if (initialFundraiserId) setOpenId(initialFundraiserId);
-  }, [initialFundraiserId]);
-
-  const open = (id: string, created = false) => {
-    setJustCreated(created);
+  const open = (id: string, started = false) => {
+    setJustStarted(started);
     setOpenId(id);
     window.scrollTo({ top: 0, behavior: 'instant' });
   };
 
   if (openId) {
     return (
-      <div className="-mx-4 sm:-mx-6 lg:-mx-8">
-        <FundraiserPage
-          key={openId}
-          fundraiserId={openId}
-          snapshot={snapshot}
-          justCreated={justCreated}
-          onSnapshotUpdate={onSnapshotUpdate}
-          onSignIn={onSignIn}
-          onBack={() => {
-            setOpenId(null);
-            setJustCreated(false);
-            void load();
-          }}
-        />
-      </div>
-    );
-  }
-
-  if (starting) {
-    return (
-      <StartFundraiserForm
+      <FundraiserPage
+        key={openId}
+        fundraiserId={openId}
         snapshot={snapshot}
-        onCancel={() => setStarting(false)}
-        onCreated={(c, snap) => {
-          setStarting(false);
-          onSnapshotUpdate(snap);
+        justCreated={justStarted}
+        onSnapshotUpdate={onSnapshotUpdate}
+        onOpen={onOpen}
+        onBack={() => {
+          setOpenId(null);
           void load();
-          open(c.id, true);
         }}
       />
     );
   }
 
-  const shown = filter === 'All' ? campaigns : campaigns.filter((c) => c.category === filter);
+  if (starting) {
+    return (
+      <StartFundraiser
+        onBack={() => setStarting(false)}
+        onStarted={(campaign, next) => {
+          setStarting(false);
+          onSnapshotUpdate(next);
+          open(campaign.id, true);
+        }}
+      />
+    );
+  }
+
+  const others = found?.others ?? [];
+  const kinds = others.length > MANY ? CATEGORIES.filter(({ id }) => others.some((one) => one.category === id)) : [];
+  const shown = kind ? others.filter((one) => one.category === kind) : others;
 
   return (
-    <div className="space-y-6">
-      <section className="rounded-3xl bg-hero text-on-hero p-6 sm:p-7 flex flex-col sm:flex-row sm:items-center justify-between gap-5">
-        <div className="space-y-1.5 max-w-xl">
-          <h2 className="font-display text-xl sm:text-2xl font-bold tracking-tight">Raise money for what matters</h2>
-          <p className="text-sm text-white/85">
-            Medical bills, school fees, a funeral, a community project. Share your page on WhatsApp; friends and family give from Anbarr Pay, Orange Money or Afrimoney.
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={() => (snapshot ? setStarting(true) : onSignIn())}
-          className="min-h-[48px] px-6 rounded-full bg-coral text-on-coral text-base font-bold font-display hover:brightness-105 cursor-pointer whitespace-nowrap shrink-0"
-        >
-          Start a fundraiser
-        </button>
-      </section>
+    <Page title="Fundraisers" hint="Ask people for help, or help someone." onBack={onBack}>
+      <div className="space-y-8">
+        <MainButton onClick={() => setStarting(true)}>Start a fundraiser</MainButton>
 
-      {mine.length > 0 && (
-        <section aria-labelledby="mine-title" className="space-y-3">
-          <h2 id="mine-title" className="font-display text-lg font-bold text-ink">
-            Your fundraisers
-          </h2>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            {mine.map((c) => (
-              <FundraiserCard key={c.id} campaign={c} onOpen={() => open(c.id)} showStatus />
-            ))}
+        {problem ? (
+          <div className="space-y-4">
+            <Notice tone="bad">Fundraisers could not load. Check your internet.</Notice>
+            <QuietButton onClick={() => void load()}>Try again</QuietButton>
           </div>
-        </section>
-      )}
-
-      <section aria-labelledby="discover-title" className="space-y-3">
-        <div className="flex items-end justify-between gap-3">
-          <h2 id="discover-title" className="font-display text-lg font-bold text-ink">
-            Fundraisers near you
-          </h2>
-        </div>
-        <div className="flex gap-2 overflow-x-auto pb-1 -mx-1 px-1" role="group" aria-label="Filter by category">
-          {(['All', ...CATEGORIES.map((c) => c.id)] as const).map((c) => (
-            <button
-              key={c}
-              type="button"
-              onClick={() => setFilter(c)}
-              aria-pressed={filter === c}
-              className={`shrink-0 h-10 px-4 rounded-full text-sm font-semibold cursor-pointer border ${
-                filter === c ? 'bg-ink text-surface border-ink' : 'bg-surface-card text-ink border-border hover:bg-surface-muted'
-              }`}
-            >
-              {c}
-            </button>
-          ))}
-        </div>
-
-        {loading ? (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4" aria-busy="true">
-            {[0, 1, 2].map((i) => (
-              <div key={i} className="h-72 rounded-2xl bg-surface-muted animate-pulse" />
-            ))}
-          </div>
-        ) : loadError ? (
-          <div className="p-4 rounded-2xl bg-surface-card border border-border text-sm text-ink flex items-center justify-between gap-3">
-            Fundraisers could not load.
-            <button type="button" onClick={() => void load()} className="h-10 px-4 rounded-full bg-primary text-on-primary text-sm font-semibold cursor-pointer">
-              Try again
-            </button>
-          </div>
-        ) : shown.length === 0 ? (
-          <div className="p-6 rounded-3xl bg-surface-card border border-border text-center space-y-2">
-            <span className="mx-auto w-12 h-12 rounded-full bg-primary-soft text-primary flex items-center justify-center">
-              <Icon name="volunteer_activism" size={24} />
-            </span>
-            <p className="text-sm font-semibold text-ink">{filter === 'All' ? 'No fundraisers yet' : `No ${filter.toLowerCase()} fundraisers right now`}</p>
-            <p className="text-sm text-ink-muted">Start one and share it with the people who care.</p>
-          </div>
+        ) : !found ? (
+          <Waiting>Looking for fundraisers…</Waiting>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            {shown.map((c) => (
-              <FundraiserCard key={c.id} campaign={c} onOpen={() => open(c.id)} />
-            ))}
-          </div>
+          <>
+            {found.mine.length > 0 && (
+              <section>
+                <h2 className="mb-3 font-display text-base font-semibold text-ink">Yours</h2>
+                <div className="space-y-4">
+                  {found.mine.map((one) => (
+                    <FundraiserCard key={one.id} campaign={one} onOpen={() => open(one.id)} showStatus />
+                  ))}
+                </div>
+              </section>
+            )}
+            <section>
+              <h2 className="mb-3 font-display text-base font-semibold text-ink">Help someone</h2>
+              {kinds.length > 1 && (
+                <label className="mb-4 block">
+                  <span className="sr-only">Show only</span>
+                  <select value={kind ?? ''} onChange={(e) => setKind((e.target.value || null) as FundraiserCategory | null)} className={inputLook}>
+                    <option value="">All of them</option>
+                    {kinds.map(({ id }) => (
+                      <option key={id}>{id}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {shown.length === 0 ? (
+                <Empty>Nobody else is raising money right now.</Empty>
+              ) : (
+                <div className="space-y-4">
+                  {shown.map((one) => (
+                    <FundraiserCard key={one.id} campaign={one} onOpen={() => open(one.id)} />
+                  ))}
+                </div>
+              )}
+            </section>
+          </>
         )}
-      </section>
-    </div>
+      </div>
+    </Page>
   );
 };
 
-// ---------------------------------------------------------------- start
+const dayFromNow = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
 
-const StartFundraiserForm: React.FC<{
-  snapshot: WorkspaceSnapshot | null;
-  onCancel: () => void;
-  onCreated: (campaign: FundraiserCampaign, snapshot: WorkspaceSnapshot) => void;
-}> = ({ snapshot, onCancel, onCreated }) => {
+const StartFundraiser: React.FC<{
+  onBack: () => void;
+  onStarted: (campaign: FundraiserCampaign, snapshot: WorkspaceSnapshot) => void;
+}> = ({ onBack, onStarted }) => {
   const [title, setTitle] = useState('');
-  const [story, setStory] = useState('');
   const [goal, setGoal] = useState('');
-  const [category, setCategory] = useState<FundraiserCategory>('Medical');
-  const [forSomeoneElse, setForSomeoneElse] = useState(false);
+  const [story, setStory] = useState('');
+  const [photo, setPhoto] = useState<{ file: Blob; url: string } | null>(null);
+  const [more, setMore] = useState(false);
   const [beneficiary, setBeneficiary] = useState('');
+  const [category, setCategory] = useState<FundraiserCategory>('Other');
   const [location, setLocation] = useState('');
   const [endsAt, setEndsAt] = useState('');
-  const [photo, setPhoto] = useState<Blob | null>(null);
-  const [photoPreview, setPhotoPreview] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => () => {
-    if (photoPreview) URL.revokeObjectURL(photoPreview);
-  }, [photoPreview]);
-
-  const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
-  const inAYear = new Date(Date.now() + 365 * 86_400_000).toISOString().slice(0, 10);
+    if (photo) URL.revokeObjectURL(photo.url);
+  }, [photo]);
 
   const choosePhoto = async (file: File | undefined) => {
     if (!file) return;
     setError(null);
     try {
-      const blob = await preparePhoto(file);
-      setPhoto(blob);
-      setPhotoPreview(URL.createObjectURL(blob));
+      const small = await preparePhoto(file);
+      setPhoto({ file: small, url: URL.createObjectURL(small) });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'That photo could not be used.');
     }
@@ -221,177 +171,103 @@ const StartFundraiserForm: React.FC<{
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const goalAmount = amountFrom(goal);
+    if (title.trim().length < 6) return setError('Say what it is for in a few words.');
+    if (!goalAmount || goalAmount < 10) return setError('Ask for at least SLE 10.');
+    if (story.trim().length < 20) return setError('Tell people a little more about why you need it.');
     setError(null);
-    const goalNum = Number(goal);
-    if (title.trim().length < 6) return setError('Give your fundraiser a title of at least 6 characters.');
-    if (!Number.isFinite(goalNum) || goalNum < 10) return setError('Set a goal of at least SLE 10.');
-    if (story.trim().length < 20) return setError('Tell people why you are raising money (at least 20 characters).');
     setBusy(true);
     try {
-      const res = await api.createFundraiser({
+      const made = await api.createFundraiser({
         title: title.trim(),
         story: story.trim(),
-        goalAmount: goalNum,
+        goalAmount,
         category,
-        beneficiaryName: forSomeoneElse ? beneficiary.trim() || undefined : undefined,
+        beneficiaryName: beneficiary.trim() || undefined,
         location: location.trim() || undefined,
         endsAt: endsAt || undefined,
       });
-      let campaign = res.campaign;
-      if (photo) {
-        try {
-          campaign = (await api.uploadFundraiserPhoto(campaign.id, photo)).campaign;
-        } catch {
-          // The fundraiser exists; the photo can be added again from its page.
-        }
-      }
-      onCreated(campaign, res.snapshot);
+      // The fundraiser exists now. If the photo does not arrive, it can be added from its page.
+      const withPhoto = photo && (await api.uploadFundraiserPhoto(made.campaign.id, photo.file).catch(() => null));
+      onStarted(withPhoto?.campaign ?? made.campaign, made.snapshot);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Your fundraiser could not be started. Try again.');
+      setError(err instanceof Error ? err.message : 'That did not work. Please try again.');
       setBusy(false);
     }
   };
 
   return (
-    <form onSubmit={submit} className="max-w-2xl mx-auto bg-surface-card border border-border rounded-3xl p-5 sm:p-7 space-y-5" noValidate>
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <h2 className="font-display text-xl font-bold text-ink">Start a fundraiser</h2>
-          <p className="text-sm text-ink-muted mt-0.5">It takes two minutes. You can add updates later.</p>
-        </div>
-        <button type="button" onClick={onCancel} aria-label="Cancel" className="w-10 h-10 rounded-full hover:bg-surface-muted flex items-center justify-center text-ink-muted cursor-pointer">
-          <Icon name="close" />
-        </button>
-      </div>
-
-      <div>
-        <label htmlFor="fnd-title" className="block text-sm font-semibold text-ink mb-1.5">
-          Title
-        </label>
-        <input
-          id="fnd-title"
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          maxLength={90}
-          placeholder="e.g. Help Mama Adama get her surgery"
-          className={fieldClass}
-          required
-        />
-      </div>
-
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        <div>
-          <label htmlFor="fnd-goal" className="block text-sm font-semibold text-ink mb-1.5">
-            Goal (SLE)
-          </label>
+    <Page title="Start a fundraiser" onBack={onBack} inner>
+      <form onSubmit={submit} className="space-y-6" noValidate>
+        <Field id="fnd-title" label="What is it for?">
           <input
-            id="fnd-goal"
-            inputMode="decimal"
-            value={goal}
-            onChange={(e) => setGoal(e.target.value.replace(/[^\d.]/g, ''))}
-            placeholder="5,000"
-            className={`${fieldClass} tabular-nums`}
-            required
+            id="fnd-title"
+            maxLength={90}
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="Surgery for Mama Adama"
+            className={inputLook}
           />
-        </div>
-        <div>
-          <label htmlFor="fnd-category" className="block text-sm font-semibold text-ink mb-1.5">
-            Category
-          </label>
-          <select id="fnd-category" value={category} onChange={(e) => setCategory(e.target.value as FundraiserCategory)} className={fieldClass}>
-            {CATEGORIES.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.id}
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
+        </Field>
+        <Field id="fnd-goal" label="How much do you need?">
+          <AmountInput id="fnd-goal" value={goal} onChange={setGoal} />
+        </Field>
+        <Field id="fnd-story" label="Tell people why" hint="Who it is for, what happened, and what the money will pay for.">
+          <textarea
+            id="fnd-story"
+            maxLength={5000}
+            rows={5}
+            value={story}
+            onChange={(e) => setStory(e.target.value)}
+            className={`${inputLook} h-auto py-3.5`}
+          />
+        </Field>
 
-      <div>
-        <label htmlFor="fnd-story" className="block text-sm font-semibold text-ink mb-1.5">
-          Your story
-        </label>
-        <textarea
-          id="fnd-story"
-          value={story}
-          onChange={(e) => setStory(e.target.value)}
-          maxLength={5000}
-          rows={6}
-          placeholder="Who is this for, what happened, and how will the money be used?"
-          className={`${fieldClass} py-3 min-h-[160px]`}
-          required
-        />
-        <div className="mt-1 text-xs text-ink-muted text-right tabular-nums">{story.length} / 5000</div>
-      </div>
-
-      <div>
-        <span className="block text-sm font-semibold text-ink mb-1.5">
-          Photo <span className="font-normal text-ink-muted">(optional, shows when you share the link)</span>
-        </span>
         <label className="block cursor-pointer">
-          <input type="file" accept="image/jpeg,image/png,image/webp" className="sr-only" onChange={(e) => void choosePhoto(e.target.files?.[0])} />
-          {photoPreview ? (
-            <span className="block relative aspect-[16/9] rounded-2xl overflow-hidden bg-surface-muted">
-              <img src={photoPreview} alt="Your chosen photo" className="w-full h-full object-cover" />
-              <span className="absolute bottom-2 right-2 h-9 px-3 rounded-full bg-ink/70 text-white text-xs font-semibold inline-flex items-center gap-1">
-                <Icon name="edit" size={16} /> Change
-              </span>
-            </span>
-          ) : (
-            <span className="flex flex-col items-center justify-center gap-1.5 aspect-[16/7] rounded-2xl border-2 border-dashed border-border-strong bg-surface-muted text-ink-muted">
-              <Icon name="add_a_photo" size={28} />
-              <span className="text-sm font-semibold">Add a photo</span>
-            </span>
-          )}
+          <input
+            type="file"
+            accept="image/jpeg,image/png,image/webp"
+            className="peer sr-only"
+            onChange={(e) => void choosePhoto(e.target.files?.[0])}
+          />
+          {photo && <img src={photo.url} alt="The photo you chose" className="mb-2 aspect-[16/9] w-full rounded-3xl object-cover" />}
+          <span className="flex min-h-14 items-center justify-center gap-2 rounded-full border border-border-strong bg-surface-card text-base font-semibold text-ink peer-focus-visible:outline-2 peer-focus-visible:outline-primary">
+            <Icon name="add_a_photo" />
+            {photo ? 'Change the photo' : 'Add a photo'}
+          </span>
         </label>
-      </div>
 
-      <label className="flex items-center gap-3 min-h-[44px] cursor-pointer">
-        <input type="checkbox" checked={forSomeoneElse} onChange={(e) => setForSomeoneElse(e.target.checked)} className="w-5 h-5 accent-[var(--color-primary)]" />
-        <span className="text-sm text-ink">I am raising money for someone else</span>
-      </label>
-      {forSomeoneElse && (
-        <div>
-          <label htmlFor="fnd-beneficiary" className="block text-sm font-semibold text-ink mb-1.5">
-            Who is it for?
-          </label>
-          <input id="fnd-beneficiary" value={beneficiary} onChange={(e) => setBeneficiary(e.target.value)} maxLength={80} placeholder="Their name" className={fieldClass} />
-        </div>
-      )}
+        {more ? (
+          <>
+            <Field id="fnd-beneficiary" label="Who is it for, if not for you?">
+              <input id="fnd-beneficiary" maxLength={80} value={beneficiary} onChange={(e) => setBeneficiary(e.target.value)} placeholder="Their name" className={inputLook} />
+            </Field>
+            <Field id="fnd-category" label="What kind is it?">
+              <select id="fnd-category" value={category} onChange={(e) => setCategory(e.target.value as FundraiserCategory)} className={inputLook}>
+                {CATEGORIES.map(({ id }) => (
+                  <option key={id}>{id}</option>
+                ))}
+              </select>
+            </Field>
+            <Field id="fnd-location" label="Town">
+              <input id="fnd-location" maxLength={80} value={location} onChange={(e) => setLocation(e.target.value)} placeholder="Kenema" className={inputLook} />
+            </Field>
+            <Field id="fnd-ends" label="Last day to give">
+              <input id="fnd-ends" type="date" min={dayFromNow(1)} max={dayFromNow(365)} value={endsAt} onChange={(e) => setEndsAt(e.target.value)} className={inputLook} />
+            </Field>
+          </>
+        ) : (
+          <TextButton className="-ml-2" onClick={() => setMore(true)}>
+            Add a name, a town or a last day
+          </TextButton>
+        )}
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        <div>
-          <label htmlFor="fnd-location" className="block text-sm font-semibold text-ink mb-1.5">
-            Town <span className="font-normal text-ink-muted">(optional)</span>
-          </label>
-          <input id="fnd-location" value={location} onChange={(e) => setLocation(e.target.value)} maxLength={80} placeholder="e.g. Kenema" className={fieldClass} />
-        </div>
-        <div>
-          <label htmlFor="fnd-ends" className="block text-sm font-semibold text-ink mb-1.5">
-            End date <span className="font-normal text-ink-muted">(optional)</span>
-          </label>
-          <input id="fnd-ends" type="date" min={tomorrow} max={inAYear} value={endsAt} onChange={(e) => setEndsAt(e.target.value)} className={fieldClass} />
-        </div>
-      </div>
-
-      {error && (
-        <div className="p-3 rounded-xl bg-danger-soft text-danger text-sm" role="alert">
-          {error}
-        </div>
-      )}
-
-      <div className="flex flex-col-reverse sm:flex-row gap-3">
-        <button type="button" onClick={onCancel} className="h-12 px-6 rounded-full border border-border text-base font-semibold text-ink hover:bg-surface-muted cursor-pointer">
-          Cancel
-        </button>
-        <button type="submit" disabled={busy || !snapshot} className="flex-1 min-h-[48px] rounded-full bg-primary text-on-primary text-base font-semibold font-display disabled:opacity-60 cursor-pointer">
-          {busy ? 'Starting…' : 'Start fundraiser'}
-        </button>
-      </div>
-      <p className="text-xs text-ink-muted">
-        Donations are held on your fundraiser until you withdraw them to your wallet. Anbarr Pay takes no fee.
-      </p>
-    </form>
+        {error && <Notice tone="bad">{error}</Notice>}
+        <MainButton type="submit" busy={busy && 'Starting…'}>
+          Start
+        </MainButton>
+        <p className="text-[15px] text-ink-muted">No fee. The money waits on your fundraiser until you move it to your wallet.</p>
+      </form>
+    </Page>
   );
 };

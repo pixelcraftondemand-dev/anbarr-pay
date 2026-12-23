@@ -252,7 +252,7 @@ test('POST /api/transfers enforces standard daily limit and unlocks higher limit
     const thirdRes = await authorizeAndSend(100);
     assert.equal(thirdRes.status, 400);
     const thirdBody = (await thirdRes.json()) as { error: string };
-    assert.match(thirdBody.error, /Daily limit of SLE 5,000 exceeded/i);
+    assert.match(thirdBody.error, /limit is SLE 5,000 in one day/);
 
     // Complete KYC verification upgrade
     const kycRes = await fetch(`${baseUrl}/api/me/kyc`, {

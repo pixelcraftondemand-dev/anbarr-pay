@@ -44,7 +44,8 @@ export const ReceiptScreen: React.FC<ScreenProps> = ({ snapshot, openWith, onOpe
   const [icon, colour] = state ? RESULT[state.tone] : (['check_circle', 'text-success'] as const);
   const share = shareSheet();
   const order = tx.orderId && snapshot.orders.find((one) => one.id === tx.orderId);
-  const note = tx.note && tx.note !== what && tx.note !== title ? tx.note : null;
+  // The server writes "Wallet transfer" when the person who paid wrote nothing.
+  const note = tx.note && ![what, title, 'Wallet transfer'].includes(tx.note) ? tx.note : null;
 
   return (
     <Page title={title} hint={what} onBack={onBack}>

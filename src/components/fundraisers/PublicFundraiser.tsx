@@ -21,7 +21,7 @@ export const PublicFundraiser: React.FC<{
             Anbarr Pay
           </a>
           {!snapshot && (
-            <button type="button" onClick={signIn} className="h-10 px-4 rounded-full border border-border text-sm font-semibold text-ink hover:bg-surface-muted cursor-pointer">
+            <button type="button" onClick={signIn} className="h-11 px-4 rounded-full border border-border-strong text-base font-semibold text-ink hover:bg-surface-muted cursor-pointer">
               Sign in
             </button>
           )}
@@ -32,7 +32,7 @@ export const PublicFundraiser: React.FC<{
       </main>
       <footer className="border-t border-border pb-24 lg:pb-0">
         <div className="mx-auto max-w-5xl px-4 sm:px-6 py-6 flex flex-wrap items-center justify-between gap-3 text-sm text-ink-muted">
-          <span>Raise money with Anbarr Pay. No fee on donations.</span>
+          <span>Raise money with Anbarr Pay. No fee.</span>
           <nav className="flex gap-4" aria-label="About Anbarr Pay">
             <a href="/help" className="hover:text-ink">Help</a>
             <a href="/terms" className="hover:text-ink">Terms</a>

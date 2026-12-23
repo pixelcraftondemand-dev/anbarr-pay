@@ -11,7 +11,7 @@ const KINDS: Array<{ currency: CardCurrency; title: string; detail: string }> = 
 ];
 
 /** Up to two prepaid cards, one in Leones and one in dollars. Money moves between them and the wallet. */
-export const CardsScreen: React.FC<ScreenProps> = (props) => {
+export const CardsScreen: React.FC<ScreenProps & { onTab: boolean }> = ({ onTab, ...props }) => {
   const { snapshot, onBack, onSnapshotUpdate } = props;
   const [openId, setOpenId] = useState<string | null>(null);
   const [making, setMaking] = useState<CardCurrency | null>(null);
@@ -43,7 +43,7 @@ export const CardsScreen: React.FC<ScreenProps> = (props) => {
     <Page
       title="Cards"
       hint={cards.length > 0 ? undefined : 'Pay online with a card you fill from your wallet. Take the money back whenever you want.'}
-      onBack={onBack}
+      onBack={onTab ? undefined : onBack}
     >
       <div className="space-y-5">
         {cards.map((one) => (

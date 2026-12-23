@@ -36,6 +36,8 @@ export const KYC_TIER_LIMITS: Readonly<Record<KycTier, KycTierPolicy>> = {
 export type KycDocumentType = 'nin' | 'passport' | 'drivers_license' | 'business_reg';
 
 const VALID_ID_REFERENCE_RE = /^[A-Z0-9-]{6,32}$/;
+// Shops' systems look for the word "limit" in these answers.
+const more = (tier: KycTier) => (tier === 'standard' ? ' Show your ID on your Account page to send more.' : '');
 const VALID_DOC_TYPES = new Set<KycDocumentType>([
   'nin',
   'passport',
@@ -104,7 +106,7 @@ export function validateUserKycStatus(
       ok: false,
       status: 404,
       code: 'USER_NOT_FOUND',
-      error: 'User account not found.',
+      error: 'We cannot find this account.',
     };
   }
 
@@ -114,7 +116,7 @@ export function validateUserKycStatus(
       ok: false,
       status: 403,
       code: 'INVALID_KYC_TIER',
-      error: 'Account KYC verification tier is invalid. Contact support.',
+      error: 'Something is wrong with this account. Please contact us.',
     };
   }
 
@@ -127,7 +129,7 @@ export function validateUserKycStatus(
         ok: false,
         status: 403,
         code: 'INCOMPLETE_KYC_RECORD',
-        error: 'Verified KYC status is missing a valid NIN or Business Registration reference.',
+        error: 'We need your ID again. Send it from your Account page.',
       };
     }
   }
@@ -137,7 +139,7 @@ export function validateUserKycStatus(
       ok: false,
       status: 403,
       code: 'KYC_TIER_INSUFFICIENT',
-      error: 'Verified KYC status is required for this operation. Verify your NIN/ID to continue.',
+      error: 'Show us your ID first, on your Account page.',
     };
   }
 
@@ -162,13 +164,13 @@ export function validateKycUpgradeSubmission(input: {
   if (digitsOnly.length < 8 || digitsOnly.length > 15) {
     return {
       ok: false,
-      error: 'Enter a valid active phone number (8–15 digits).',
+      error: 'Type your whole phone number.',
     };
   }
   if (!VALID_ID_REFERENCE_RE.test(idReference)) {
     return {
       ok: false,
-      error: 'Enter a valid NIN or Business Registration reference (6–32 alphanumeric characters).',
+      error: 'Type the whole number on your ID. It has at least 6 letters and digits.',
     };
   }
 
@@ -210,13 +212,13 @@ export function validateStructuredKycSubmission(input: {
 
   const fullLegalName = input.fullLegalName.trim();
   if (fullLegalName.length < 2 || fullLegalName.length > 100) {
-    return { ok: false, error: 'Enter your full legal name (2–100 characters).' };
+    return { ok: false, error: 'Type your full name, the same as on your ID.' };
   }
 
   const dob = input.dateOfBirth.trim();
   const dobMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dob);
   if (!dobMatch) {
-    return { ok: false, error: 'Enter your date of birth in YYYY-MM-DD format.' };
+    return { ok: false, error: 'Choose your date of birth.' };
   }
   const year = Number(dobMatch[1]);
   const month = Number(dobMatch[2]);
@@ -227,7 +229,7 @@ export function validateStructuredKycSubmission(input: {
     parsedDob.getUTCMonth() !== month - 1 ||
     parsedDob.getUTCDate() !== day
   ) {
-    return { ok: false, error: 'Enter a valid calendar date of birth.' };
+    return { ok: false, error: 'Check your date of birth.' };
   }
   const now = new Date();
   let age = now.getUTCFullYear() - year;
@@ -236,25 +238,25 @@ export function validateStructuredKycSubmission(input: {
     age -= 1;
   }
   if (age < 18) {
-    return { ok: false, error: 'You must be at least 18 years old to verify your account.' };
+    return { ok: false, error: 'You must be 18 or older.' };
   }
   if (age > 115) {
-    return { ok: false, error: 'Enter a valid date of birth.' };
+    return { ok: false, error: 'Check your date of birth.' };
   }
 
   const addressLine = input.addressLine.trim();
   if (addressLine.length < 4 || addressLine.length > 160) {
-    return { ok: false, error: 'Enter your residential or business street address.' };
+    return { ok: false, error: 'Type your street.' };
   }
 
   const city = input.city.trim();
   if (city.length < 2 || city.length > 80) {
-    return { ok: false, error: 'Enter your city or district (e.g. Freetown, Bo, Kenema).' };
+    return { ok: false, error: 'Type your town, like Freetown, Bo or Kenema.' };
   }
 
   const rawDocType = input.documentType.trim() as KycDocumentType;
   if (!VALID_DOC_TYPES.has(rawDocType)) {
-    return { ok: false, error: 'Select a valid government ID or registration document type.' };
+    return { ok: false, error: 'Choose which ID you have.' };
   }
 
   const nationality = (input.nationality || 'Sierra Leone').trim().slice(0, 60) || 'Sierra Leone';
@@ -289,7 +291,7 @@ export async function validateKycAndEnforceDailyLimit(
       ok: false,
       status: 400,
       code: 'INVALID_AMOUNT',
-      error: 'Transaction amount must be greater than zero.',
+      error: 'Type an amount.',
     };
   }
 
@@ -311,7 +313,7 @@ export async function validateKycAndEnforceDailyLimit(
       ok: false,
       status: 403,
       code: 'PER_TX_LIMIT_EXCEEDED',
-      error: `${tier === 'standard' ? 'Standard tier' : 'Account'} limit is SLE ${policy.perTransactionMax.toLocaleString()} per transaction. Verify NIN/ID to raise limits.`,
+      error: `Your limit is SLE ${policy.perTransactionMax.toLocaleString('en-US')} at one time.${more(tier)}`,
     };
   }
 
@@ -327,7 +329,7 @@ export async function validateKycAndEnforceDailyLimit(
       status: 403,
       code: 'DAILY_LIMIT_EXCEEDED',
       remainingDailyLimit,
-      error: `Daily limit of SLE ${policy.dailyOutflowMax.toLocaleString()} exceeded (SLE ${remainingDailyLimit.toFixed(2)} left today). Verify NIN/ID for higher limits.`,
+      error: `Your limit is SLE ${policy.dailyOutflowMax.toLocaleString('en-US')} in one day. You can still send SLE ${remainingDailyLimit.toFixed(2)} today.${more(tier)}`,
     };
   }
 
@@ -356,7 +358,7 @@ export function checkWalletBalanceCap(
   if (toMinor(user.balance) + toMinor(incomingAmount) > toMinor(policy.maxWalletBalance)) {
     return {
       ok: false,
-      error: `Wallet balance cap for ${tier} accounts is SLE ${policy.maxWalletBalance.toLocaleString()}. Verify NIN/ID to raise limits.`,
+      error: `The limit is SLE ${policy.maxWalletBalance.toLocaleString('en-US')} in your wallet.${tier === 'standard' ? ' Show your ID on your Account page to hold more.' : ''}`,
     };
   }
 

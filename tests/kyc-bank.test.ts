@@ -40,7 +40,7 @@ test('validateStructuredKycSubmission enforces 18+ age, address, and document ty
   });
   assert.equal(underage.ok, false);
   if (!underage.ok) {
-    assert.match(underage.error, /at least 18/i);
+    assert.match(underage.error, /18 or older/i);
   }
 
   const valid = validateStructuredKycSubmission({

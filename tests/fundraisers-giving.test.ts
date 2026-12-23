@@ -183,7 +183,7 @@ test('phone donations land once Monime confirms; withdrawals follow account limi
       });
     const tooMuch = await withdraw(3000, 'fnd-w-1');
     assert.equal(tooMuch.status, 403);
-    assert.match(((await tooMuch.json()) as { error: string }).error, /ID approved/);
+    assert.match(((await tooMuch.json()) as { error: string }).error, /Show your ID/);
     assert.equal((await withdraw(2500, 'fnd-w-2')).status, 201);
     const rest = await withdraw(1500, 'fnd-w-3');
     assert.equal(rest.status, 201);

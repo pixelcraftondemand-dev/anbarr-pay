@@ -16,7 +16,7 @@ export const COMPANY = {
   /** When people can reach a person, e.g. "Monday to Saturday, 8am to 8pm". */
   supportHours: '',
   /** The date the Terms and Privacy pages last changed. */
-  policiesUpdated: '16 December 2026',
+  policiesUpdated: '23 December 2026',
 };
 
 /**

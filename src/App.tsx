@@ -242,8 +242,8 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'instant' });
     setTrail(next);
   };
-  const openScreen: OpenScreen = (screen, openWith) =>
-    move((prev) => (screen === 'overview' ? [HOME] : [...prev, placeFor(screen, openWith)]));
+  const openScreen: OpenScreen = (screen, openWith, instead) =>
+    move((prev) => (screen === 'overview' ? [HOME] : [...(instead ? prev.slice(0, -1) : prev), placeFor(screen, openWith)]));
   /** From the bar at the bottom: a new start, with only Home before it. */
   const openTab = (screen: ScreenId) => move(() => (screen === 'overview' ? [HOME] : [HOME, placeFor(screen)]));
   const stepBack = () => move((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
@@ -515,7 +515,7 @@ export default function App() {
                 />
               )}
               {here.screen === 'services' && <ServicesScreen {...screen} />}
-              {here.screen === 'cards' && <CardsScreen {...screen} />}
+              {here.screen === 'cards' && <CardsScreen {...screen} onTab={onTab} />}
               {here.screen === 'account' && (
                 <AccountScreen
                   {...screen}

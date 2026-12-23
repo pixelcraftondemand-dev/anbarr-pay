@@ -172,6 +172,34 @@ test('an expired code ends the wait; money approved at the last second still lan
   }
 });
 
+test('a gift from somebody without an account lands while they watch the page, with no message from the network', async () => {
+  const app = await start();
+  try {
+    const { token } = await app.register('Hawa Bangura', 'hawa_b', '076 707 808');
+    const made = await app.call('/api/fundraisers', {
+      title: 'Roof for the school', story: 'The rain took the roof of our school in Kenema.', goalAmount: 900, category: 'Education',
+    }, token);
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+    const page = `/api/fundraisers/${made.body.campaign.id}`;
+    const gift = await app.call(`${page}/donate`, { amount: 30, phone: '076 999 888', channel: 'orange', donorName: 'Fatu' }, undefined, { 'Idempotency-Key': 'live-wallet-gift-1' });
+    assert.equal(gift.status, 202, JSON.stringify(gift.body));
+    const look = async () => (await app.call(`${page}/donations/${gift.body.movement.id}`)).body.movement;
+    assert.equal((await look()).status, 'processing');
+
+    app.monime.codes.set('pmc-live-1', { id: 'pmc-live-1', status: 'completed', amount: { currency: 'SLE', value: 3000 } });
+    const asked = app.monime.timesAsked();
+    assert.equal((await look()).status, 'processing');
+    assert.equal(app.monime.timesAsked(), asked, 'a page left open cannot flood the network');
+    await new Promise((r) => setTimeout(r, 3600));
+    assert.equal((await look()).status, 'completed');
+    assert.equal((await app.call(page)).body.campaign.raisedAmount, 30);
+    assert.equal((await app.webhook('payment_code.completed', 'pmc-live-1', 3000)).resolution, 'already_final');
+    assert.equal((await app.call(page)).body.campaign.raisedAmount, 30);
+  } finally {
+    await app.stop();
+  }
+});
+
 test('the daily pass settles top-ups nobody came back to', async () => {
   const app = await start();
   process.env.CRON_SECRET = 'live-wallet-cron-secret-1';

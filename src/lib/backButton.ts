@@ -17,7 +17,8 @@ let planned = 0;
 const stepsNow = (): number => Number((window.history.state as { steps?: number } | null)?.steps ?? 0);
 
 function match() {
-  if (moving || isNativeApp()) return;
+  // Inside a shop's page the history is the shop's.
+  if (moving || isNativeApp() || window.parent !== window) return;
   const now = stepsNow();
   if (now > open) {
     moving = true;

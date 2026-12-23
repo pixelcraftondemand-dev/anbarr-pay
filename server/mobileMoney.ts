@@ -235,7 +235,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
       Object.assign(m, { status: 'processing', providerRef: collection.providerRef, payerInstruction: collection.instruction, updatedAt: now() });
     } catch (err) {
       if (!(err instanceof RailUnavailableError)) throw err;
-      Object.assign(m, { status: 'failed', failureReason: 'The mobile-money network did not accept the request. Try again.', updatedAt: now() });
+      Object.assign(m, { status: 'failed', failureReason: 'The network did not accept it. Please try again.', updatedAt: now() });
       await noteRailRefusal(m, err);
     }
     await db.updateRailMovement(m);
@@ -331,7 +331,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
       if (limits.ok === false) throw new MobileMoneyError(limits.error, 400);
       if (toMinor(fresh.balance) < totalMinor) {
         throw new MobileMoneyError(
-          `Insufficient balance. Need SLE ${fromMinor(totalMinor).toFixed(2)} including SLE ${input.fee.toFixed(2)} fee.`,
+          `You do not have enough. You need SLE ${fromMinor(totalMinor).toFixed(2)}${input.fee > 0 ? ` with the SLE ${input.fee.toFixed(2)} fee` : ''}.`,
           400,
         );
       }
@@ -537,7 +537,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
       Object.assign(m, { status: 'processing', providerRef: collection.providerRef, payerInstruction: collection.instruction, updatedAt: now() });
     } catch (err) {
       if (!(err instanceof RailUnavailableError)) throw err;
-      Object.assign(m, { status: 'failed', failureReason: 'The mobile-money network did not accept the request. Try again.', updatedAt: now() });
+      Object.assign(m, { status: 'failed', failureReason: 'The network did not accept it. Please try again.', updatedAt: now() });
       await noteRailRefusal(m, err);
     }
     await db.updateRailMovement(m);
@@ -599,7 +599,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
       Object.assign(m, { status: 'processing', providerRef: collection.providerRef, payerInstruction: collection.instruction, updatedAt: now() });
     } catch (err) {
       if (!(err instanceof RailUnavailableError)) throw err;
-      Object.assign(m, { status: 'failed', failureReason: 'The mobile-money network did not accept the request. Try again.', updatedAt: now() });
+      Object.assign(m, { status: 'failed', failureReason: 'The network did not accept it. Please try again.', updatedAt: now() });
       await noteRailRefusal(m, err);
       const donation = await db.getFundraiserDonationByMovement(m.id);
       if (donation) await db.updateFundraiserDonation({ ...donation, status: 'failed' });

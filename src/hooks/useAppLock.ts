@@ -292,7 +292,7 @@ export function useAppLock({
 
     if (totalFailures >= APP_LOCK_CONFIG.maxTotalFailures) {
       next.failedAttempts = 0;
-      message = 'Too many failed attempts. Sign in with email and password.';
+      message = 'Too many wrong PINs. Sign in with your password.';
       window.setTimeout(() => callbacks.current.onRequireFullLogin(), APP_LOCK_CONFIG.wrongPinShakeMs);
     } else if (failedAttempts >= APP_LOCK_CONFIG.attemptsPerLockout) {
       const steps = APP_LOCK_CONFIG.lockoutDurationsSeconds;
@@ -304,7 +304,7 @@ export function useAppLock({
       message = `Too many incorrect attempts. Try again in ${formatLockoutCountdown(seconds)}.`;
     } else {
       const left = APP_LOCK_CONFIG.attemptsPerLockout - failedAttempts;
-      message = `Incorrect PIN. ${left} ${left === 1 ? 'attempt' : 'attempts'} left.`;
+      message = `That PIN is wrong. You have ${left} ${left === 1 ? 'try' : 'tries'} left.`;
     }
     setPersistedLockout(next);
     saveLockoutState(userId, next);

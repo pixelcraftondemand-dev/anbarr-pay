@@ -1,7 +1,7 @@
 import React from 'react';
-import { formatSLE } from '../../lib/api';
 import { shareSheet } from '../../lib/nativeApp';
 import type { FundraiserCampaign, FundraiserCategory } from '../../types';
+import { CopyButton } from '../ui';
 
 export const CATEGORIES: Array<{ id: FundraiserCategory; icon: string }> = [
   { id: 'Medical', icon: 'medical_services' },
@@ -82,7 +82,7 @@ const TONES = {
 
 export const StatusChip: React.FC<{ campaign: FundraiserCampaign }> = ({ campaign }) => {
   const s = statusLabel(campaign);
-  return <span className={`inline-flex items-center h-6 px-2.5 rounded-full text-xs font-semibold ${TONES[s.tone]}`}>{s.text}</span>;
+  return <span className={`inline-flex items-center h-6 px-2.5 rounded-full text-sm font-semibold ${TONES[s.tone]}`}>{s.text}</span>;
 };
 
 export const CoverImage: React.FC<{ campaign: FundraiserCampaign; className?: string; eager?: boolean }> = ({ campaign, className = '', eager }) =>
@@ -109,26 +109,21 @@ export const FundraiserCard: React.FC<{ campaign: FundraiserCampaign; onOpen: ()
   <button
     type="button"
     onClick={onOpen}
-    className="group text-left bg-surface-card border border-border rounded-2xl overflow-hidden hover:border-border-strong focus-visible:outline-2 focus-visible:outline-primary cursor-pointer flex flex-col"
+    className="group w-full text-left bg-surface-card border border-border rounded-3xl overflow-hidden hover:border-border-strong focus-visible:outline-2 focus-visible:outline-primary cursor-pointer flex flex-col"
   >
     <div className="aspect-[16/9] bg-surface-muted overflow-hidden">
       <CoverImage campaign={campaign} className="group-hover:scale-[1.02] transition-transform duration-300" />
     </div>
     <div className="p-4 flex-1 flex flex-col gap-2.5">
-      <div className="flex items-center justify-between gap-2 text-xs text-ink-muted">
-        <span className="inline-flex items-center gap-1 min-w-0">
-          <Icon name={categoryIcon(campaign.category)} size={16} />
-          <span className="truncate">{campaign.location || campaign.category}</span>
-        </span>
+      <div className="flex items-start justify-between gap-3">
+        <h3 className="font-display text-lg font-semibold text-ink leading-snug line-clamp-2">{campaign.title}</h3>
         {showStatus && <StatusChip campaign={campaign} />}
       </div>
-      <h3 className="font-display text-base font-bold text-ink leading-snug line-clamp-2">{campaign.title}</h3>
       <div className="mt-auto space-y-1.5">
         <ProgressBar campaign={campaign} />
-        <div className="flex items-baseline justify-between gap-2 text-sm">
-          <span className="font-semibold text-ink tabular-nums">{wholeSLE(campaign.raisedAmount)} raised</span>
-          <span className="text-xs text-ink-muted tabular-nums">of {wholeSLE(campaign.goalAmount)}</span>
-        </div>
+        <p className="text-[15px] text-ink-muted tabular-nums">
+          <span className="font-semibold text-ink">{wholeSLE(campaign.raisedAmount)}</span> of {wholeSLE(campaign.goalAmount)}
+        </p>
       </div>
     </div>
   </button>
@@ -142,36 +137,20 @@ export function shareText(c: FundraiserCampaign): string {
   return `Please support "${c.title}" on Anbarr Pay. Every Leone helps.`;
 }
 
-/** Share buttons: WhatsApp first, then the phone's own share sheet, Facebook, X and copy. */
-export const ShareButtons: React.FC<{ campaign: FundraiserCampaign; onCopied?: () => void; compact?: boolean }> = ({
-  campaign,
-  onCopied,
-  compact,
-}) => {
+/** WhatsApp first: that is where people here pass a page on. */
+export const ShareButtons: React.FC<{ campaign: FundraiserCampaign }> = ({ campaign }) => {
   const url = shareUrlFor(campaign);
   const text = shareText(campaign);
-  const [copied, setCopied] = React.useState(false);
   const share = shareSheet();
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(url);
-    } catch {
-      window.prompt('Copy this link', url);
-    }
-    setCopied(true);
-    onCopied?.();
-    window.setTimeout(() => setCopied(false), 2000);
-  };
-  const small = 'h-11 w-11 rounded-full border border-border bg-surface-card hover:bg-surface-muted flex items-center justify-center text-ink cursor-pointer';
   return (
-    <div className="flex flex-wrap items-center gap-2">
+    <div className="flex items-center gap-2">
       <a
         href={`https://wa.me/?text=${encodeURIComponent(`${text} ${url}`)}`}
         target="_blank"
         rel="noopener noreferrer"
-        className={`inline-flex items-center justify-center gap-2 h-11 px-4 rounded-full bg-[#1f8f4e] hover:bg-[#1a7a42] text-white text-sm font-semibold ${compact ? '' : 'flex-1 sm:flex-none'}`}
+        className="inline-flex min-h-12 flex-1 items-center justify-center gap-2 rounded-full bg-[#1a7a42] px-4 text-base font-semibold text-white hover:bg-[#166638]"
       >
-        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="currentColor">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="currentColor">
           <path d="M12 2a10 10 0 0 0-8.6 15.1L2 22l5-1.3A10 10 0 1 0 12 2Zm0 18.2a8.2 8.2 0 0 1-4.2-1.2l-.3-.2-3 .8.8-2.9-.2-.3A8.2 8.2 0 1 1 12 20.2Zm4.5-6.1c-.2-.1-1.5-.7-1.7-.8s-.4-.1-.6.1-.7.8-.8 1-.3.2-.5.1a6.7 6.7 0 0 1-3.3-2.9c-.2-.4.2-.4.7-1.3a.5.5 0 0 0 0-.4l-.8-1.9c-.2-.5-.4-.4-.6-.4h-.5a1 1 0 0 0-.7.3 3 3 0 0 0-.9 2.2 5.1 5.1 0 0 0 1.1 2.7 11.6 11.6 0 0 0 4.4 3.9c1.6.7 2.3.8 3.1.6a2.7 2.7 0 0 0 1.8-1.2 2.2 2.2 0 0 0 .1-1.3c0-.1-.2-.2-.5-.3Z" />
         </svg>
         WhatsApp
@@ -180,40 +159,12 @@ export const ShareButtons: React.FC<{ campaign: FundraiserCampaign; onCopied?: (
         <button
           type="button"
           onClick={() => void share({ title: campaign.title, text, url }).catch(() => {})}
-          className={small}
-          aria-label="Share"
+          className="min-h-12 rounded-full border border-border-strong bg-surface-card px-5 text-base font-semibold text-ink hover:bg-surface-muted cursor-pointer"
         >
-          <Icon name="ios_share" />
+          Share
         </button>
       )}
-      <a
-        href={`https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(url)}`}
-        target="_blank"
-        rel="noopener noreferrer"
-        className={small}
-        aria-label="Share on Facebook"
-      >
-        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="currentColor">
-          <path d="M14 8V6.5c0-.7.2-1.2 1.2-1.2H17V2.2A23 23 0 0 0 14.4 2C11.9 2 10.3 3.5 10.3 6.2V8H7.5v3.3h2.8V22H14V11.3h2.8l.4-3.3H14Z" />
-        </svg>
-      </a>
-      <a
-        href={`https://twitter.com/intent/tweet?text=${encodeURIComponent(text)}&url=${encodeURIComponent(url)}`}
-        target="_blank"
-        rel="noopener noreferrer"
-        className={small}
-        aria-label="Share on X"
-      >
-        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="currentColor">
-          <path d="M17.8 2.5h3.1l-6.8 7.7 8 10.6h-6.2l-4.9-6.4-5.6 6.4H2.3l7.2-8.3L1.8 2.5h6.4l4.4 5.8 5.2-5.8Zm-1.1 16.4h1.7L7.4 4.3H5.6l11.1 14.6Z" />
-        </svg>
-      </a>
-      <button type="button" onClick={() => void copy()} className={`${small} ${copied ? 'text-success' : ''}`} aria-label="Copy link">
-        <Icon name={copied ? 'check' : 'link'} />
-      </button>
-      <span className="sr-only" role="status" aria-live="polite">
-        {copied ? 'Link copied' : ''}
-      </span>
+      <CopyButton text={url} what="link" />
     </div>
   );
 };
@@ -243,8 +194,3 @@ export async function preparePhoto(file: File): Promise<Blob> {
     URL.revokeObjectURL(url);
   }
 }
-
-export const fieldClass =
-  'w-full min-h-[48px] px-4 rounded-xl border border-border-strong bg-surface-card text-base text-ink placeholder:text-ink-subtle focus:outline-none focus:ring-2 focus:ring-primary focus:border-primary';
-
-export { formatSLE };

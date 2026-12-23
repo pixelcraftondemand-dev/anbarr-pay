@@ -65,6 +65,7 @@ const FindAgent: React.FC<ScreenProps & { inner: boolean; onApply: () => void }>
         onDone={onDone}
         plan={{
           title: 'Take out cash',
+          hint: 'Do this at the shop, when the agent has your cash ready.',
           to: { name: agent.shopName, detail: agent.area, icon: 'storefront' },
           confirm: `Take cash from ${agent.shopName}`,
           action: 'transfer',
@@ -336,7 +337,7 @@ const DetailsForm: React.FC<{
     shopName: desk?.shopName ?? '',
     area: desk?.area ?? '',
     address: desk?.address ?? '',
-    phone: desk?.phone ?? snapshot.user.phone,
+    phone: showPhone(desk?.phone ?? snapshot.user.phone),
     hours: desk?.hours ?? '',
   });
   const [busy, setBusy] = useState(false);

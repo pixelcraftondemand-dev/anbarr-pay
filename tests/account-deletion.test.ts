@@ -96,7 +96,7 @@ test('Deleting an account needs the PIN, ends every session and removes the pers
     assert.equal((await call('POST', '/api/me/deletion', a.token, {})).status, 400);
     const wrong = await call('POST', '/api/me/deletion', a.token, { pin: '111222' });
     assert.equal(wrong.status, 401);
-    assert.match(wrong.data.error, /Incorrect PIN/);
+    assert.match(wrong.data.error, /PIN is wrong/);
     assert.equal((await call('GET', '/api/me', a.token)).status, 200, 'a wrong PIN deletes nothing');
 
     assert.deepEqual((await call('GET', '/api/me/deletion', a.token)).data.blockers, []);
@@ -257,5 +257,6 @@ test('The public page has its own address, and the phone app can step back out o
     assert.equal(rewrites.find((r) => r.source === page.path)?.destination, `/${id}.html`);
   }
   const dialog = fs.readFileSync('src/components/modals/DeleteAccountFlow.tsx', 'utf8');
-  assert.match(dialog, /aria-label=\{inPin \? 'Back' : 'Close'\}/);
+  // Closing the PIN page goes one step back, and never while the account is being deleted.
+  assert.match(dialog, /<Sheet title="Enter your PIN" onClose=\{\(\) => !busy && setStep\('explain'\)\}>/);
 });

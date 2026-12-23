@@ -366,7 +366,7 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
       }
       const tier = organiser.kycTier === 'verified' ? 'verified' : 'standard';
       const limits = KYC_TIER_LIMITS[tier];
-      const approveId = tier === 'standard' ? ' Get your ID approved in Services, Bank & ID, to withdraw more.' : '';
+      const approveId = tier === 'standard' ? ' Show your ID on your Account page to take more.' : '';
       if (amount > limits.perTransactionMax) {
         throw new Refusal(`You can withdraw up to ${money(limits.perTransactionMax)} at a time.${approveId}`, 403);
       }
@@ -530,10 +530,12 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
 
   /** Where a phone donation stands, for the page that waits for the donor to approve it. */
   router.get('/:id/donations/:movementId', run(async (req, res) => {
-    const m = await db.getRailMovement(sanitizeText(req.params.movementId, 48).toUpperCase());
+    let m = await db.getRailMovement(sanitizeText(req.params.movementId, 48).toUpperCase());
     if (!m || m.kind !== 'fundraiser_donation' || m.sessionId !== fundraiserIdFrom(req.params.id)) {
       throw new Refusal('Not found.', 404);
     }
+    // The word from the network can be late, and the donor is watching the page.
+    if (m.status === 'processing' && (await deps.mobileMoney.checkCollection(m))) m = (await db.getRailMovement(m.id))!;
     res.setHeader('Cache-Control', 'no-store');
     res.json({ movement: publicMovement(m) });
   }));

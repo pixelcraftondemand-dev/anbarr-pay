@@ -1,5 +1,6 @@
 import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError, formatSLE, setAuthToken } from '../../lib/api';
+import { useBackSteps } from '../../lib/backButton';
 import { isNativeApp } from '../../lib/nativeApp';
 import { checkoutLink } from '../../lib/payLink';
 import { loadRememberedProfile, saveRememberedProfile, type RememberedUserProfile } from '../../lib/pinCrypto';
@@ -174,6 +175,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
     setNote(null);
     setStep(next);
   };
+  useBackSteps(open && (step === 'app' || step === 'sign-in' || step === 'new-account') ? 1 : 0);
 
   const leave = () => {
     if (embedded) tellShop('anbarr:payment.close', undefined, session);
@@ -415,12 +417,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
 
     if (step === 'sign-in' || step === 'new-account') {
       return (
-        <div className="space-y-4">
-          <FintechAuthFlow key={step} initialTab={step === 'sign-in' ? 'signin' : 'signup'} onSuccess={signedIn} />
-          <p className="text-center">
-            <TextButton onClick={() => go('number')}>Go back</TextButton>
-          </p>
-        </div>
+        <FintechAuthFlow key={step} first={step === 'sign-in' ? 'signin' : 'name'} onBack={() => go('number')} onSuccess={signedIn} />
       );
     }
 
@@ -494,7 +491,18 @@ export const GatewayCheckoutScreen: React.FC = () => {
       <main className="mx-auto w-full max-w-md bg-surface-card sm:rounded-3xl sm:border sm:border-border">
         <header className="flex h-16 items-center justify-between pr-2 pl-5">
           <span className="inline-flex items-center gap-2.5 font-display text-base font-semibold text-ink">
-            <img src="/icon.svg" alt="" className="h-8 w-8 rounded-lg" />
+            {open && step === 'app' ? (
+              <button
+                type="button"
+                aria-label="Back"
+                onClick={() => go('number')}
+                className="-ml-3 flex h-12 w-12 items-center justify-center rounded-full hover:bg-surface-muted cursor-pointer"
+              >
+                <Icon name="arrow_back" className="text-[26px]" />
+              </button>
+            ) : (
+              <img src="/icon.svg" alt="" className="h-8 w-8 rounded-lg" />
+            )}
             Anbarr Pay
           </span>
           <button

@@ -477,7 +477,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     max: 1500,
     bucket: 'api:address',
     skip: (req) => req.path === '/health',
-    message: 'Too many API requests. Please slow down and try again shortly.',
+    message: 'That was a lot at once. Please wait a minute and try again.',
   }));
   app.use('/api', createRateLimiter({
     windowMs: 60 * 1000,
@@ -485,92 +485,94 @@ export async function createServerApp(options: AppServerOptions = {}) {
     bucket: 'api:global',
     keySuffix: perPhone,
     skip: (req) => req.path === '/health',
-    message: 'Too many API requests. Please slow down and try again shortly.',
+    message: 'That was a lot at once. Please wait a minute and try again.',
   }));
 
   const registerLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 10,
     bucket: 'auth:register',
-    message: 'Too many account registration attempts. Please wait before trying again.',
+    message: 'Too many new accounts at once. Please wait 15 minutes and try again.',
   });
   const unlockProfileLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 15,
     bucket: 'auth:unlock-profile',
-    message: 'Too many profile lookup attempts. Wait a few minutes and try again.',
+    message: 'Too many tries. Wait a few minutes and try again.',
   });
   const loginLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 20,
     bucket: 'auth:login',
-    message: 'Too many sign-in attempts. Wait a few minutes and try again.',
+    message: 'Too many tries. Wait a few minutes and try again.',
   });
   const pinLoginLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 20,
     bucket: 'auth:login-pin',
     keySuffix: perAccount,
-    message: 'Too many PIN sign-in attempts. Wait a few minutes and try again.',
+    message: 'Too many tries with the PIN. Wait a few minutes and try again.',
   });
   // One address trying PINs across many accounts.
   const pinLoginAddressLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 300,
     bucket: 'auth:login-pin-address',
-    message: 'Too many PIN sign-in attempts. Wait a few minutes and try again.',
+    message: 'Too many tries with the PIN. Wait a few minutes and try again.',
   });
   const pinVerifyLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 25,
     bucket: 'auth:pin-verify',
     keySuffix: perPhone,
-    message: 'Too many PIN verification attempts. Wait a few minutes and try again.',
+    message: 'Too many tries with the PIN. Wait a few minutes and try again.',
   });
   const scaLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 30,
     bucket: 'auth:sca',
     keySuffix: perPhone,
-    message: 'Too many security verification attempts. Wait a few minutes and try again.',
+    message: 'Too many tries. Wait a few minutes and try again.',
   });
   const biometricAuthLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 25,
     bucket: 'auth:biometric-login',
     keySuffix: perAccount,
-    message: 'Too many biometric sign-in attempts. Try your PIN or wait a few minutes.',
+    message: 'Too many tries with your fingerprint. Use your PIN.',
   });
   const biometricEnrollLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 25,
     bucket: 'auth:biometric-enroll',
     keySuffix: perPhone,
-    message: 'Too many biometric enrollment attempts. Wait a few minutes and try again.',
+    message: 'Too many tries. Wait a few minutes and try again.',
   });
   const otpRequestLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 6,
     bucket: 'auth:otp-request',
-    message: 'Too many verification code requests. Please wait before trying again.',
+    message: 'You asked for many codes. Please wait 15 minutes and try again.',
   });
   const otpVerifyLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 10,
     bucket: 'auth:otp-verify',
-    message: 'Too many verification code attempts. Please wait before trying again.',
+    message: 'Too many tries with the code. Please wait 15 minutes and try again.',
   });
   const publicLookupLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 30,
     bucket: 'public:lookup',
-    message: 'Too many lookup requests. Wait a moment and try again.',
+    message: 'Too many tries. Wait a moment and try again.',
   });
-  // The checkout page asks every few seconds whether the buyer approved in the app.
+  // The checkout page asks every few seconds whether the buyer approved in the app. Counted for each
+  // payment, because many buyers on mobile data share one address.
   const checkoutPollLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 400,
     bucket: 'gateway:poll',
+    keySuffix: (req) => sanitizeText(req.params.sessionId, 64),
     message: 'Too many checks. Wait a moment and try again.',
   });
   const approvalRequestLimiter = createRateLimiter({
@@ -584,20 +586,20 @@ export async function createServerApp(options: AppServerOptions = {}) {
     max: 60,
     bucket: 'api:directory',
     keySuffix: perPhone,
-    message: 'Too many directory searches. Slow down and try again.',
+    message: 'Too many tries. Wait a moment and try again.',
   });
   const gatewaySessionCreateLimiter = createRateLimiter({
     windowMs: 5 * 60 * 1000,
     max: 60,
     bucket: 'gateway:session-create',
-    message: 'Too many checkout session requests. Please retry shortly.',
+    message: 'Many payments were started at once. Please try again in a minute.',
   });
   const walletSensitiveLimiter = createRateLimiter({
     windowMs: 5 * 60 * 1000,
     max: 40,
     bucket: 'wallet:sensitive',
     keySuffix: perPhone,
-    message: 'Too many high-risk wallet requests. Please wait a moment.',
+    message: 'Too many tries. Wait a few minutes and try again.',
   });
   const inboundWebhookLimiter = createRateLimiter({
     windowMs: 60 * 1000,
@@ -910,7 +912,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     pin: string,
   ): Promise<{ ok: true } | { ok: false; status: number; error: string; code: 'no_pin' | 'wrong_pin' | 'pin_wait' | 'pin_blocked' }> {
     if (!user.pinHash || !user.pinSalt) {
-      return { ok: false, status: 400, code: 'no_pin', error: 'PIN is not set on this account.' };
+      return { ok: false, status: 400, code: 'no_pin', error: 'You have no PIN yet. Open Anbarr Pay and make one.' };
     }
 
     const now = Date.now();
@@ -919,7 +921,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         ok: false,
         status: 423,
         code: 'pin_blocked',
-        error: 'Too many failed PIN attempts. Sign in with your email and password to unlock.',
+        error: 'Too many wrong PINs. Sign in with your password.',
       };
     }
     if (user.pinLockedUntil && now < user.pinLockedUntil) {
@@ -928,7 +930,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         ok: false,
         status: 423,
         code: 'pin_wait',
-        error: `Too many failed attempts. Try again in ${secs}s.`,
+        error: `Too many wrong PINs. Try again in ${secs} seconds.`,
       };
     }
 
@@ -960,7 +962,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         ok: false,
         status: 423,
         code: 'pin_blocked',
-        error: 'Too many failed PIN attempts. Sign in with your email and password.',
+        error: 'Too many wrong PINs. Sign in with your password.',
       };
     }
 
@@ -979,7 +981,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       );
       await db.updateUserSecurityState(user);
       const secs = Math.ceil(lockMs / 1000);
-      return { ok: false, status: 423, code: 'pin_wait', error: `Too many failed attempts. Try again in ${secs}s.` };
+      return { ok: false, status: 423, code: 'pin_wait', error: `Too many wrong PINs. Try again in ${secs} seconds.` };
     }
 
     const attemptsLeft = MAX_PIN_ATTEMPTS_PER_ROUND - user.failedPinAttempts;
@@ -989,7 +991,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       ok: false,
       status: 401,
       code: 'wrong_pin',
-      error: `Incorrect PIN. ${attemptsLeft} ${attemptsLeft === 1 ? 'attempt' : 'attempts'} left.`,
+      error: `That PIN is wrong. You have ${attemptsLeft} ${attemptsLeft === 1 ? 'try' : 'tries'} left.`,
     };
   }
 
@@ -1575,7 +1577,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
     if (name.length < 2) {
-      res.status(400).json({ error: 'Display or business name must be at least 2 characters.' });
+      res.status(400).json({ error: 'Type your name.' });
       return;
     }
     const idProblem = anbarrIdProblem(handle);
@@ -1584,11 +1586,11 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      res.status(400).json({ error: 'Enter a valid email address.' });
+      res.status(400).json({ error: 'Type your whole email address.' });
       return;
     }
     if (password.length < 8) {
-      res.status(400).json({ error: 'Password must be at least 8 characters.' });
+      res.status(400).json({ error: 'Use at least 8 letters or numbers for your password.' });
       return;
     }
     if (phone === null) {
@@ -1596,7 +1598,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
     if (phone && (await db.getUserByPhone(phone))) {
-      res.status(409).json({ error: 'An account with this phone number already exists. Sign in instead.' });
+      res.status(409).json({ error: 'This phone number already has an account. Sign in instead.' });
       return;
     }
 
@@ -1610,7 +1612,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         error:
           existing.handle === handle
             ? 'That Anbarr ID is taken. Choose another one.'
-            : 'An account with this email already exists.',
+            : 'This email already has an account. Sign in instead.',
       });
       return;
     }
@@ -1671,7 +1673,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
   app.post('/api/auth/otp/start', otpRequestLimiter, asyncHandler(async (req, res) => {
     const contact = parseAuthContact(req.body?.contact);
     if (!contact) {
-      res.status(400).json({ error: 'Enter a valid mobile phone number or email address.' });
+      res.status(400).json({ error: 'Type your whole phone number or email.' });
       return;
     }
 
@@ -1723,7 +1725,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const contact = parseAuthContact(req.body?.contact);
     const code = sanitizeText(req.body?.code, 12);
     if (!contact || !/^\d{6}$/.test(code)) {
-      res.status(400).json({ error: 'Enter the 6-digit verification code.' });
+      res.status(400).json({ error: 'Type all 6 digits of the code.' });
       return null;
     }
 
@@ -1731,17 +1733,17 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const record = await db.getPinResetOtp(otpKey);
     if (!record || Date.now() > Number(record.expires_at)) {
       await db.deletePinResetOtp(otpKey);
-      res.status(400).json({ error: 'Verification code expired. Request a new code.' });
+      res.status(400).json({ error: 'That code is too old. Ask for a new one.' });
       return null;
     }
     if (Number(record.attempts) >= 5) {
       await db.deletePinResetOtp(otpKey);
-      res.status(429).json({ error: 'Too many invalid codes. Request a new code.' });
+      res.status(429).json({ error: 'Too many wrong codes. Ask for a new one.' });
       return null;
     }
     if (!verifyPassword(code, record.otp_salt, record.otp_hash)) {
       await db.incrementPinResetOtpAttempts(otpKey);
-      res.status(401).json({ error: 'Incorrect verification code. Try again.' });
+      res.status(401).json({ error: 'That code is not right. Please try again.' });
       return null;
     }
     await db.deletePinResetOtp(otpKey);
@@ -1751,7 +1753,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
   app.post('/api/auth/password-reset', otpVerifyLimiter, asyncHandler(async (req, res) => {
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     if (password.length < 8) {
-      res.status(400).json({ error: 'Password must be at least 8 characters.' });
+      res.status(400).json({ error: 'Use at least 8 letters or numbers for your password.' });
       return;
     }
     const contact = await consumeContactCode(req, res);
@@ -1869,11 +1871,11 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
     if (!signupToken) {
-      res.status(401).json({ error: 'Verify your phone or email code before creating your wallet.' });
+      res.status(401).json({ error: 'Type the code from your email first.' });
       return;
     }
     if (name.length < 2) {
-      res.status(400).json({ error: 'Full or business name must be at least 2 characters.' });
+      res.status(400).json({ error: 'Type your name.' });
       return;
     }
     const idProblem = anbarrIdProblem(handle);
@@ -1882,7 +1884,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
     if (optionalPassword && optionalPassword.length < 8) {
-      res.status(400).json({ error: 'Optional recovery password must be at least 8 characters.' });
+      res.status(400).json({ error: 'Use at least 8 letters or numbers for your password.' });
       return;
     }
 
@@ -1890,21 +1892,21 @@ export async function createServerApp(options: AppServerOptions = {}) {
       const createdUser = await db.runInTransaction(async () => {
         const consumed = await db.consumePinResetToken(signupToken);
         if (!consumed) {
-          throw new Error('UNAUTHORIZED:Verification session expired. Request a new 6-digit code.');
+          throw new Error('UNAUTHORIZED:That took too long. Ask for a new code.');
         }
 
         let verified: { channel: 'email' | 'phone'; contact: string };
         try {
           verified = JSON.parse(consumed.userId) as { channel: 'email' | 'phone'; contact: string };
         } catch {
-          throw new Error('UNAUTHORIZED:Invalid verification session. Request a new 6-digit code.');
+          throw new Error('UNAUTHORIZED:That took too long. Ask for a new code.');
         }
 
         const finalEmail = verified.channel === 'email' ? verified.contact : rawEmail;
         const finalPhone = verified.channel === 'phone' ? verified.contact : rawPhone;
 
         if (!finalEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(finalEmail)) {
-          throw new Error('BAD_REQUEST:Enter a valid email address for receipts and account recovery.');
+          throw new Error('BAD_REQUEST:Type your whole email address.');
         }
 
         if (await db.isHandleRetired(handle)) {
@@ -1915,14 +1917,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
           throw new Error(
             existing.handle === handle
               ? 'CONFLICT:That Anbarr ID is taken. Choose another one.'
-              : 'CONFLICT:An account with this email already exists.',
+              : 'CONFLICT:This email already has an account. Sign in instead.',
           );
         }
 
         if (finalPhone) {
           const existingPhone = await db.getUserByPhone(finalPhone);
           if (existingPhone) {
-            throw new Error('CONFLICT:An account with this phone number already exists.');
+            throw new Error('CONFLICT:This phone number already has an account. Sign in instead.');
           }
         }
 
@@ -2129,7 +2131,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         authorized = true;
       }
       if (!authorized) {
-        res.status(401).json({ error: 'Verify your current PIN, password, or reset verification first.' });
+        res.status(401).json({ error: 'Type your old PIN or your password first.' });
         return;
       }
     }
@@ -2157,7 +2159,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const user = res.locals.user as StoredUser;
     const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
     if (!isValidPin(pin)) {
-      res.status(400).json({ error: 'Enter a valid numeric PIN.' });
+      res.status(400).json({ error: 'Type your PIN, numbers only.' });
       return;
     }
     const check = await verifyUserPinWithLockout(user, pin);
@@ -2178,14 +2180,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const user = sessionUser ?? (identifier ? await db.getUserByEmailOrHandle(identifier) : null);
 
     if (!user) {
-      res.status(401).json({ error: 'Account could not be identified. Sign in with email and password.' });
+      res.status(401).json({ error: 'Please sign in with your password.' });
       return;
     }
 
     const channel = req.body?.channel === 'phone' ? 'phone' : 'email';
     const rawTarget = channel === 'phone' ? user.phone : user.email;
     if (!rawTarget) {
-      res.status(400).json({ error: `No ${channel} registered on this account.` });
+      res.status(400).json({ error: `This account has no ${channel === 'phone' ? 'phone number' : 'email'}.` });
       return;
     }
 
@@ -2225,7 +2227,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const user = sessionUser ?? (identifier ? await db.getUserByEmailOrHandle(identifier) : null);
 
     if (!user) {
-      res.status(401).json({ error: 'Account could not be identified. Sign in with email and password.' });
+      res.status(401).json({ error: 'Please sign in with your password.' });
       return;
     }
 
@@ -2234,21 +2236,21 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const record = await db.getPinResetOtp(user.id);
     if (!record || Date.now() > Number(record.expires_at)) {
       await db.deletePinResetOtp(user.id);
-      res.status(400).json({ error: 'Verification code expired. Request a new code.' });
+      res.status(400).json({ error: 'That code is too old. Ask for a new one.' });
       return;
     }
     if (Number(record.attempts) >= 5) {
       await db.deletePinResetOtp(user.id);
-      res.status(429).json({ error: 'Too many invalid codes. Request a new code.' });
+      res.status(429).json({ error: 'Too many wrong codes. Ask for a new one.' });
       return;
     }
     if (!otp || !verifyPassword(otp, record.otp_salt, record.otp_hash)) {
       await db.incrementPinResetOtpAttempts(user.id);
-      res.status(401).json({ error: 'Invalid verification code.' });
+      res.status(401).json({ error: 'That code is not right. Please try again.' });
       return;
     }
     if (!password || !verifyPassword(password, user.passwordSalt, user.passwordHash)) {
-      res.status(401).json({ error: 'Incorrect account password.' });
+      res.status(401).json({ error: 'That password is not right.' });
       return;
     }
 
@@ -2281,7 +2283,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     if (method === 'pin') {
       const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
       if (!isValidPin(pin)) {
-        res.status(400).json({ error: 'Enter a valid numeric PIN.' });
+        res.status(400).json({ error: 'Type your PIN, numbers only.' });
         return;
       }
       const check = await verifyUserPinWithLockout(user, pin);
@@ -2331,7 +2333,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     if (enabled) {
       const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
       if (!isValidPin(pin)) {
-        res.status(400).json({ error: 'Enter your current PIN before enabling fingerprint unlock.' });
+        res.status(400).json({ error: 'Type your PIN first, then turn on fingerprint.' });
         return;
       }
       const check = await verifyUserPinWithLockout(user, pin);
@@ -2830,7 +2832,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
     console.error('[mobile-money]', err);
-    res.status(503).json({ error: 'Mobile money is temporarily unavailable. Please try again shortly.' });
+    res.status(503).json({ error: 'Mobile money is not answering right now. Please try again in a minute.' });
   }
 
   // The user's own top-ups and withdrawals (status polling after "Dial *715*…").
@@ -2983,7 +2985,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       const user = res.locals.user as StoredUser;
       const amount = parsePositiveAmount(req.body?.amount, 5_000_000);
       if (amount === null) {
-        res.status(400).json({ error: 'Enter a valid deposit amount (SLE).' });
+        res.status(400).json({ error: 'Type how much to add.' });
         return;
       }
       try {
@@ -3028,7 +3030,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const note = sanitizeText(req.body?.note, 80) || 'Sandbox wallet funding';
 
     if (amount === null) {
-      res.status(400).json({ error: 'Enter a valid deposit amount (SLE).' });
+      res.status(400).json({ error: 'Type how much to add.' });
       return;
     }
     if (!VALID_CHANNELS.has(channel) || channel === 'anbarr') {
@@ -3152,7 +3154,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const scaToken = sanitizeText(req.body?.scaToken, 128);
 
     if (amount === null) {
-      res.status(400).json({ error: 'Enter a valid withdrawal amount.' });
+      res.status(400).json({ error: 'Type how much to take out.' });
       return;
     }
     if (!VALID_CHANNELS.has(channel) || channel === 'anbarr') {
@@ -3160,7 +3162,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
     if (destination.length < 4) {
-      res.status(400).json({ error: 'Enter a destination phone number or bank account.' });
+      res.status(400).json({ error: 'Type the phone number or bank account.' });
       return;
     }
 
@@ -3202,13 +3204,13 @@ export async function createServerApp(options: AppServerOptions = {}) {
     // Without a payout rail nobody would actually be paid: production refuses instead of
     // reporting a withdrawal that never happened.
     if (IS_PROD && !process.env.PAYOUT_RAIL_WEBHOOK_URL?.trim()) {
-      res.status(503).json({ error: 'Withdrawals to mobile money are not available yet.' });
+      res.status(503).json({ error: 'Cashing out to mobile money is not open yet.' });
       return;
     }
     // Check the balance BEFORE asking any rail to pay out.
     const preCheck = (await db.getUserById(user.id))!;
     if (toMinor(preCheck.balance) < toMinor(totalDebit)) {
-      res.status(400).json({ error: `Insufficient balance. Need SLE ${totalDebit.toFixed(2)} including SLE ${fee.toFixed(2)} fee.` });
+      res.status(400).json({ error: `You do not have enough. You need SLE ${totalDebit.toFixed(2)}${fee > 0 ? ` with the SLE ${fee.toFixed(2)} fee` : ''}.` });
       return;
     }
     const preLimits = await checkOutflowLimits(preCheck, totalDebit);
@@ -3231,7 +3233,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         const limitCheck = await checkOutflowLimits(freshUser, totalDebit);
         if (limitCheck.ok === false) throw new Error(limitCheck.error);
         if (toMinor(freshUser.balance) < toMinor(totalDebit)) {
-          throw new Error(`Insufficient balance. Need SLE ${totalDebit.toFixed(2)} including SLE ${fee.toFixed(2)} fee.`);
+          throw new Error(`You do not have enough. You need SLE ${totalDebit.toFixed(2)}${fee > 0 ? ` with the SLE ${fee.toFixed(2)} fee` : ''}.`);
         }
         freshUser.balance = fromMinor(toMinor(freshUser.balance) - toMinor(totalDebit));
         const record: StoredTransaction = {
@@ -3270,7 +3272,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const scaToken = sanitizeText(req.body?.scaToken, 128);
 
     if (amount === null) {
-      res.status(400).json({ error: 'Enter a valid amount greater than zero.' });
+      res.status(400).json({ error: 'Type an amount.' });
       return;
     }
     if (!VALID_CHANNELS.has(channel)) {
@@ -3341,7 +3343,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
           const limitCheck = await checkOutflowLimits(freshSender, totalDebit);
           if (limitCheck.ok === false) throw new Error(limitCheck.error);
           if (toMinor(freshSender.balance) < toMinor(totalDebit)) {
-            throw new Error(`Insufficient balance. Need SLE ${totalDebit.toFixed(2)} including SLE ${fee.toFixed(2)} fee.`);
+            throw new Error(`You do not have enough. You need SLE ${totalDebit.toFixed(2)}${fee > 0 ? ` with the SLE ${fee.toFixed(2)} fee` : ''}.`);
           }
 
           freshSender.balance = fromMinor(toMinor(freshSender.balance) - toMinor(amount));
@@ -3389,7 +3391,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         const limitCheck = await checkOutflowLimits(freshSender, totalDebit);
         if (limitCheck.ok === false) throw new Error(limitCheck.error);
         if (toMinor(freshSender.balance) < toMinor(totalDebit)) {
-          throw new Error(`Insufficient balance. Need SLE ${totalDebit.toFixed(2)} including SLE ${fee.toFixed(2)} fee.`);
+          throw new Error(`You do not have enough. You need SLE ${totalDebit.toFixed(2)}${fee > 0 ? ` with the SLE ${fee.toFixed(2)} fee` : ''}.`);
         }
         freshSender.balance = fromMinor(toMinor(freshSender.balance) - toMinor(totalDebit));
         const senderTx: StoredTransaction = {
@@ -3525,7 +3527,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const code = sanitizeText(req.params.code, 32).toUpperCase();
     const pr = await db.getPaymentRequestByCode(code);
     if (!pr) {
-      res.status(404).json({ error: 'Payment request code not found.' });
+      res.status(404).json({ error: 'We cannot find that request. Check the code.' });
       return;
     }
     res.json({ paymentRequest: pr });
@@ -3536,7 +3538,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const title = sanitizeText(req.body?.title, 90);
     const amount = parsePositiveAmount(req.body?.amount, 5_000_000);
     if (title.length < 2 || amount === null) {
-      res.status(400).json({ error: 'Provide a description and valid amount.' });
+      res.status(400).json({ error: 'Type what it is for and how much.' });
       return;
     }
 
@@ -3588,12 +3590,12 @@ export async function createServerApp(options: AppServerOptions = {}) {
         const lockedUsers = await db.getUsersByIdsForUpdate([payer.id, pr.creatorId]);
         const creator = lockedUsers.get(pr.creatorId);
         const freshPayer = lockedUsers.get(payer.id)!;
-        if (!creator) throw new Error('Recipient wallet unavailable.');
+        if (!creator) throw new Error('This person cannot get money right now.');
 
         const limitCheck = await checkOutflowLimits(freshPayer, pr.amount);
         if (limitCheck.ok === false) throw new Error(limitCheck.error);
         if (toMinor(freshPayer.balance) < toMinor(pr.amount)) {
-          throw new Error(`Insufficient balance. Need SLE ${pr.amount.toFixed(2)}.`);
+          throw new Error(`You do not have enough. You need SLE ${pr.amount.toFixed(2)}.`);
         }
 
         const nowIso = new Date().toISOString();
@@ -4376,7 +4378,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     } else if (publicKeyInput) {
       const found = await db.getKeyByPublicKey(publicKeyInput, true);
       if (!found) {
-        res.status(404).json({ error: 'Merchant publishable key not found or revoked.' });
+        res.status(404).json({ error: 'This shop’s payment link does not work any more.' });
         return;
       }
       key = found;
@@ -4422,7 +4424,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
     let sessionRecord = await db.getCheckoutSessionById(cleanId);
     if (!sessionRecord) {
-      res.status(404).json({ error: 'Checkout session not found.' });
+      res.status(404).json({ error: 'We cannot find this payment.' });
       return;
     }
     if (sessionRecord.status === 'open' && Date.now() > Date.parse(sessionRecord.expiresAt)) {
@@ -4437,19 +4439,19 @@ export async function createServerApp(options: AppServerOptions = {}) {
   const agreeToCheckout = async (user: StoredUser, req: Request): Promise<Agreement> => {
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
     const sessionRecord = await db.getCheckoutSessionById(cleanId);
-    if (!sessionRecord) return { ok: false, status: 404, error: 'Checkout session not found.' };
+    if (!sessionRecord) return { ok: false, status: 404, error: 'We cannot find this payment.' };
     if (sessionRecord.status !== 'open') {
-      return { ok: false, status: 400, error: `Checkout session is already ${sessionRecord.status}.` };
+      return { ok: false, status: 400, error: `This payment is already ${sessionRecord.status}.` };
     }
     if (Date.now() > Date.parse(sessionRecord.expiresAt)) {
       await closeOpenSession(cleanId, true);
-      return { ok: false, status: 400, error: 'Checkout session expired.' };
+      return { ok: false, status: 400, error: 'This payment ran out of time. Go back to the shop and start again.' };
     }
 
     const method = req.body?.method === 'biometric' ? 'biometric' : 'pin';
     if (method === 'pin') {
       const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
-      if (!isValidPin(pin)) return { ok: false, status: 400, error: 'Enter a valid numeric PIN.' };
+      if (!isValidPin(pin)) return { ok: false, status: 400, error: 'Type your PIN, numbers only.' };
       const pinCheck = await verifyUserPinWithLockout(user, pin);
       if (pinCheck.ok === false) return pinCheck;
     } else {
@@ -4518,14 +4520,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
     try {
       const result = await db.runInTransaction(async () => {
         const sessionRecord = await db.getCheckoutSessionById(cleanId, { forUpdate: true });
-        if (!sessionRecord) throw new Error('NOT_FOUND:Checkout session not found.');
+        if (!sessionRecord) throw new Error('NOT_FOUND:We cannot find this payment.');
         if (sessionRecord.status !== 'open') {
-          throw new Error(`BAD_REQUEST:Checkout session is already ${sessionRecord.status}.`);
+          throw new Error(`BAD_REQUEST:This payment is already ${sessionRecord.status}.`);
         }
         if (Date.now() > Date.parse(sessionRecord.expiresAt)) {
           sessionRecord.status = 'expired';
           await db.updateCheckoutSession(sessionRecord);
-          return { ok: false as const, status: 400, error: 'Checkout session expired.' };
+          return { ok: false as const, status: 400, error: 'This payment ran out of time. Go back to the shop and start again.' };
         }
 
         const scaRecord = await db.consumeScaAuthorization(scaToken);
@@ -4537,11 +4539,11 @@ export async function createServerApp(options: AppServerOptions = {}) {
           scaRecord.amountMinor !== toMinor(sessionRecord.amount)
         ) {
           auditFailureMessage = `Rejected gateway settlement for ${sessionRecord.id}: invalid or mismatched SCA token`;
-          throw new Error('FORBIDDEN:Strong Customer Authentication (PIN or fingerprint) is required before payment.');
+          throw new Error('FORBIDDEN:Enter your PIN to pay.');
         }
 
         if (sessionRecord.merchantId === payer.id) {
-          throw new Error('BAD_REQUEST:Switch to a buyer account to pay your own merchant checkout.');
+          throw new Error('BAD_REQUEST:This is your own shop. Somebody else has to pay it.');
         }
 
         const lockedUsers = await db.getUsersByIdsForUpdate([payer.id, sessionRecord.merchantId]);
@@ -4551,11 +4553,11 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
         const amountMinor = toMinor(sessionRecord.amount);
         if (toMinor(freshPayer.balance) < amountMinor) {
-          throw new Error('BAD_REQUEST:Insufficient Anbarr Pay wallet balance.');
+          throw new Error('BAD_REQUEST:You do not have enough money in Anbarr Pay.');
         }
 
         const merchant = lockedUsers.get(sessionRecord.merchantId);
-        if (!merchant) throw new Error('NOT_FOUND:Merchant wallet unavailable.');
+        if (!merchant) throw new Error('NOT_FOUND:This shop cannot take payments right now.');
 
         // DealGuard holds the whole payment until the merchant releases it. Otherwise hold 15%
         // in the merchant refund reserve so partial/dispute refunds remain liquid.
@@ -4696,7 +4698,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     sessionRecord: StoredCheckoutSession | null,
     phone: unknown,
   ): Promise<{ status: number; body: Record<string, unknown> }> => {
-    if (!sessionRecord) return { status: 404, body: { error: 'Checkout session not found.' } };
+    if (!sessionRecord) return { status: 404, body: { error: 'We cannot find this payment.' } };
     if (sessionRecord.status !== 'open' || Date.now() > Date.parse(sessionRecord.expiresAt)) {
       return { status: 400, body: { error: 'This checkout is no longer open. Go back to the shop and start again.' } };
     }
@@ -4809,7 +4811,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
     // The cause stays in the server log; people only learn that it failed.
     console.error('Unhandled API error:', err);
-    res.status(503).json({ error: 'Service temporarily unavailable. Please try again shortly.' });
+    res.status(503).json({ error: 'Something went wrong on our side. Please try again in a minute.' });
   });
 
   // Persistent PostgreSQL-backed webhook retry worker

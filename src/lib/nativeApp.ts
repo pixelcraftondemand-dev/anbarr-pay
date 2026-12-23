@@ -55,16 +55,16 @@ export function shareSheet(): ((data: { title: string; text: string; url: string
   return null;
 }
 
-const CLOSE_LABEL = /^(close|back|cancel)\b/i;
 
 /** Presses the Close or Back button of whatever is open on top. False when nothing is. */
 export function closeTopmost(doc: Document = document): boolean {
   const dialogs = [...doc.querySelectorAll<HTMLElement>('[role="dialog"]')];
   const scope = dialogs.at(-1) ?? doc.querySelector<HTMLElement>('main');
   if (!scope) return false;
-  const button = [...scope.querySelectorAll<HTMLButtonElement>('button[aria-label]')].find(
-    (el) => CLOSE_LABEL.test(el.getAttribute('aria-label') ?? ''),
-  );
+  const buttons = [...scope.querySelectorAll<HTMLButtonElement>('button[aria-label]')];
+  const called = (words: RegExp) => buttons.find((el) => words.test(el.getAttribute('aria-label') ?? ''));
+  // One step back when there is one, and only then out of the whole thing.
+  const button = called(/^back\b/i) ?? called(/^(close|cancel)\b/i);
   // A dialog whose button is switched off is busy with a payment: stay put rather than leave it.
   if (button) {
     if (!button.disabled) button.click();

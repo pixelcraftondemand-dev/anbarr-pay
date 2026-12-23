@@ -3,7 +3,18 @@
 
 /* "Lumley": sea-teal and coral on white, after the water at Lumley Beach. Lexend for headings
    and money (its digits are even-width with tabular-nums), Atkinson Hyperlegible Next for text,
-   which stays readable on small, dim screens. */
+   which stays readable on small, dim screens. Its 0 has a line through it, which people read as an
+   8 or a letter in an account number, so the digits in text come from Lexend too. */
+@font-face {
+  font-family: "Lexend Digits";
+  font-display: swap;
+  font-weight: 100 900;
+  /* The same height as the letters beside them. */
+  size-adjust: 95%;
+  src: url("@fontsource-variable/lexend/files/lexend-latin-wght-normal.woff2") format("woff2-variations");
+  unicode-range: U+0030-0039;
+}
+
 @theme {
   --color-primary: #0e6e6b;
   --color-primary-hover: #0b5a57;
@@ -38,7 +49,7 @@
   --color-danger-soft: #fdecea;
 
   --font-display: "Lexend Variable", "Lexend", system-ui, sans-serif;
-  --font-sans: "Atkinson Hyperlegible Next Variable", "Atkinson Hyperlegible Next", system-ui, sans-serif;
+  --font-sans: "Lexend Digits", "Atkinson Hyperlegible Next Variable", "Atkinson Hyperlegible Next", system-ui, sans-serif;
   /* Amounts used a code font; they now use Lexend with even-width digits (see .font-mono below). */
   --font-mono: "Lexend Variable", "Lexend", system-ui, sans-serif;
 

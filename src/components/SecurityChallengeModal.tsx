@@ -203,7 +203,7 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({ 
           {context.amount !== undefined && context.amount > 0 && (
             <div className="mt-1 font-display text-3xl font-bold text-ink tabular-nums">{formatSLE(context.amount)}</div>
           )}
-          {detail && <p className="mt-1 text-[15px] text-ink-muted">{detail}</p>}
+          {detail && <p className="mt-1 text-[15px] whitespace-pre-line text-ink-muted">{detail}</p>}
         </div>
 
         <div className="mt-5 pb-4">

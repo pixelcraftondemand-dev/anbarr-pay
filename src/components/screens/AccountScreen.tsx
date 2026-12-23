@@ -14,7 +14,7 @@ import { LockScreen } from '../lock/LockScreen';
 import { Choices, CopyButton, Empty, Face, List, MainButton, Notice, Page, QuietButton, Row, Sheet, Switch, TextButton, Waiting } from '../ui';
 
 const FingerprintSetup = lazy(() => import('../FingerprintSetup').then((m) => ({ default: m.FingerprintSetup })));
-const KycVerificationModal = lazy(() => import('../modals/KycVerificationModal').then((m) => ({ default: m.KycVerificationModal })));
+const ShowIdFlow = lazy(() => import('../modals/ShowIdFlow').then((m) => ({ default: m.ShowIdFlow })));
 const DeleteAccountFlow = lazy(() => import('../modals/DeleteAccountFlow').then((m) => ({ default: m.DeleteAccountFlow })));
 
 interface AccountScreenProps extends ScreenProps {
@@ -230,7 +230,7 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
       )}
       <Suspense fallback={null}>
         {open === 'finger' && <FingerprintSetup user={user} onDone={onSnapshotUpdate} onClose={close} />}
-        {open === 'id' && <KycVerificationModal open user={user} kycSubmission={kycSubmission} onClose={close} onUpdated={onSnapshotUpdate} />}
+        {open === 'id' && <ShowIdFlow user={user} sent={kycSubmission} onClose={close} onUpdated={onSnapshotUpdate} />}
         {open === 'delete' && <DeleteAccountFlow userId={user.id} handle={user.handle} onClose={close} onDeleted={onSignOut} />}
       </Suspense>
     </Page>

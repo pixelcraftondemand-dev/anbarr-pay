@@ -63,7 +63,7 @@ export const FindPerson: React.FC<FindPersonProps> = ({ snapshot, label, start, 
     };
   }, [typed, kind, isMe, start]);
 
-  // Everyone paid before, further back than the last few payments on the home screen.
+  // Everyone they paid or were paid by, further back than the last few payments on the home screen.
   useEffect(() => {
     let gone = false;
     api
@@ -154,7 +154,7 @@ export const FindPerson: React.FC<FindPersonProps> = ({ snapshot, label, start, 
       </form>
 
       {!person && kind !== 'phone' && known.length > 0 && (
-        <List title="People you paid before">
+        <List title="Recent">
           {known.map((one) => (
             <Row key={one.handle} lead={<Face name={one.name} />} title={one.name} detail={one.handle} onClick={() => onFound(one)} />
           ))}

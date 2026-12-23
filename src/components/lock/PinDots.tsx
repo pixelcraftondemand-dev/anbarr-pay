@@ -64,14 +64,14 @@ export const PinDots: React.FC<PinDotsProps> = ({
         {lockoutCountdown ? (
           <p
             role="alert"
-            className="text-[13px] font-medium text-danger tabular-nums"
+            className="text-[15px] font-semibold text-danger tabular-nums"
           >
             Try again in {lockoutCountdown}
           </p>
         ) : errorMessage ? (
           <p
             role="alert"
-            className="text-[13px] font-medium text-danger"
+            className="text-[15px] font-semibold text-danger"
           >
             {errorMessage}
           </p>

@@ -31,7 +31,8 @@ export interface OpenWith {
   transaction?: LedgerTransaction;
 }
 
-export type OpenScreen = (screen: ScreenId, openWith?: OpenWith) => void;
+/** `instead`: this screen is finished, so Back from the new one goes past it. */
+export type OpenScreen = (screen: ScreenId, openWith?: OpenWith, instead?: boolean) => void;
 
 /** What every screen that opens from another one is given. */
 export interface ScreenProps {

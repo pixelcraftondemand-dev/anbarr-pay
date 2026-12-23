@@ -340,7 +340,7 @@ export const Waiting: React.FC<{ children: React.ReactNode }> = ({ children }) =
 /** Digits people read out, type somewhere else or show to somebody. */
 export const BigCode: React.FC<{ label: string; code: string; what?: string }> = ({ label, code, what }) => (
   <div className="rounded-3xl border border-border bg-surface-card px-4 py-5 text-center">
-    <p className="text-base text-ink-muted">{label}</p>
+    {label && <p className="text-base text-ink-muted">{label}</p>}
     <p className="mt-1 font-display text-[2rem] leading-tight font-bold break-words text-ink tabular-nums select-all">{code}</p>
     {what && (
       <div className="mt-2">

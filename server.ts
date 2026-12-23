@@ -30,10 +30,11 @@ import { cashOutFee } from './src/lib/fees.ts';
 import { REFUND_HOLD_DAYS } from './src/lib/refundHold.ts';
 import { createAgents, ownDesk } from './server/agents.ts';
 import { createBills } from './server/bills.ts';
-import { createCardsRouter, publicCard } from './server/cards.ts';
+import { createCardsRouter, publicCard, SLE_PER_USD } from './server/cards.ts';
 import type { FeatureDeps } from './server/features.ts';
 import { createFundraiserRouter, fundraiserAdmin, fundraiserIdFrom } from './server/fundraisers.ts';
 import { createSafePay } from './server/safePay.ts';
+import { isOn, setSwitch, SWITCHES, type Switch } from './server/switches.ts';
 import { loadIndexTemplate, renderFundraiserHtml } from './server/fundraiserShare.ts';
 import { decideIdCheck, getIdCheck, readIdCheckDetails, saveIdCheck, toSubmissionSummary } from './server/idChecks.ts';
 import { createGuard, looksHostile, type Observed, type Queryable } from './server/guard.ts';
@@ -338,6 +339,13 @@ function keepAlive(work: Promise<unknown>): void {
 
 export async function createServerApp(options: AppServerOptions = {}) {
   const IS_PROD = options.isProd ?? process.env.NODE_ENV === 'production';
+  /** Real cards are made by a card company. Until one is connected, only a practice copy makes them. */
+  const cardsOn = !IS_PROD;
+  /** The address of this site, for links we hand to somebody else. The live one is fixed, whatever Host header a request carries. */
+  const siteOrigin = (req: Request) =>
+    IS_PROD
+      ? process.env.PUBLIC_SITE_URL?.trim() || 'https://anbarrpay.com'
+      : `http://${(req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim()}`;
   // Free practice top-ups must never exist next to a live rail: they could be cashed out as real money.
   const sandboxDepositsAllowed = () =>
     !mobileMoneyRail?.live && (!IS_PROD || process.env.ALLOW_SANDBOX_DEPOSITS === 'true');
@@ -802,6 +810,28 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
   }
 
+  /** The owner's switches, asked for again every few seconds because every reply to the app needs them. */
+  let switches: { at: number; settings: Record<string, string> } | null = null;
+  async function readSettings(): Promise<Record<string, string>> {
+    if (!switches || Date.now() - switches.at > (IS_PROD ? 15_000 : 0)) {
+      switches = { at: Date.now(), settings: await db.getSettings() };
+    }
+    return switches.settings;
+  }
+
+  /** What this person can use now. The app shows everything else as not open yet. */
+  async function openFor(user: StoredUser) {
+    const settings = await readSettings();
+    const pages = mobileMoney.hasPages(user);
+    return {
+      cards: cardsOn,
+      airtime: isOn(settings, 'airtime'),
+      electricity: isOn(settings, 'electricity'),
+      fromCard: pages && isOn(settings, 'fromCard'),
+      fromBank: pages && isOn(settings, 'fromBank'),
+    };
+  }
+
   async function buildSnapshot(user: StoredUser) {
     // The pulse is read before the rest: if something changes meanwhile, the app's next look differs and it loads again.
     const [found, pulse] = await Promise.all([db.getUserById(user.id), db.getWalletPulse(user.id)]);
@@ -818,6 +848,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       refundHold,
       kycSubmission,
       agent,
+      open,
     ] = await Promise.all([
       toPublicProfile(freshUser),
       db.getUserTransactions(freshUser.id, { limit: 15, offset: 0 }),
@@ -829,6 +860,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       refundHoldSummary(db, freshUser),
       idCheckSummary(freshUser.id),
       db.getAgent(freshUser.id),
+      openFor(freshUser),
     ]);
     return {
       version: pulse?.version ?? '',
@@ -843,6 +875,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
       orders: ordersList,
       paymentRequests: paymentRequestsList,
       cards: cardsList.map(publicCard),
+      open,
+      dollarRate: SLE_PER_USD,
       recipients: recipientsList,
       meters: metersList,
     };
@@ -2853,6 +2887,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
           Number(amount.value ?? -1),
           String(amount.currency ?? ''),
         );
+      } else if (name === 'checkout_session.completed' || name === 'checkout_session.cancelled' || name === 'checkout_session.expired') {
+        resolution = await mobileMoney.checkPage(objectId);
       } else if (name === 'payout.completed' || name === 'payout.failed') {
         const ours = await mobileMoney.settlePayout(
           objectId,
@@ -2866,7 +2902,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       // The event can overtake our own save of the reference. Ask for a retry while it is fresh;
       // after that it belongs to something else in the Space (a payment made outside Anbarr Pay).
       const eventAge = Date.now() / 1000 - Number(event.timestamp);
-      if (resolution === 'unknown_reference' && eventAge < 15 * 60) {
+      if ((resolution === 'unknown_reference' || resolution === 'waiting') && eventAge < 15 * 60) {
         await db.releaseRailWebhookEvent('monime', eventId);
         res.status(503).json({ error: 'not_ready' });
         return;
@@ -2923,9 +2959,27 @@ export async function createServerApp(options: AppServerOptions = {}) {
     });
   }));
 
+  /**
+   * Where Monime sends people after its payment page, paid or not (it POSTs when they paid). The
+   * money is never counted here: the app asks how that top-up is doing, and we ask Monime.
+   */
+  app.all('/api/wallet/paid', (req, res) => {
+    const id = sanitizeText(req.query.id, 48).replace(/[^A-Za-z0-9-]/g, '');
+    if (req.query.app !== '1') {
+      res.redirect(303, `/?added=${id}`);
+      return;
+    }
+    // The phone app opened that page in the phone's browser, where nobody is signed in.
+    res.type('html').send(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Anbarr Pay</title><body style="margin:0;font:18px/1.6 system-ui,sans-serif;background:#F4F8F7;color:#0B1A1B">
+<main style="max-width:26rem;margin:18vh auto 0;padding:0 1.5rem"><h1 style="font-size:1.6rem;line-height:1.25">Go back to the Anbarr Pay app</h1>
+<p>You can close this page. The app shows your money as soon as the payment is confirmed.</p></main></body></html>`);
+  });
+
   app.post('/api/wallet/deposit', walletSensitiveLimiter, requireAuth, idemp('wallet:deposit'), asyncHandler(async (req, res) => {
-    // Real top-up from Orange Money / Afrimoney when the rail is connected.
-    if (mobileMoney.available() && req.body?.channel !== 'bank') {
+    const way = req.body?.channel === 'card' || req.body?.channel === 'bank' ? (req.body.channel as 'card' | 'bank') : null;
+    // Real top-up when the rail is connected: from Orange Money / Afrimoney, or on Monime's own page from a card or bank account.
+    if (mobileMoney.available()) {
       const user = res.locals.user as StoredUser;
       const amount = parsePositiveAmount(req.body?.amount, 5_000_000);
       if (amount === null) {
@@ -2934,6 +2988,20 @@ export async function createServerApp(options: AppServerOptions = {}) {
       }
       try {
         const key = mobileMoney.idempotencyKeyFrom(req.headers['idempotency-key'] ?? `${user.id}:${Date.now()}`);
+        if (way) {
+          const open = await openFor(user);
+          if (!(way === 'card' ? open.fromCard : open.fromBank)) {
+            throw new MobileMoneyError(`Adding money from a bank ${way === 'card' ? 'card' : 'account'} is not open yet.`, 403);
+          }
+          const origin = siteOrigin(req);
+          const inApp = req.body?.inApp === true ? '&app=1' : '';
+          const movement = await mobileMoney.startPageDeposit(user, {
+            way, amount, idempotencyKey: key, backUrl: (id) => `${origin}/api/wallet/paid?id=${id}${inApp}`,
+          });
+          if (movement.status === 'failed') res.status(502).json({ error: movement.failureReason, movement: publicMovement(movement) });
+          else res.status(202).json({ movement: publicMovement(movement) });
+          return;
+        }
         const movement = await mobileMoney.startDeposit(user, {
           channel: req.body?.channel,
           // No phone: an open code that any Orange Money or Afrimoney number can pay.
@@ -2941,7 +3009,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
           amount,
           idempotencyKey: key,
         });
-        res.status(movement.status === 'failed' ? 502 : 202).json({ movement: publicMovement(movement) });
+        if (movement.status === 'failed') res.status(502).json({ error: movement.failureReason, movement: publicMovement(movement) });
+        else res.status(202).json({ movement: publicMovement(movement) });
       } catch (err) {
         sendMobileMoneyError(res, err);
       }
@@ -3389,7 +3458,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
   app.use('/api/cards', createCardsRouter({
     ...features,
     // No card company is connected yet, so the live app must not make cards or move money onto them.
-    cardsOn: !IS_PROD,
+    cardsOn,
     recordReveal: (userId, last4) => recordSecurityEvent(userId, 'card_revealed', 'pin', 'success', `Looked at card details ending ${last4}`),
   }));
 
@@ -4362,36 +4431,27 @@ export async function createServerApp(options: AppServerOptions = {}) {
     res.json({ session: toPublicGatewayCheckoutView(sessionRecord) });
   }));
 
-  app.post('/api/gateway/sessions/:sessionId/authorize', scaLimiter, requireAuth, asyncHandler(async (req, res) => {
-    const user = res.locals.user as StoredUser;
+  type Agreement = { ok: true; scaToken: string } | { ok: false; status: number; error: string; code?: string };
+
+  /** The buyer agrees to one checkout with their PIN or fingerprint: good for that checkout and amount only. */
+  const agreeToCheckout = async (user: StoredUser, req: Request): Promise<Agreement> => {
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
     const sessionRecord = await db.getCheckoutSessionById(cleanId);
-    if (!sessionRecord) {
-      res.status(404).json({ error: 'Checkout session not found.' });
-      return;
-    }
+    if (!sessionRecord) return { ok: false, status: 404, error: 'Checkout session not found.' };
     if (sessionRecord.status !== 'open') {
-      res.status(400).json({ error: `Checkout session is already ${sessionRecord.status}.` });
-      return;
+      return { ok: false, status: 400, error: `Checkout session is already ${sessionRecord.status}.` };
     }
     if (Date.now() > Date.parse(sessionRecord.expiresAt)) {
       await closeOpenSession(cleanId, true);
-      res.status(400).json({ error: 'Checkout session expired.' });
-      return;
+      return { ok: false, status: 400, error: 'Checkout session expired.' };
     }
 
     const method = req.body?.method === 'biometric' ? 'biometric' : 'pin';
     if (method === 'pin') {
       const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
-      if (!isValidPin(pin)) {
-        res.status(400).json({ error: 'Enter a valid numeric PIN.' });
-        return;
-      }
+      if (!isValidPin(pin)) return { ok: false, status: 400, error: 'Enter a valid numeric PIN.' };
       const pinCheck = await verifyUserPinWithLockout(user, pin);
-      if (pinCheck.ok === false) {
-        res.status(pinCheck.status).json({ error: pinCheck.error });
-        return;
-      }
+      if (pinCheck.ok === false) return pinCheck;
     } else {
       const bioCheck = await verifyBiometricAssertionForUser(user, {
         challengeId: sanitizeText(req.body?.challengeId, 64),
@@ -4402,8 +4462,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       });
       if (bioCheck.ok === false) {
         await recordSecurityEvent(user.id, 'login_failed', 'biometric', 'failure', `Gateway SCA rejected: ${bioCheck.error}`);
-        res.status(401).json({ error: bioCheck.error });
-        return;
+        return { ok: false, status: 401, error: bioCheck.error };
       }
     }
 
@@ -4423,7 +4482,30 @@ export async function createServerApp(options: AppServerOptions = {}) {
       'success',
       `Dynamic-linked SCA issued for ${sessionRecord.id} (SLE ${sessionRecord.amount})`,
     );
-    res.json({ scaToken, expiresInSeconds: 120 });
+    return { ok: true, scaToken };
+  };
+
+  app.post('/api/gateway/sessions/:sessionId/authorize', scaLimiter, requireAuth, asyncHandler(async (req, res) => {
+    const agreed = await agreeToCheckout(res.locals.user as StoredUser, req);
+    if (agreed.ok === false) res.status(agreed.status).json({ error: agreed.error, code: agreed.code });
+    else res.json({ scaToken: agreed.scaToken, expiresInSeconds: 120 });
+  }));
+
+  // On a phone that knows the buyer, one PIN or one touch signs them in and agrees to the payment.
+  app.post('/api/gateway/sessions/:sessionId/sign-in', pinLoginAddressLimiter, pinLoginLimiter, asyncHandler(async (req, res) => {
+    const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
+    const user = identifier ? await db.getUserByEmailOrHandle(identifier) : null;
+    if (!user) {
+      res.status(401).json({ error: 'Those details do not match an account. Check them and try again.', code: 'no_account' });
+      return;
+    }
+    const agreed = await agreeToCheckout(user, req);
+    if (agreed.ok === false) {
+      res.status(agreed.status).json({ error: agreed.error, code: agreed.code });
+      return;
+    }
+    const [token, snapshot] = await Promise.all([createSession(user.id), buildSnapshot(user)]);
+    res.json({ token, snapshot, scaToken: agreed.scaToken, expiresInSeconds: 120 });
   }));
 
   app.post('/api/gateway/sessions/:sessionId/pay', walletSensitiveLimiter, requireAuth, idemp('gateway:session:pay'), asyncHandler(async (req, res) => {
@@ -4699,6 +4781,17 @@ export async function createServerApp(options: AppServerOptions = {}) {
         safePay: safePay.admin,
         agents: agents.admin,
         bills: bills.admin,
+        switches: {
+          all: async () => {
+            const settings = await db.getSettings();
+            const on = Object.fromEntries(SWITCHES.map((name) => [name, isOn(settings, name)])) as Record<Switch, boolean>;
+            return { ...on, hours: (await bills.admin.options()).hours };
+          },
+          set: async (name, on) => {
+            await setSwitch(db, name, on);
+            switches = null;
+          },
+        },
       }),
     );
   }

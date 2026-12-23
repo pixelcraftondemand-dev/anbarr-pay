@@ -3,6 +3,7 @@ import type { AnbarrDatabase, StoredBill, StoredTransaction, StoredUser } from '
 import { amountFrom, cleanText, createWallets, money, Refusal, requireConfirmed, run, type FeatureDeps } from './features.ts';
 import { sierraLeonePhone } from './mobileMoney.ts';
 import { localNumber } from './monime.ts';
+import { isOn } from './switches.ts';
 import { networkFromStart, NETWORK_NAMES, type MobileNetwork } from '../src/lib/networks.ts';
 
 /**
@@ -20,12 +21,11 @@ const DESKS: Record<BillKind, { name: string; min: number; max: number }> = {
   electricity: { name: 'Electricity', min: 20, max: 5_000 },
 };
 const HOURS = 'desk.hours';
-const switchOf = (kind: BillKind) => `desk.${kind}`;
 const isKind = (raw: unknown): raw is BillKind => raw === 'airtime' || raw === 'electricity';
 
 async function deskOptions(db: AnbarrDatabase) {
   const settings = await db.getSettings();
-  const desk = (kind: BillKind) => ({ open: settings[switchOf(kind)] === 'open', min: DESKS[kind].min, max: DESKS[kind].max });
+  const desk = (kind: BillKind) => ({ open: isOn(settings, kind), min: DESKS[kind].min, max: DESKS[kind].max });
   return { airtime: desk('airtime'), electricity: desk('electricity'), hours: settings[HOURS] ?? '' };
 }
 
@@ -169,7 +169,6 @@ export function createBills(deps: FeatureDeps) {
         view === 'waiting'
           ? db.listBills({ status: 'waiting', limit: 100 })
           : db.listBills({ limit: 60 }).then((all) => all.filter((b) => b.status !== 'waiting')),
-      openDesk: (kind: BillKind, open: boolean) => db.setSetting(switchOf(kind), open ? 'open' : 'closed'),
       setHours: (hours: string) => db.setSetting(HOURS, hours),
       /** "I am buying this": the customer can no longer cancel, and nobody else buys it too. */
       take: (id: string, by: string) =>

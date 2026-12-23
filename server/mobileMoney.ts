@@ -13,7 +13,7 @@ import {
 } from './db.ts';
 import { REFUND_HOLD_DAYS } from '../src/lib/refundHold.ts';
 import { Refusal } from './features.ts';
-import { localNumber, RailRefusedError, RailUnavailableError, type Bank, type MobileMoneyRail, type Network, type PayoutTo } from './monime.ts';
+import { localNumber, RailRefusedError, RailUnavailableError, type Bank, type MobileMoneyRail, type Network, type PageWay, type PayoutTo } from './monime.ts';
 import { networkFromStart, NETWORK_NAMES } from '../src/lib/networks.ts';
 
 /**
@@ -21,6 +21,9 @@ import { networkFromStart, NETWORK_NAMES } from '../src/lib/networks.ts';
  *
  * Deposit (phone → wallet): the rail collects with a USSD payment code; the wallet is credited
  * only when a VERIFIED rail webhook confirms the exact amount.
+ *
+ * Deposit from a bank card or bank account: paid on the rail's own page. We never take its word from
+ * the webhook or from the person coming back; we ask the rail itself whether that page was paid.
  *
  * Withdrawal (wallet → phone or bank account): the wallet is debited FIRST (so nobody can withdraw money they do
  * not have), then the rail pays the phone. If the rail says the payout failed, the debit is
@@ -113,7 +116,7 @@ const BANK = 'bank';
 
 /** Shows only the end of a bank account number, and hides the middle of a phone number. */
 const maskPayee = (m: Pick<StoredRailMovement, 'network' | 'phone'>) =>
-  m.network === BANK ? `•••• ${m.phone.slice(-4)}` : maskPhone(m.phone);
+  !m.phone ? '' : m.network === BANK ? `•••• ${m.phone.slice(-4)}` : maskPhone(m.phone);
 
 /** "0030 0123-4567" → "003001234567". */
 export function bankAccountNumber(raw: unknown): string {
@@ -128,8 +131,14 @@ export const bankTarget = (bankId: string, accountNumber: string) => `bank:${ban
 /** How long the rail's payment codes last, for the countdown on the code screen. */
 let codeTtlMs = 10 * 60_000;
 
+/** A top-up from a bank card or bank account: paid on the rail's own page, whose address is in `payerInstruction`. */
+const onPage = (m: Pick<StoredRailMovement, 'kind' | 'network'>) =>
+  m.kind === 'deposit' && (m.network === 'card' || m.network === BANK);
+const PAGE_NAMES: Record<PageWay, string> = { card: 'Bank card', bank: 'Bank account' };
+
 export function publicMovement(m: StoredRailMovement) {
-  const waitingOnPhone = m.status === 'processing' && m.kind !== 'withdrawal' && m.kind !== 'refund_payout';
+  const waiting = m.status === 'processing' && m.kind !== 'withdrawal' && m.kind !== 'refund_payout';
+  const waitingOnPhone = waiting && !onPage(m);
   return {
     id: m.id,
     kind: m.kind,
@@ -140,7 +149,8 @@ export function publicMovement(m: StoredRailMovement) {
     network: m.network,
     phone: maskPayee(m),
     payeeName: m.payeeName ?? null,
-    payerInstruction: m.status === 'processing' && m.kind !== 'withdrawal' ? m.payerInstruction ?? null : null,
+    payerInstruction: waitingOnPhone ? m.payerInstruction ?? null : null,
+    payUrl: waiting && onPage(m) ? m.payerInstruction ?? null : null,
     codeExpiresAt: waitingOnPhone ? new Date(Date.parse(m.createdAt) + codeTtlMs).toISOString() : null,
     failureReason: m.status === 'failed' ? m.failureReason ?? null : null,
     transactionId: m.transactionId ?? null,
@@ -226,6 +236,41 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     } catch (err) {
       if (!(err instanceof RailUnavailableError)) throw err;
       Object.assign(m, { status: 'failed', failureReason: 'The mobile-money network did not accept the request. Try again.', updatedAt: now() });
+      await noteRailRefusal(m, err);
+    }
+    await db.updateRailMovement(m);
+    return m;
+  }
+
+  /** A top-up from a bank card or bank account, paid on the rail's own page. */
+  async function startPageDeposit(user: StoredUser, input: { way: PageWay; amount: number; idempotencyKey: string; backUrl: (id: string) => string }) {
+    const rail = railFor(user);
+    if (!rail?.openPage) throw new MobileMoneyError('That is not available right now. Please try again later.', 503);
+    // A card payment can be taken back by the bank weeks later, so we must know whose wallet it filled.
+    if (input.way === 'card' && user.kycTier !== 'verified') {
+      throw new MobileMoneyError('First show us your ID, on your Account page. Then you can add money from a card.', 403);
+    }
+    const replay = await db.getRailMovementByKey('deposit', user.id, input.idempotencyKey);
+    if (replay) return replay;
+    const cap = deps.checkBalanceCap(user, input.amount);
+    if (cap.ok === false) throw new MobileMoneyError(cap.error, 400);
+
+    const m = movement({
+      id: deps.newId('DEP'), kind: 'deposit', userId: user.id, network: input.way, phone: '',
+      amount: input.amount, fee: 0, idempotencyKey: input.idempotencyKey,
+    });
+    if (!(await db.insertRailMovement(m))) {
+      return (await db.getRailMovementByKey('deposit', user.id, input.idempotencyKey))!;
+    }
+    try {
+      const page = await rail.openPage({
+        reference: m.id, way: input.way, amountMinor: toMinor(input.amount), currency: 'SLE',
+        idempotencyKey: `deposit-${m.id}`, label: `Anbarr Pay top-up ${m.id}`, backUrl: input.backUrl(m.id),
+      });
+      Object.assign(m, { status: 'processing', providerRef: page.providerRef, payerInstruction: page.url, updatedAt: now() });
+    } catch (err) {
+      if (!(err instanceof RailUnavailableError)) throw err;
+      Object.assign(m, { status: 'failed', failureReason: 'We could not open the payment page. Try again.', updatedAt: now() });
       await noteRailRefusal(m, err);
     }
     await db.updateRailMovement(m);
@@ -583,7 +628,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     });
   }
 
-  async function resolveCollection(providerRef: string, reportedStatus: string, amountMinor: number, currency: string) {
+  async function resolveCollection(providerRef: string, reportedStatus: string, amountMinor: number | null, currency: string) {
     const status = reportedStatus.trim().toLowerCase();
     const outcome = await db.runInTransaction(async () => {
       const m = await db.getRailMovementByProviderRef(providerRef, { forUpdate: true });
@@ -598,7 +643,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
       m.updatedAt = now();
       if (FAILURE.has(status)) {
         m.status = 'failed';
-        m.failureReason = `The payment was not approved on the phone (${status}).`;
+        m.failureReason = onPage(m) ? 'The payment was not finished.' : `The payment was not approved on the phone (${status}).`;
         await db.updateRailMovement(m);
         if (m.kind === 'fundraiser_donation') {
           const donation = await db.getFundraiserDonationByMovement(m.id);
@@ -607,7 +652,8 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
         return { result: 'failed' as const, m };
       }
       if (!SUCCESS.has(status)) return { result: 'pending' as const };
-      if (amountMinor !== toMinor(m.amount) || currency.toUpperCase() !== 'SLE') {
+      const exact = amountMinor === null && onPage(m);
+      if (!exact && (amountMinor !== toMinor(m.amount) || currency.toUpperCase() !== 'SLE')) {
         m.failureReason = `rail_amount_mismatch: reported ${amountMinor} ${currency}`;
         await db.updateRailMovement(m);
         console.error(`[mobile-money] ${m.id} reported ${amountMinor} ${currency} for ${toMinor(m.amount)} SLE; not credited`);
@@ -617,6 +663,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
       if (m.kind === 'deposit') {
         const user = (await db.getUserById(m.userId!, { forUpdate: true }))!;
         user.balance = fromMinor(toMinor(user.balance) + toMinor(m.amount));
+        const page = onPage(m) ? PAGE_NAMES[m.network as PageWay] : null;
         const tx: StoredTransaction = {
           id: deps.newId('TXN'),
           userId: user.id,
@@ -625,9 +672,9 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
           amount: m.amount,
           fee: 0,
           direction: 'credit',
-          channel: (m.network === 'orange' || m.network === 'africell' ? m.network : OPEN_NETWORK) as StoredTransaction['channel'],
-          counterpartyName: m.network === 'orange' ? 'Orange Money' : m.network === 'africell' ? 'Afrimoney' : 'Mobile money',
-          note: m.phone ? `Top-up from ${maskPhone(m.phone)}` : 'Mobile money top-up',
+          channel: (page || m.network === 'orange' || m.network === 'africell' ? m.network : OPEN_NETWORK) as StoredTransaction['channel'],
+          counterpartyName: page ?? (m.network === 'orange' ? 'Orange Money' : m.network === 'africell' ? 'Afrimoney' : 'Mobile money'),
+          note: page ? `Top-up from a ${page.toLowerCase()}` : m.phone ? `Top-up from ${maskPhone(m.phone)}` : 'Mobile money top-up',
           createdAt: now(),
           balanceAfter: user.balance,
         };
@@ -740,7 +787,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
         }
       } else if (m.kind === 'deposit' && outcome.result === 'succeeded') {
         await deps.recordSecurityEvent(m.userId!, 'mobile_money_deposit', 'system', 'success',
-          `Top-up ${m.id} of SLE ${m.amount.toFixed(2)} from ${maskPhone(m.phone)}`).catch(() => {});
+          `Top-up ${m.id} of SLE ${m.amount.toFixed(2)} from ${m.phone ? maskPhone(m.phone) : m.network}`).catch(() => {});
       }
     }
     return outcome.result;
@@ -872,7 +919,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     if (askedAt.size > 2000) askedAt.clear();
     askedAt.set(m.id, Date.now());
     try {
-      const answer = await deps.rail.collectionStatus(m.providerRef);
+      const answer = await deps.rail.collectionStatus(m.providerRef, onPage(m));
       if (answer.status === 'processing') return false;
       if (answer.status === 'completed' && answer.payer) {
         await notePayer(m.providerRef, answer.payer.providerId, answer.payer.accountId);
@@ -914,6 +961,9 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     available: () => Boolean(deps.rail),
     live: () => Boolean(deps.rail?.live),
     startDeposit,
+    startPageDeposit,
+    /** Whether this person can add money from a card or bank account, once the owner has switched it on. */
+    hasPages: (user: StoredUser) => Boolean(railFor(user)?.openPage),
     banksFor,
     payeeName,
     startWithdrawal,
@@ -928,6 +978,12 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     checkWaitingPayouts,
     refreshPayoutsFor,
     checkCollection: (m: StoredRailMovement) => checkCollection(m, collectionGap(m)),
+    /** The rail says something happened to one of its payment pages: ask it what. */
+    checkPage: async (providerRef: string): Promise<'settled' | 'waiting' | 'unknown_reference'> => {
+      const m = await db.getRailMovementByProviderRef(providerRef);
+      if (!m || !onPage(m)) return 'unknown_reference';
+      return (await checkCollection(m)) ? 'settled' : 'waiting';
+    },
     refreshDepositsFor,
     checkWaitingCollections,
     idempotencyKeyFrom: (raw: unknown) => {

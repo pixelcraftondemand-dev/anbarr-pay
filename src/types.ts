@@ -1,20 +1,58 @@
 export type ScreenId =
   | 'overview'
   | 'services'
-  | 'send'
   | 'cards'
+  | 'send'
+  | 'receive'
+  | 'cash-out'
+  | 'pay-request'
+  | 'pay-safely'
+  | 'airtime'
+  | 'electricity'
+  | 'agents'
+  | 'fundraisers'
+  | 'business'
+  | 'activity'
+  | 'account'
   | 'receipt';
+
+/** What a screen opens with: who to pay, which order, which request. */
+export interface OpenWith {
+  /** An Anbarr ID or account number. */
+  to?: string;
+  amount?: number;
+  note?: string;
+  /** Where cash goes: straight to mobile money or a bank, without asking first. */
+  way?: 'mobile' | 'bank';
+  phone?: string;
+  payCode?: string;
+  orderId?: string;
+  fundraiserId?: string;
+  transaction?: LedgerTransaction;
+}
+
+export type OpenScreen = (screen: ScreenId, openWith?: OpenWith) => void;
+
+/** What every screen that opens from another one is given. */
+export interface ScreenProps {
+  snapshot: WorkspaceSnapshot;
+  openWith: OpenWith;
+  onOpen: OpenScreen;
+  /** One step back, to where it was opened from. */
+  onBack: () => void;
+  /** Finished: back to the wallet. */
+  onDone: () => void;
+  onSnapshotUpdate: (snapshot: WorkspaceSnapshot, message?: string) => void;
+}
 
 export type AccountRole = 'buyer' | 'merchant';
 
-/** 'mobile_money': a top-up paid from Orange Money or Afrimoney before Monime said which. */
-export type PaymentChannel = 'anbarr' | 'orange' | 'africell' | 'qmoney' | 'bank' | 'mobile_money';
+/** 'mobile_money': a top-up paid from Orange Money or Afrimoney before Monime said which. 'card' is a bank card. */
+export type PaymentChannel = 'anbarr' | 'orange' | 'africell' | 'qmoney' | 'bank' | 'card' | 'mobile_money';
 
 export type KycTier = 'standard' | 'verified';
 
 export type KycDocumentType = 'nin' | 'passport' | 'drivers_license' | 'business_reg';
-
-export type BankAccountType = 'checking' | 'savings' | 'business';
 
 export interface KycSubmissionSummary {
   id: string;
@@ -33,22 +71,6 @@ export interface KycSubmissionSummary {
   reviewedAt?: string;
 }
 
-export interface LinkedBankAccount {
-  id: string;
-  bankCode: string;
-  bankName: string;
-  accountHolderName: string;
-  last4: string;
-  maskedAccountNumber: string;
-  accountType: BankAccountType;
-  currency: string;
-  routingOrSwift?: string;
-  status: 'pending_verification' | 'verified';
-  isPrimary: boolean;
-  createdAt: string;
-  verifiedAt?: string;
-}
-
 export type TransactionType =
   | 'deposit'
   | 'withdrawal'
@@ -61,6 +83,9 @@ export type TransactionType =
   | 'card_load'
   | 'card_unload'
   | 'bill_payment'
+  | 'airtime'
+  | 'agent_cash_in'
+  | 'agent_cash_out'
   | 'fundraiser_contribution'
   | 'fundraiser_payout'
   | 'gateway_checkout';
@@ -237,7 +262,10 @@ export interface UserProfile {
   admin?: boolean;
   id: string;
   name: string;
+  /** The Anbarr ID, with its @. */
   handle: string;
+  /** Ten digits people can also send to. Missing only if it could not be given just now. */
+  accountNumber?: string;
   email: string;
   phone: string;
   role: AccountRole;
@@ -279,23 +307,9 @@ export interface LedgerTransaction {
   balanceAfter: number;
 }
 
-export interface MarketplaceListing {
+/** A payment held until the buyer says they got what they paid for. Dates are missing until that step. */
+export interface SafeOrder {
   id: string;
-  sellerId: string;
-  sellerName: string;
-  sellerHandle: string;
-  title: string;
-  description: string;
-  category: 'Goods' | 'Services' | 'Wholesale' | 'Digital';
-  price: number;
-  escrowEnabled: boolean;
-  active: boolean;
-  createdAt: string;
-}
-
-export interface MarketplaceOrder {
-  id: string;
-  listingId?: string;
   title: string;
   buyerId: string;
   buyerName: string;
@@ -303,10 +317,14 @@ export interface MarketplaceOrder {
   sellerId: string;
   sellerName: string;
   sellerHandle: string;
-  quantity: number;
   totalAmount: number;
-  note: string;
   status: 'in_escrow' | 'completed' | 'refunded';
+  acceptedAt?: string;
+  deliveredAt?: string;
+  problem?: string;
+  /** The account that reported it. */
+  problemBy?: string;
+  problemAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -324,85 +342,68 @@ export interface PaymentRequest {
   paidAt?: string;
 }
 
-export type CardKind = 'virtual' | 'physical';
 export type CardCurrency = 'SLE' | 'USD';
-export type CardTier =
-  | 'virtual_sle'
-  | 'virtual_usd'
-  | 'basic'
-  | 'platinum'
-  | 'black'
-  | 'linked_bank';
-export type CardNetwork = 'VISA' | 'MASTERCARD';
-export type CardDeliveryStatus = 'active' | 'ordered' | 'shipped';
-export type CardDeliveryMethod = 'delivery' | 'branch_pickup' | 'linked';
 
 export interface VirtualCard {
   id: string;
-  userId: string;
   label: string;
-  cardKind: CardKind;
   currency: CardCurrency;
-  tier: CardTier;
-  network: CardNetwork;
-  deliveryStatus: CardDeliveryStatus;
-  deliveryMethod?: CardDeliveryMethod;
-  deliveryAddress?: string;
-  issuingBank?: string;
+  balance: number;
+  /** What the balance is worth in the wallet, in Leones. */
+  worth: number;
   last4: string;
   maskedNumber: string;
-  fullNumber?: string;
   expiry: string;
-  cvv?: string;
-  balance: number;
-  monthlyLimit: number;
-  maxBalance?: number | null;
-  allowOnline: boolean;
-  allowAtm: boolean;
-  allowPos: boolean;
-  allowInternational: boolean;
   frozen: boolean;
   createdAt: string;
 }
 
-export interface PhysicalCardTierInfo {
-  tier: 'basic' | 'platinum' | 'black';
-  name: string;
-  issuanceFeeSle: number;
-  currency: 'USD';
-  network: CardNetwork;
-  monthlyLimitUsd: number;
-  maxBalanceUsd: number | null;
-  invitationOnly: boolean;
-  perks: string[];
-  badgeLabel: string;
-  owned: boolean;
+/** Somebody's own agent desk, as they see it. */
+export interface AgentDesk {
+  status: 'waiting' | 'approved' | 'declined' | 'paused';
+  shopName: string;
+  area: string;
+  address: string;
+  phone: string;
+  hours: string;
+  isOpen: boolean;
+  reason: string | null;
 }
 
-export interface BlackCardInvitationStatus {
-  invited: boolean;
-  kycVerified: boolean;
-  currentBalanceSle: number;
-  requiredBalanceSle: number;
-  settledVolumeSle: number;
-  requiredVolumeSle: number;
-  financialStandingMet: boolean;
-  summary: string;
+/** An agent as customers find them. */
+export interface AgentListing {
+  handle: string;
+  shopName: string;
+  area: string;
+  address: string;
+  phone: string;
+  hours: string;
+  isOpen: boolean;
 }
 
-export interface CardCatalogResponse {
-  slePerUsd: number;
-  virtual: {
-    maxTotal: number;
-    ownedCount: number;
-    hasSle: boolean;
-    hasUsd: boolean;
-    issuanceFeeSle: number;
-    minWalletBalanceSle: number;
-    minInitialLoadSle: number;
-  };
-  physicalTiers: PhysicalCardTierInfo[];
-  blackInvitation: BlackCardInvitationStatus;
+export type BillKind = 'airtime' | 'electricity';
+
+/** Airtime or electricity somebody bought. */
+export interface Bill {
+  id: string;
+  kind: BillKind;
+  /** The phone number or the meter number. */
+  account: string;
+  network: string | null;
+  amount: number;
+  status: 'waiting' | 'done' | 'failed';
+  /** The code to type into the meter. */
+  token: string | null;
+  failureReason: string | null;
+  canCancel: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BillOptions {
+  airtime: { open: boolean; min: number; max: number };
+  electricity: { open: boolean; min: number; max: number };
+  hours: string;
 }
 
 export interface SavedRecipient {
@@ -413,8 +414,6 @@ export interface SavedRecipient {
   channel: PaymentChannel;
   createdAt: string;
 }
-
-export type MobileTopUpCarrier = 'Orange' | 'Airtel' | 'Tigo' | 'Africell' | 'QCell';
 
 export interface SavedMeter {
   id: string;
@@ -497,12 +496,25 @@ export interface WorkspaceSnapshot {
   /** Shops only: the 15% of recent sales kept back for refunds, and when the next part is paid. */
   refundHold?: { amount: number; nextAmount: number; nextPayoutAt: string; days: number } | null;
   kycSubmission: KycSubmissionSummary | null;
-  linkedBankAccounts: LinkedBankAccount[];
   transactions: LedgerTransaction[];
   totalTransactions: number;
-  orders: MarketplaceOrder[];
+  orders: SafeOrder[];
   paymentRequests: PaymentRequest[];
   cards: VirtualCard[];
+  /** What can be used now. Everything else is shown as not open yet. */
+  open: {
+    /** Making virtual cards and putting money on them. */
+    cards: boolean;
+    airtime: boolean;
+    electricity: boolean;
+    /** Adding money to the wallet from a bank card, or from a bank account. */
+    fromCard: boolean;
+    fromBank: boolean;
+  };
+  /** Leones for one dollar, when money goes to or from a dollar card. */
+  dollarRate: number;
+  /** This person's own agent desk, or null when they never asked for one. */
+  agent: AgentDesk | null;
   recipients: SavedRecipient[];
   meters: SavedMeter[];
 }

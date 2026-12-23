@@ -13,7 +13,7 @@ async function start(t: { after: (fn: () => Promise<void>) => void }, options: P
   /** The owner opens the desks in the admin console, and serves people from there. */
   const openDesk = async (...kinds: string[]) => {
     const desk = await app.console(await app.person('the_owner', { name: 'Fatu' }));
-    const opened = await desk('POST', '/bills/desk', { ...Object.fromEntries(kinds.map((k) => [k, true])), hours: 'Every day, 8 to 8' });
+    const opened = await desk('POST', '/switches', { ...Object.fromEntries(kinds.map((k) => [k, true])), hours: 'Every day, 8 to 8' });
     assert.equal(opened.status, 200, JSON.stringify(opened.body));
     return desk;
   };

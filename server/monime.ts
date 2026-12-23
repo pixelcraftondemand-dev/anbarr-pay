@@ -8,6 +8,8 @@ import crypto from 'node:crypto';
  *   paid from any Orange Money or Afrimoney number; checkouts and gifts lock it to the payer's
  *   phone. The payer dials the returned USSD code and approves in their own wallet. Monime says
  *   which network and number paid in `payment_code.processed`.
+ * - A CHECKOUT SESSION is a page of Monime's own, where a bank card or a bank account pays the
+ *   exact amount. Card numbers are typed there, never here.
  * - Payouts send money from the Monime account to a phone (`destination.type = momo`).
  * - Outcomes arrive as signed webhooks (`monime-signature: t=<unix>,v1=<base64 HMAC-SHA256 of
  *   "<t>_<raw body>">`). Nothing is ever marked paid from the request's own response.
@@ -37,6 +39,20 @@ export interface CollectionRequest {
   label: string;
 }
 
+/** What Monime's own payment page can take. */
+export type PageWay = 'card' | 'bank';
+
+export interface PageRequest {
+  reference: string;
+  way: PageWay;
+  amountMinor: number;
+  currency: 'SLE';
+  idempotencyKey: string;
+  label: string;
+  /** Where Monime sends the person afterwards, paid or not. */
+  backUrl: string;
+}
+
 export interface PayoutRequest {
   reference: string;
   to: PayoutTo;
@@ -56,7 +72,8 @@ export interface CollectionStatus {
   status: 'processing' | 'completed' | 'failed';
   /** The rail's own word for it: "completed", "expired", "cancelled"… */
   word: string;
-  amountMinor: number;
+  /** Null for a payment page, which only ever takes the exact amount it was made for. */
+  amountMinor: number | null;
   currency: string;
   /** Who paid, once the rail knows. */
   payer?: { providerId: string; accountId: string };
@@ -79,8 +96,10 @@ export interface MobileMoneyRail {
   payout(req: PayoutRequest): Promise<PayoutResult>;
   /** Where a payout stands now, for when its webhook never came. */
   payoutStatus?(providerRef: string): Promise<PayoutResult>;
-  /** The same for money coming in. */
-  collectionStatus?(providerRef: string): Promise<CollectionStatus>;
+  /** The same for money coming in: from a code, or from a payment page. */
+  collectionStatus?(providerRef: string, onPage?: boolean): Promise<CollectionStatus>;
+  /** Makes a page where a card or bank account pays this amount. */
+  openPage?(req: PageRequest): Promise<{ providerRef: string; url: string }>;
   /** The banks that can be paid right now. */
   banks?(): Promise<Bank[]>;
   /** The name on the account or number, or null when the network does not say. */
@@ -339,6 +358,29 @@ export class MonimeRail implements MobileMoneyRail {
     };
   }
 
+  async openPage(req: PageRequest): Promise<{ providerRef: string; url: string }> {
+    const label = req.label.slice(0, 60);
+    const result = await this.post('/v1/checkout-sessions', {
+      name: label,
+      lineItems: [{ type: 'custom', name: label, quantity: 1, price: { currency: req.currency, value: req.amountMinor } }],
+      paymentOptions: {
+        card: { disable: req.way !== 'card' },
+        bank: { disable: req.way !== 'bank' },
+        momo: { disable: true },
+        wallet: { disable: true },
+      },
+      successUrl: req.backUrl,
+      cancelUrl: req.backUrl,
+      brandingOptions: { primaryColor: '#0E6E6B' },
+      reference: req.reference,
+      metadata: { reference: req.reference },
+    }, req.idempotencyKey);
+    const id = String(result.id ?? '');
+    const url = String(result.redirectUrl ?? '');
+    if (!id || !/^https:\/\//.test(url)) throw new RailUnavailableError('Monime returned no payment page.');
+    return { providerRef: id, url };
+  }
+
   async payout(req: PayoutRequest): Promise<PayoutResult> {
     const body: Record<string, unknown> = {
       amount: { currency: req.currency, value: req.amountMinor },
@@ -386,8 +428,9 @@ export class MonimeRail implements MobileMoneyRail {
     return payoutResult(providerRef, (result ?? {}) as Record<string, unknown>);
   }
 
-  async collectionStatus(providerRef: string): Promise<CollectionStatus> {
-    const { status, result } = await this.get(`/v1/payment-codes/${encodeURIComponent(providerRef)}`);
+  async collectionStatus(providerRef: string, onPage = false): Promise<CollectionStatus> {
+    const kind = onPage ? 'checkout-sessions' : 'payment-codes';
+    const { status, result } = await this.get(`/v1/${kind}/${encodeURIComponent(providerRef)}`);
     if (status !== 200) throw new RailUnavailableError(`Monime could not report the payment (HTTP ${status}).`);
     const code = (result ?? {}) as {
       status?: string;
@@ -404,7 +447,7 @@ export class MonimeRail implements MobileMoneyRail {
     return {
       status: word === 'completed' ? 'completed' : word === 'expired' || word === 'cancelled' ? 'failed' : 'processing',
       word,
-      amountMinor: Number(amount.value ?? -1),
+      amountMinor: onPage ? null : Number(amount.value ?? -1),
       currency: String(amount.currency ?? ''),
       payer: payer?.providerId ? { providerId: String(payer.providerId), accountId: String(payer.accountId ?? '') } : undefined,
     };

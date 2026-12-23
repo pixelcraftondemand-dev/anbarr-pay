@@ -12,12 +12,14 @@ const SECRET = 'practice-app-webhook-secret-0123456789abcdef';
 type Json = Record<string, any>;
 export interface Person { id: string; handle: string; token: string; accountNumber: string }
 
-/** A stand-in Monime: payment codes to dial, payouts to phones and banks, and the bank list. */
+/** A stand-in Monime: payment codes to dial, pages to pay on, payouts to phones and banks, and the bank list. */
 async function standInMonime() {
   const codes = new Map<string, Json>();
+  const pages = new Map<string, Json>();
   const payouts = new Map<string, Json>();
   const state = {
     codes,
+    pages,
     payouts,
     /** What happens to the next payouts. */
     payoutStatus: 'completed' as 'completed' | 'processing' | 'failed',
@@ -45,7 +47,7 @@ async function standInMonime() {
           const holderName = state.holders[url.searchParams.get('accountId') ?? ''];
           return holderName ? send(200, { account: { id: url.searchParams.get('accountId'), holderName } }) : send(404, null, ['not found']);
         }
-        const found = codes.get(last) ?? payouts.get(last);
+        const found = codes.get(last) ?? pages.get(last) ?? payouts.get(last);
         return send(found ? 200 : 404, found ?? null);
       }
       const asked = JSON.parse(body || '{}');
@@ -54,6 +56,11 @@ async function standInMonime() {
         const id = `pot-${payouts.size + 1}`;
         payouts.set(id, { id, status: state.payoutStatus, amount: asked.amount, destination: asked.destination, metadata: asked.metadata });
         return send(200, payouts.get(id));
+      }
+      if (url.pathname === '/v1/checkout-sessions') {
+        const page = `cos-${pages.size + 1}`;
+        pages.set(page, { ...asked, id: page, status: 'pending', redirectUrl: `https://pay.example.com/${page}`, lineItems: { data: asked.lineItems } });
+        return send(200, pages.get(page));
       }
       const id = `pmc-${codes.size + 1}`;
       codes.set(id, { id, status: 'pending', amount: asked.amount, ussdCode: '*715*1*77#' });
@@ -142,11 +149,13 @@ export async function startPracticeApp(options: Omit<AppServerOptions, 'db' | 'm
       return (method: string, path: string, body?: unknown) => call(method, `/api/admin${path}`, who, body, { 'X-Console-Pass': opened.body.pass });
     },
     balance: async (who: Pick<Person, 'id'>) => (await db.getUserById(who.id))!.balance,
-    webhook: async (name: string, objectId: string, amountMinor: number) => {
+    /** A message from Monime. Payment pages say nothing about money in theirs. */
+    webhook: async (name: string, objectId: string, amountMinor?: number) => {
       const t = String(Math.floor(Date.now() / 1000));
       const payload = JSON.stringify({
         apiVersion: 'caph.2025-08-23', event: { id: `wke-${(nth += 1)}`, name, timestamp: t },
-        object: { id: objectId, type: 'payment_code' }, data: { id: objectId, amount: { currency: 'SLE', value: amountMinor } },
+        object: { id: objectId, type: name.split('.')[0] },
+        data: { id: objectId, ...(amountMinor === undefined ? {} : { amount: { currency: 'SLE', value: amountMinor } }) },
       });
       const res = await fetch(`${base}/api/webhooks/monime`, {
         method: 'POST', body: payload,

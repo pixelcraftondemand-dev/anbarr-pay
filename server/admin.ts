@@ -8,6 +8,7 @@ import type { fundraiserAdmin } from './fundraisers.ts';
 import { guardId, UNITS, type Guard, type Queryable } from './guard.ts';
 import { decideIdCheck, getIdCheck, listIdChecks } from './idChecks.ts';
 import type { SafePayAdmin } from './safePay.ts';
+import { SWITCHES, type Switch } from './switches.ts';
 
 /**
  * The owner's console. Who may enter is decided only here (isAdminAccount), and the person must
@@ -76,6 +77,8 @@ interface AdminDeps {
   agents: AgentsAdmin;
   /** Airtime and electricity to buy for customers. */
   bills: BillsAdmin;
+  /** What customers can use, and whether it is on. */
+  switches: { all(): Promise<Record<Switch, boolean> & { hours: string }>; set(name: Switch, on: boolean): Promise<void> };
 }
 
 export async function accountIsHeld(store: Queryable, userId: string): Promise<boolean> {
@@ -490,19 +493,23 @@ export function createAdminRouter(deps: AdminDeps): Router {
     res.json({ desk, orders });
   }));
 
-  router.post('/bills/desk', run(async (req, res) => {
-    for (const kind of ['airtime', 'electricity'] as const) {
-      const open = req.body?.[kind];
-      if (typeof open !== 'boolean') continue;
-      await deps.bills.openDesk(kind, open);
-      await log(req, res, `desk_${open ? 'opened' : 'closed'}`, kind, open ? 'Customers can buy it' : 'Customers see "coming soon"');
+  router.get('/switches', run(async (_req, res) => {
+    res.json(await deps.switches.all());
+  }));
+
+  router.post('/switches', run(async (req, res) => {
+    for (const name of SWITCHES) {
+      const on = req.body?.[name];
+      if (typeof on !== 'boolean') continue;
+      await deps.switches.set(name, on);
+      await log(req, res, `switched_${on ? 'on' : 'off'}`, name, on ? 'Customers can use it' : 'Customers see that it is not open');
     }
     if (typeof req.body?.hours === 'string') {
       const hours = text(req.body.hours, 120);
       await deps.bills.setHours(hours);
       await log(req, res, 'desk_hours', null, hours || 'No hours shown');
     }
-    res.json({ desk: await deps.bills.options() });
+    res.json(await deps.switches.all());
   }));
 
   router.post('/bills/:id/take', run(async (req, res) => {

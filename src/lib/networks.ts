@@ -19,6 +19,13 @@ export const NETWORK_NAMES: Record<MobileNetwork, string> = {
   qmoney: 'QMoney',
 };
 
+/** The same networks as phone companies: who the airtime is for, not where money is kept. */
+export const PHONE_COMPANIES: Record<MobileNetwork, string> = {
+  orange: 'Orange',
+  africell: 'Africell',
+  qmoney: 'QCell',
+};
+
 /** "+232 76 123456", "076123456" and "76123456" → "76123456"; works on a half-typed number too. */
 export function localDigits(raw: string): string {
   const digits = raw.replace(/\D/g, '');

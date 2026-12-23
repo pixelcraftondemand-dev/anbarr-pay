@@ -1,7 +1,9 @@
 import type {
   AccountRole,
-  BankAccountType,
-  CardCatalogResponse,
+  AgentListing,
+  Bill,
+  BillKind,
+  BillOptions,
   CardCurrency,
   DeletionBlocker,
   DirectoryUser,
@@ -17,16 +19,12 @@ import type {
   KycSubmissionSummary,
   KycTierLimits,
   LedgerTransaction,
-  LinkedBankAccount,
-  MarketplaceListing,
-  MarketplaceOrder,
   MerchantGatewayKey,
-  MobileTopUpCarrier,
   PaymentChannel,
   PaymentRequest,
+  SafeOrder,
   SavedMeter,
   SecurityAuditEvent,
-  TransactionType,
   VirtualCard,
   WebhookDelivery,
   WebhookEndpoint,
@@ -52,7 +50,13 @@ export type ScaAction = 'transfer' | 'withdraw' | 'card_reveal' | 'key_manage';
 
 /** Anbarr Pay answered, and the answer was no. `code` says which kind of no it was. */
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number, readonly code?: string) {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+    /** False when the server fell over instead of saying no, so nobody knows what it did. */
+    readonly explained = true,
+  ) {
     super(message);
     this.name = 'ApiError';
   }
@@ -84,10 +88,38 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string } & T;
   if (!res.ok) {
     const fallback = res.status >= 500 ? 'Anbarr Pay is not answering right now. Please try again in a moment.' : 'That did not work. Please try again.';
-    throw new ApiError(data.error || fallback, res.status, data.code);
+    throw new ApiError(data.error || fallback, res.status, data.code, Boolean(data.error));
   }
   return data;
 }
+
+/** Sends something once: every try of it carries the same key, so a weak connection cannot pay twice. */
+const post = <T>(path: string, body: unknown = {}, key?: string) =>
+  request<T>(path, {
+    method: 'POST',
+    headers: key ? { 'Idempotency-Key': key } : undefined,
+    body: JSON.stringify(body),
+  });
+
+/** What every payment needs: the PIN or fingerprint it was agreed with, and its own key. */
+export interface Confirmed {
+  scaToken: string;
+  idempotencyKey: string;
+}
+
+/** How somebody agrees: their PIN, or the fingerprint their phone checked. */
+export type Proof =
+  | { method: 'pin'; pin: string }
+  | {
+      method: 'biometric';
+      challengeId: string;
+      credentialId: string;
+      clientDataJSON: string;
+      authenticatorData: string;
+      signature: string;
+    };
+
+type Moved = { transaction: LedgerTransaction; snapshot: WorkspaceSnapshot };
 
 export const api = {
   register(payload: {
@@ -346,53 +378,6 @@ export const api = {
     );
   },
 
-  getLinkedBankAccounts() {
-    return request<{ bankAccounts: LinkedBankAccount[] }>('/api/bank-accounts');
-  },
-
-  linkBankAccount(payload: {
-    bankCode: string;
-    bankName: string;
-    accountHolderName: string;
-    accountNumber: string;
-    accountType: BankAccountType;
-    routingOrSwift?: string;
-    verificationMode?: 'instant' | 'micro_deposit';
-  }) {
-    return request<{
-      bankAccount: LinkedBankAccount;
-      sandboxVerificationCode?: string;
-      snapshot: WorkspaceSnapshot;
-    }>('/api/bank-accounts', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-  },
-
-  verifyLinkedBankAccount(id: string, code: string) {
-    return request<{ bankAccount: LinkedBankAccount; snapshot: WorkspaceSnapshot }>(
-      `/api/bank-accounts/${encodeURIComponent(id)}/verify`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ code }),
-      },
-    );
-  },
-
-  setPrimaryBankAccount(id: string) {
-    return request<{ bankAccount: LinkedBankAccount | null; snapshot: WorkspaceSnapshot }>(
-      `/api/bank-accounts/${encodeURIComponent(id)}/primary`,
-      { method: 'PATCH' },
-    );
-  },
-
-  unlinkBankAccount(id: string) {
-    return request<{ snapshot: WorkspaceSnapshot }>(
-      `/api/bank-accounts/${encodeURIComponent(id)}`,
-      { method: 'DELETE' },
-    );
-  },
-
   getTransactions(params: { limit?: number; offset?: number; q?: string; filter?: string } = {}) {
     const qs = new URLSearchParams();
     if (params.limit) qs.set('limit', String(params.limit));
@@ -427,26 +412,21 @@ export const api = {
   },
 
   /**
-   * With mobile money connected the answer is a `movement`: the customer dials its code and the
-   * money lands once Monime confirms (poll getMovement). Without it (local development) the
-   * deposit completes at once and the answer carries the transaction and snapshot.
+   * Adds money to the wallet. The answer is a `movement` to follow with getMovement: mobile money
+   * has a code to dial, a bank card or account has the address of the page to pay on. Without
+   * a mobile-money company (local development) the money is there at once.
    */
-  deposit(payload: {
+  deposit({ idempotencyKey, ...body }: {
     amount: number;
-    channel: PaymentChannel;
-    note: string;
-    phone?: string;
-    linkedBankAccountId?: string;
-    idempotencyKey?: string;
+    channel: 'mobile_money' | 'card' | 'bank';
+    /** The phone app opens the payment page in the phone's browser, so people must be sent back. */
+    inApp?: boolean;
+    idempotencyKey: string;
   }) {
-    const { idempotencyKey, ...body } = payload;
-    return request<{ transaction?: LedgerTransaction; snapshot?: WorkspaceSnapshot; movement?: MobileMoneyMovement }>(
+    return post<{ transaction?: LedgerTransaction; snapshot?: WorkspaceSnapshot; movement?: MobileMoneyMovement }>(
       '/api/wallet/deposit',
-      {
-        method: 'POST',
-        headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
-        body: JSON.stringify(body),
-      },
+      body,
+      idempotencyKey,
     );
   },
 
@@ -454,99 +434,57 @@ export const api = {
     return request<{ movement: MobileMoneyMovement }>(`/api/wallet/movements/${encodeURIComponent(id)}`);
   },
 
-  withdraw(payload: {
+  /** The banks money can be sent to. */
+  getBanks() {
+    return request<{ banks: Bank[] }>('/api/wallet/banks');
+  },
+
+  /** Whose phone or bank account it is, to check before sending. Null when their network does not say. */
+  getPayeeName(payload: { channel: 'orange' | 'africell' | 'bank'; account: string; bankId?: string }) {
+    return post<{ name: string | null }>('/api/wallet/payee-name', payload);
+  },
+
+  /** Sends money out: to a mobile-money number, or to a bank account. It arrives a little later. */
+  withdraw({
+    idempotencyKey,
+    ...body
+  }: Confirmed & {
     amount: number;
-    channel: PaymentChannel;
+    channel: 'orange' | 'africell' | 'bank';
     destination: string;
-    linkedBankAccountId?: string;
-    scaToken: string;
-    idempotencyKey?: string;
+    bankId?: string;
+    payeeName?: string;
   }) {
-    const { idempotencyKey, ...body } = payload;
-    return request<{ transaction?: LedgerTransaction; snapshot: WorkspaceSnapshot; movement?: MobileMoneyMovement }>(
+    return post<{ transaction?: LedgerTransaction; snapshot: WorkspaceSnapshot; movement?: MobileMoneyMovement }>(
       '/api/wallet/withdraw',
-      {
-        method: 'POST',
-        headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
-        body: JSON.stringify(body),
-      },
+      body,
+      idempotencyKey,
     );
   },
 
-  sendTransfer(payload: {
-    amount: number;
-    channel: PaymentChannel;
-    recipient: string;
-    recipientName?: string;
-    note: string;
-    useEscrow: boolean;
-    scaToken: string;
-    idempotencyKey?: string;
-  }) {
-    const { idempotencyKey, ...body } = payload;
-    return request<{
-      transaction: LedgerTransaction;
-      order?: MarketplaceOrder;
-      snapshot: WorkspaceSnapshot;
-    }>('/api/transfers', {
-      method: 'POST',
-      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
-      body: JSON.stringify(body),
-    });
+  /** Pays another Anbarr Pay account. */
+  sendTransfer({ idempotencyKey, ...body }: Confirmed & { amount: number; recipient: string; recipientName?: string; note: string }) {
+    return post<Moved>('/api/transfers', { channel: 'anbarr', ...body }, idempotencyKey);
   },
 
-  getListings(params: { limit?: number; offset?: number; q?: string; category?: string } = {}) {
-    const qs = new URLSearchParams();
-    if (params.limit) qs.set('limit', String(params.limit));
-    if (params.offset) qs.set('offset', String(params.offset));
-    if (params.q) qs.set('q', params.q);
-    if (params.category) qs.set('category', params.category);
-    return request<{ listings: MarketplaceListing[]; total: number; hasMore: boolean }>(
-      `/api/marketplace/listings?${qs.toString()}`,
-    );
+  /** Pay safely: the money is held until the buyer says they got it. */
+  holdMoney({ idempotencyKey, ...body }: Confirmed & { to: string; what: string; amount: number }) {
+    return post<Moved & { order: SafeOrder }>('/api/orders', body, idempotencyKey);
   },
 
-  createListing(payload: {
-    title: string;
-    description: string;
-    category: MarketplaceListing['category'];
-    price: number;
-    escrowEnabled: boolean;
-  }) {
-    return request<{ listing: MarketplaceListing }>('/api/marketplace/listings', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+  moveOrder(id: string, step: 'accept' | 'delivered' | 'cancel' | 'refund') {
+    return post<{ order: SafeOrder; snapshot: WorkspaceSnapshot }>(`/api/orders/${encodeURIComponent(id)}/${step}`);
   },
 
-  deleteListing(id: string) {
-    return request<{ ok: boolean }>(`/api/marketplace/listings/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    });
+  reportOrder(id: string, problem: string) {
+    return post<{ order: SafeOrder; snapshot: WorkspaceSnapshot }>(`/api/orders/${encodeURIComponent(id)}/problem`, { problem });
   },
 
-  checkoutListing(payload: { listingId: string; quantity: number; note?: string }) {
-    return request<{
-      order: MarketplaceOrder;
-      transaction: LedgerTransaction;
-      snapshot: WorkspaceSnapshot;
-    }>('/api/marketplace/checkout', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-  },
-
-  releaseOrder(orderId: string) {
-    return request<{ order: MarketplaceOrder; snapshot: WorkspaceSnapshot }>(
-      `/api/orders/${encodeURIComponent(orderId)}/release`,
-      { method: 'POST' },
-    );
-  },
-
-  refundOrder(orderId: string) {
-    return request<{ order: MarketplaceOrder; snapshot: WorkspaceSnapshot }>(
-      `/api/orders/${encodeURIComponent(orderId)}/refund`,
-      { method: 'POST' },
+  releaseOrder(id: string, { idempotencyKey, scaToken }: Confirmed) {
+    return post<{ order: SafeOrder; snapshot: WorkspaceSnapshot }>(
+      `/api/orders/${encodeURIComponent(id)}/release`,
+      { scaToken },
+      idempotencyKey,
     );
   },
 
@@ -557,50 +495,71 @@ export const api = {
   },
 
   createPaymentRequest(payload: { title: string; amount: number }) {
-    return request<{ paymentRequest: PaymentRequest; snapshot: WorkspaceSnapshot }>(
-      '/api/payment-requests',
-      { method: 'POST', body: JSON.stringify(payload) },
+    return post<{ paymentRequest: PaymentRequest; snapshot: WorkspaceSnapshot }>('/api/payment-requests', payload);
+  },
+
+  payPaymentRequest(code: string, { idempotencyKey, scaToken }: Confirmed) {
+    return post<Moved & { paymentRequest: PaymentRequest }>(
+      `/api/payment-requests/${encodeURIComponent(code)}/pay`,
+      { scaToken },
+      idempotencyKey,
     );
   },
 
-  payPaymentRequest(code: string) {
-    return request<{
-      transaction: LedgerTransaction;
-      paymentRequest: PaymentRequest;
-      snapshot: WorkspaceSnapshot;
-    }>(`/api/payment-requests/${encodeURIComponent(code)}/pay`, { method: 'POST' });
+  deletePaymentRequest(code: string) {
+    return request<{ snapshot: WorkspaceSnapshot }>(`/api/payment-requests/${encodeURIComponent(code)}`, { method: 'DELETE' });
+  },
+
+  listAgents() {
+    return request<{ agents: AgentListing[] }>('/api/agents');
+  },
+
+  applyAsAgent(details: AgentDetails) {
+    return post<{ snapshot: WorkspaceSnapshot }>('/api/agents/apply', details);
+  },
+
+  updateAgentDesk(change: { isOpen: boolean } | AgentDetails) {
+    return request<{ snapshot: WorkspaceSnapshot }>('/api/agents/me', { method: 'PATCH', body: JSON.stringify(change) });
+  },
+
+  /** An agent takes a customer's cash and sends the same amount to their wallet. */
+  agentCashIn({ idempotencyKey, ...body }: Confirmed & { to: string; amount: number }) {
+    return post<Moved>('/api/agents/cash-in', body, idempotencyKey);
+  },
+
+  /** A customer pays an agent, who hands over the cash. */
+  agentCashOut({ idempotencyKey, ...body }: Confirmed & { agent: string; amount: number }) {
+    return post<Moved>('/api/agents/cash-out', body, idempotencyKey);
+  },
+
+  getBillOptions() {
+    return request<BillOptions>('/api/bills/options');
+  },
+
+  getBills() {
+    return request<{ bills: Bill[] }>('/api/bills');
+  },
+
+  getBill(id: string) {
+    return request<{ bill: Bill }>(`/api/bills/${encodeURIComponent(id)}`);
+  },
+
+  buyBill({ idempotencyKey, ...body }: Confirmed & { kind: BillKind; account: string; network?: string; amount: number }) {
+    return post<Moved & { bill: Bill }>('/api/bills', body, idempotencyKey);
+  },
+
+  cancelBill(id: string) {
+    return post<{ bill: Bill; snapshot: WorkspaceSnapshot }>(`/api/bills/${encodeURIComponent(id)}/cancel`);
   },
 
   addMeter(payload: { provider: SavedMeter['provider']; accountNumber: string; label: string }) {
-    return request<{ meter: SavedMeter; snapshot: WorkspaceSnapshot }>('/api/meters', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+    return post<{ meter: SavedMeter; snapshot: WorkspaceSnapshot }>('/api/meters', payload);
   },
 
   deleteMeter(id: string) {
     return request<{ snapshot: WorkspaceSnapshot }>(
       `/api/meters/${encodeURIComponent(id)}`,
       { method: 'DELETE' },
-    );
-  },
-
-  payMeter(id: string, amount: number) {
-    return request<{ transaction: LedgerTransaction; snapshot: WorkspaceSnapshot }>(
-      `/api/meters/${encodeURIComponent(id)}/pay`,
-      { method: 'POST', body: JSON.stringify({ amount }) },
-    );
-  },
-
-  buyTopUp(payload: {
-    carrier: MobileTopUpCarrier;
-    phoneNumber: string;
-    amount: number;
-    topupType?: 'airtime' | 'data';
-  }) {
-    return request<{ transaction: LedgerTransaction; snapshot: WorkspaceSnapshot }>(
-      '/api/topup',
-      { method: 'POST', body: JSON.stringify(payload) },
     );
   },
 
@@ -733,90 +692,32 @@ export const api = {
     });
   },
 
-  getCardCatalog() {
-    return request<CardCatalogResponse>('/api/cards/catalog');
+  createCard(currency: CardCurrency, key: string) {
+    return post<{ card: VirtualCard; snapshot: WorkspaceSnapshot }>('/api/cards', { currency }, key);
   },
 
-  createCard(
-    payload:
-      | {
-          requestType: 'virtual';
-          currency: CardCurrency;
-          initialLoadSle: number;
-        }
-      | {
-          requestType: 'physical_tier';
-          tier: 'basic' | 'platinum' | 'black';
-          deliveryMethod: 'delivery' | 'branch_pickup';
-          deliveryAddress: string;
-          initialLoadSle?: number;
-        }
-      | {
-          requestType: 'physical_linked';
-          issuingBank: string;
-          cardNumber: string;
-          expiry: string;
-          cvv: string;
-          currency: CardCurrency;
-        },
-  ) {
-    return request<{ card: VirtualCard; snapshot: WorkspaceSnapshot }>('/api/cards', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+  /** `amount` is in Leones, from the wallet. */
+  loadCard(id: string, { idempotencyKey, ...body }: Confirmed & { amount: number }) {
+    return post<Moved & { card: VirtualCard }>(`/api/cards/${encodeURIComponent(id)}/fund`, body, idempotencyKey);
+  },
+
+  /** `amount` is in the card's own money. It goes back to the owner's wallet. */
+  unloadCard(id: string, amount: number, key: string) {
+    return post<Moved & { card: VirtualCard }>(`/api/cards/${encodeURIComponent(id)}/unload`, { amount }, key);
   },
 
   revealCardDetails(id: string, scaToken: string) {
-    return request<{ cardId: string; fullNumber: string; cvv: string; expiry: string }>(
+    return post<{ cardId: string; fullNumber: string; cvv: string; expiry: string }>(
       `/api/cards/${encodeURIComponent(id)}/reveal`,
-      { method: 'POST', body: JSON.stringify({ scaToken }) },
+      { scaToken },
     );
   },
 
-  fundCard(id: string, amount: number) {
-    return request<{ card: VirtualCard; snapshot: WorkspaceSnapshot }>(
-      `/api/cards/${encodeURIComponent(id)}/fund`,
-      { method: 'POST', body: JSON.stringify({ amount }) },
-    );
-  },
-
-  unloadCard(id: string, amount: number) {
-    return request<{ card: VirtualCard; snapshot: WorkspaceSnapshot }>(
-      `/api/cards/${encodeURIComponent(id)}/unload`,
-      { method: 'POST', body: JSON.stringify({ amount }) },
-    );
-  },
-
-  updateCard(
-    id: string,
-    payload: {
-      frozen?: boolean;
-      monthlyLimit?: number;
-      activate?: boolean;
-      allowOnline?: boolean;
-      allowAtm?: boolean;
-      allowPos?: boolean;
-      allowInternational?: boolean;
-    },
-  ) {
-    return request<{ card: VirtualCard; snapshot: WorkspaceSnapshot }>(
-      `/api/cards/${encodeURIComponent(id)}`,
-      { method: 'PATCH', body: JSON.stringify(payload) },
-    );
-  },
-
-  addRecipient(payload: { name: string; handleOrAccount: string; channel: PaymentChannel }) {
-    return request<{ snapshot: WorkspaceSnapshot }>('/api/recipients', {
-      method: 'POST',
-      body: JSON.stringify(payload),
+  pauseCard(id: string, frozen: boolean) {
+    return request<{ card: VirtualCard; snapshot: WorkspaceSnapshot }>(`/api/cards/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ frozen }),
     });
-  },
-
-  deleteRecipient(id: string) {
-    return request<{ snapshot: WorkspaceSnapshot }>(
-      `/api/recipients/${encodeURIComponent(id)}`,
-      { method: 'DELETE' },
-    );
   },
 
   getSecurityEvents() {
@@ -960,25 +861,15 @@ export const api = {
     );
   },
 
-  authorizeGatewaySession(
-    sessionId: string,
-    payload:
-      | { method: 'pin'; pin: string }
-      | {
-          method: 'biometric';
-          challengeId: string;
-          credentialId: string;
-          clientDataJSON: string;
-          authenticatorData: string;
-          signature: string;
-        },
-  ) {
-    return request<{ scaToken: string; expiresInSeconds: number }>(
-      `/api/gateway/sessions/${encodeURIComponent(sessionId)}/authorize`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
+  authorizeGatewaySession(sessionId: string, proof: Proof) {
+    return post<{ scaToken: string }>(`/api/gateway/sessions/${encodeURIComponent(sessionId)}/authorize`, proof);
+  },
+
+  /** The same for somebody who is not signed in on this page yet: one PIN or one touch does both. */
+  signInToPay(sessionId: string, identifier: string, proof: Proof) {
+    return post<{ scaToken: string; token: string; snapshot: WorkspaceSnapshot }>(
+      `/api/gateway/sessions/${encodeURIComponent(sessionId)}/sign-in`,
+      { identifier, ...proof },
     );
   },
 
@@ -1011,7 +902,20 @@ export const api = {
   },
 };
 
-/** A mobile-money top-up or cash-out as the server reports it. */
+export interface Bank {
+  id: string;
+  name: string;
+}
+
+export interface AgentDetails {
+  shopName: string;
+  area: string;
+  address: string;
+  phone: string;
+  hours: string;
+}
+
+/** Money on its way in from mobile money, or out to mobile money or a bank, as the server reports it. */
 export interface MobileMoneyMovement {
   id: string;
   kind: 'deposit' | 'withdrawal' | string;
@@ -1021,7 +925,10 @@ export interface MobileMoneyMovement {
   currency: 'SLE';
   network: 'orange' | 'africell' | string;
   phone: string;
+  payeeName?: string | null;
   payerInstruction: string | null;
+  /** Where a bank card or bank account pays, while that is still waiting. */
+  payUrl?: string | null;
   /** When the code to dial stops working (while it is waiting on the phone). */
   codeExpiresAt?: string | null;
   failureReason: string | null;
@@ -1041,12 +948,6 @@ export function networkForPhone(raw: string): 'orange' | 'africell' | null {
   if (!isCompleteNumber(raw)) return null;
   const network = networkFromStart(raw);
   return network === 'orange' || network === 'africell' ? network : null;
-}
-
-export function computeTransferFee(channel: PaymentChannel, amount: number): number {
-  if (channel === 'anbarr' || channel === 'bank') return 0;
-  // Must match computeTransferFee() in server.ts: 1%, matching Orange Money's cash-out tariff.
-  return Math.round(amount * 0.01 * 100) / 100;
 }
 
 export function formatSLE(amount: number): string {
@@ -1083,45 +984,14 @@ export function channelLabel(channel: PaymentChannel): string {
     case 'orange':
       return 'Orange Money';
     case 'africell':
-      return 'Afrimoney (Africell)';
+      return 'Afrimoney';
     case 'qmoney':
       return 'QMoney';
     case 'bank':
-      return 'Bank Transfer';
+      return 'Bank account';
+    case 'card':
+      return 'Bank card';
     case 'mobile_money':
       return 'Mobile money';
-  }
-}
-
-export function txTypeLabel(type: TransactionType): string {
-  switch (type) {
-    case 'deposit':
-      return 'Deposit';
-    case 'withdrawal':
-      return 'Withdrawal';
-    case 'transfer_out':
-      return 'Payment Sent';
-    case 'transfer_in':
-      return 'Payment Received';
-    case 'escrow_hold':
-      return 'Escrow Hold';
-    case 'escrow_release':
-      return 'Escrow Released';
-    case 'escrow_refund':
-      return 'Escrow Refunded';
-    case 'reserve_release':
-      return 'Held money paid';
-    case 'card_load':
-      return 'Card Funded';
-    case 'card_unload':
-      return 'Card Returned';
-    case 'bill_payment':
-      return 'Bills & Top-Up';
-    case 'fundraiser_contribution':
-      return 'Fundraiser';
-    case 'fundraiser_payout':
-      return 'Fundraiser payout';
-    case 'gateway_checkout':
-      return 'Gateway Checkout';
   }
 }

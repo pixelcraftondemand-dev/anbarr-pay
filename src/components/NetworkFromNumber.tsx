@@ -9,10 +9,12 @@ interface NetworkFromNumberProps {
   /** The customer's own choice, used only when the number does not give the network away. */
   picked: MobileNetwork | null;
   onPick: (network: MobileNetwork) => void;
+  /** Their mobile-money names, unless the screen is about the phone company itself. */
+  names?: Record<MobileNetwork, string>;
 }
 
 /** Names the network under a phone field, and asks only when the first digits are not known. */
-export const NetworkFromNumber: React.FC<NetworkFromNumberProps> = ({ id, phone, networks, picked, onPick }) => {
+export const NetworkFromNumber: React.FC<NetworkFromNumberProps> = ({ id, phone, networks, picked, onPick, names = NETWORK_NAMES }) => {
   const found = networkFromStart(phone);
   if (found) {
     const payable = networks.includes(found);
@@ -25,14 +27,14 @@ export const NetworkFromNumber: React.FC<NetworkFromNumberProps> = ({ id, phone,
         <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
           {payable ? 'check_circle' : 'error'}
         </span>
-        {payable ? NETWORK_NAMES[found] : `${NETWORK_NAMES[found]} numbers are not supported here yet.`}
+        {payable ? names[found] : `${names[found]} numbers are not supported here yet.`}
       </p>
     );
   }
   if (localDigits(phone).length < 2) {
     return (
       <p id={id} aria-live="polite" className="mt-2 text-sm text-ink-muted">
-        {networks.map((n) => NETWORK_NAMES[n]).join(', ').replace(/, ([^,]*)$/, ' or $1')}
+        {networks.map((n) => names[n]).join(', ').replace(/, ([^,]*)$/, ' or $1')}
       </p>
     );
   }
@@ -50,7 +52,7 @@ export const NetworkFromNumber: React.FC<NetworkFromNumberProps> = ({ id, phone,
               picked === n ? 'border-primary bg-primary-soft text-primary' : 'border-border-strong bg-surface-card text-ink'
             }`}
           >
-            {NETWORK_NAMES[n]}
+            {names[n]}
           </button>
         ))}
       </div>

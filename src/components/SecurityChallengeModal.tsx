@@ -1,16 +1,20 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { APP_LOCK_CONFIG } from '../config/appLockConfig';
-import { api, formatSLE, type ScaAction } from '../lib/api';
+import { api, formatSLE, getAuthToken, setAuthToken, type Proof, type ScaAction } from '../lib/api';
+import { useBackSteps } from '../lib/backButton';
 import { savedFingerprint } from '../lib/deviceFingerprint';
-import { askFingerprint, FingerprintError, phoneHasFingerprint, type FingerprintAnswer } from '../lib/webauthn';
+import { askFingerprint, FingerprintError, phoneHasFingerprint } from '../lib/webauthn';
+import type { WorkspaceSnapshot } from '../types';
 import { PinPad } from './PinPad';
+import { Icon } from './ui';
 
 interface ChallengeBase {
   identifier: string;
   displayName: string;
   /** Fingerprint is on for this account on some phone (savedFingerprint says whether it is this one). */
   biometricsEnrolled: boolean;
-  onAuthorized: (scaToken: string) => Promise<void> | void;
+  /** `wallet` comes along when the PIN also signed the person in. */
+  onAuthorized: (scaToken: string, wallet?: WorkspaceSnapshot) => Promise<void> | void;
 }
 
 export type SecurityChallengeContext =
@@ -29,14 +33,29 @@ export type SecurityChallengeContext =
       subtitle: string;
     });
 
-interface SecurityChallengeModalProps {
-  open: boolean;
-  context: SecurityChallengeContext | null;
-  onClose: () => void;
+/** What the PIN or fingerprint was given for, told to the server. */
+async function agree(context: SecurityChallengeContext, proof: Proof): Promise<{ scaToken: string; wallet?: WorkspaceSnapshot }> {
+  if (context.mode === 'action-sca') {
+    return api.authorizeScaAction({ action: context.action, target: context.target, amount: context.amount, ...proof });
+  }
+  if (getAuthToken()) return api.authorizeGatewaySession(context.sessionId, proof);
+  // A shop's checkout on a phone that knows the person: the same PIN signs them in.
+  const { scaToken, token, snapshot } = await api.signInToPay(context.sessionId, context.identifier, proof);
+  setAuthToken(token);
+  return { scaToken, wallet: snapshot };
 }
 
-/** Asks for the PIN or fingerprint before money moves. It shows what is being agreed to, and nothing else. */
-export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({ open, context, onClose }) => {
+interface ConfirmPadProps {
+  context: SecurityChallengeContext;
+  /** What the words above the dots say while nothing is happening. */
+  label?: string;
+  onBusy?: (busy: boolean) => void;
+  /** After everything that waited for the PIN is done. */
+  onDone?: () => void;
+}
+
+/** The PIN dots and number keys, and the phone's fingerprint window where that is turned on. */
+export const ConfirmPad: React.FC<ConfirmPadProps> = ({ context, label, onBusy, onDone }) => {
   const [pin, setPin] = useState('');
   const [busy, setBusy] = useState(false);
   const [fingerOpen, setFingerOpen] = useState(false);
@@ -45,8 +64,13 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({ 
 
   const finger = useRef<AbortController | null>(null);
   const done = useRef(false);
-  const close = useRef(onClose);
-  close.current = onClose;
+  const latest = useRef({ context, onBusy, onDone });
+  latest.current = { context, onBusy, onDone };
+
+  const work = useCallback((on: boolean) => {
+    setBusy(on);
+    latest.current.onBusy?.(on);
+  }, []);
 
   const stopFinger = useCallback(() => {
     finger.current?.abort();
@@ -54,36 +78,27 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({ 
     setFingerOpen(false);
   }, []);
 
-  const authorize = useCallback(
-    async (proof: { method: 'pin'; pin: string } | ({ method: 'biometric' } & FingerprintAnswer)) => {
-      if (!context) return;
-      const { scaToken } =
-        context.mode === 'gateway-pay'
-          ? await api.authorizeGatewaySession(context.sessionId, proof)
-          : await api.authorizeScaAction({
-              action: context.action,
-              target: context.target,
-              amount: context.amount,
-              ...proof,
-            });
-      done.current = true;
-      await context.onAuthorized(scaToken);
-      close.current();
-    },
-    [context],
-  );
+  const confirm = useCallback(async (proof: Proof) => {
+    const { scaToken, wallet } = await agree(latest.current.context, proof);
+    done.current = true;
+    await latest.current.context.onAuthorized(scaToken, wallet);
+    latest.current.onDone?.();
+    // Still here: whatever it was for did not work out, so it can be asked again.
+    done.current = false;
+    setPin('');
+  }, []);
 
   const readFinger = useCallback(async () => {
-    if (!context || done.current || finger.current) return;
+    if (done.current || finger.current) return;
     const controller = new AbortController();
     finger.current = controller;
     setFingerOpen(true);
     setError(null);
     try {
-      const answer = await askFingerprint(context.identifier, controller.signal);
+      const answer = await askFingerprint(latest.current.context.identifier, controller.signal);
       if (controller.signal.aborted || done.current) return;
-      setBusy(true);
-      await authorize({ method: 'biometric', ...answer });
+      work(true);
+      await confirm({ method: 'biometric', ...answer });
     } catch (err) {
       // Closing the phone's window is a choice: the PIN is right here.
       if (controller.signal.aborted || (err instanceof FingerprintError && err.problem === 'cancelled')) return;
@@ -93,49 +108,75 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({ 
         finger.current = null;
         setFingerOpen(false);
       }
-      setBusy(false);
+      work(false);
     }
-  }, [authorize, context]);
+  }, [confirm, work]);
 
+  const { identifier } = context;
   useEffect(() => {
-    if (!open || !context) return;
-    done.current = false;
-    setPin('');
-    setError(null);
-    setBusy(false);
     let gone = false;
+    // The server wakes up while the PIN is being typed.
+    api.wake();
     void phoneHasFingerprint().then((can) => {
       if (gone) return;
       setPhoneCan(can);
-      if (can && savedFingerprint(context.identifier)) void readFinger();
+      if (can && savedFingerprint(identifier)) void readFinger();
     });
     return () => {
       gone = true;
       stopFinger();
     };
-  }, [open, context, readFinger, stopFinger]);
-
-  if (!open || !context) return null;
+  }, [identifier, readFinger, stopFinger]);
 
   const confirmPin = async (typed: string) => {
     if (done.current) return;
     stopFinger();
     setError(null);
-    setBusy(true);
+    work(true);
     try {
-      await authorize({ method: 'pin', pin: typed });
+      await confirm({ method: 'pin', pin: typed });
     } catch (err) {
       setPin('');
       setError(err instanceof Error ? err.message : 'That did not work. Please try again.');
     } finally {
-      setBusy(false);
+      work(false);
     }
   };
 
+  const offerFinger = phoneCan && (savedFingerprint(identifier) !== null || context.biometricsEnrolled);
+  return (
+    <PinPad
+      value={pin}
+      onChange={(next) => {
+        setPin(next);
+        setError(null);
+        if (next && fingerOpen) stopFinger();
+      }}
+      onComplete={(typed) => void confirmPin(typed)}
+      length={APP_LOCK_CONFIG.pinLength}
+      disabled={busy}
+      error={error}
+      label={busy ? 'One moment…' : (label ?? (offerFinger ? 'Enter your PIN or use your fingerprint' : 'Enter your PIN'))}
+      onFingerprint={offerFinger ? () => void readFinger() : undefined}
+      fingerprintOpen={fingerOpen}
+    />
+  );
+};
+
+interface SecurityChallengeModalProps {
+  open: boolean;
+  context: SecurityChallengeContext | null;
+  onClose: () => void;
+}
+
+/** Asks for the PIN or fingerprint before money moves. It shows what is being agreed to, and nothing else. */
+export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({ open, context, onClose }) => {
+  const [busy, setBusy] = useState(false);
+  useBackSteps(open && context ? 1 : 0);
+  if (!open || !context) return null;
+
   const isShop = context.mode === 'gateway-pay';
-  const title = isShop ? `Pay ${context.merchantName}` : context.title;
   const detail = isShop ? null : context.subtitle;
-  const offerFinger = phoneCan && (savedFingerprint(context.identifier) !== null || context.biometricsEnrolled);
 
   return (
     <div
@@ -144,46 +185,29 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({ 
       aria-modal="true"
       aria-labelledby="confirm-title"
     >
-      <div className="relative w-full max-w-md max-h-[100dvh] overflow-y-auto bg-surface-card rounded-t-3xl sm:rounded-3xl px-6 pt-6 pb-safe sm:pb-6 shadow-2xl">
+      <div className="relative w-full max-w-md max-h-[100dvh] overflow-y-auto bg-surface-card rounded-t-3xl sm:rounded-3xl px-6 pt-6 pb-safe sm:pb-6">
         <button
           type="button"
           aria-label="Close"
           disabled={busy}
-          onClick={() => {
-            stopFinger();
-            onClose();
-          }}
-          className="absolute right-3 top-3 w-11 h-11 rounded-full flex items-center justify-center text-ink-muted hover:bg-surface-muted cursor-pointer disabled:opacity-40"
+          onClick={onClose}
+          className="absolute right-3 top-3 w-12 h-12 rounded-full flex items-center justify-center text-ink-muted hover:bg-surface-muted cursor-pointer disabled:opacity-40"
         >
-          <span className="material-symbols-outlined text-[22px]" aria-hidden="true">close</span>
+          <Icon name="close" />
         </button>
 
         <div className="text-center px-8">
           <h2 id="confirm-title" className="font-display text-lg font-semibold text-ink">
-            {title}
+            {isShop ? `Pay ${context.merchantName}` : context.title}
           </h2>
           {context.amount !== undefined && context.amount > 0 && (
             <div className="mt-1 font-display text-3xl font-bold text-ink tabular-nums">{formatSLE(context.amount)}</div>
           )}
-          {detail && <p className="mt-1 text-sm text-ink-muted">{detail}</p>}
+          {detail && <p className="mt-1 text-[15px] text-ink-muted">{detail}</p>}
         </div>
 
         <div className="mt-5 pb-4">
-          <PinPad
-            value={pin}
-            onChange={(next) => {
-              setPin(next);
-              setError(null);
-              if (next && fingerOpen) stopFinger();
-            }}
-            onComplete={(typed) => void confirmPin(typed)}
-            length={APP_LOCK_CONFIG.pinLength}
-            disabled={busy}
-            error={error}
-            label={busy ? 'One moment…' : offerFinger ? 'Enter your PIN or use your fingerprint' : 'Enter your PIN to confirm'}
-            onFingerprint={offerFinger ? () => void readFinger() : undefined}
-            fingerprintOpen={fingerOpen}
-          />
+          <ConfirmPad context={context} onBusy={setBusy} onDone={onClose} />
         </div>
       </div>
     </div>

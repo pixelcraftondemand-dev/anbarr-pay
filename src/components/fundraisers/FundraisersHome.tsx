@@ -8,9 +8,8 @@ interface FundraisersHomeProps {
   snapshot: WorkspaceSnapshot | null;
   /** Open this fundraiser first (from a shared link the person signed in to give to). */
   initialFundraiserId?: string | null;
-  onInitialOpened?: () => void;
   onSnapshotUpdate: (snapshot: WorkspaceSnapshot, toast?: string) => void;
-  onSelectTransaction?: (tx: LedgerTransaction) => void;
+  onBack: () => void;
   onSignIn: () => void;
 }
 
@@ -18,9 +17,8 @@ interface FundraisersHomeProps {
 export const FundraisersHome: React.FC<FundraisersHomeProps> = ({
   snapshot,
   initialFundraiserId,
-  onInitialOpened,
   onSnapshotUpdate,
-  onSelectTransaction,
+  onBack,
   onSignIn,
 }) => {
   const [campaigns, setCampaigns] = useState<FundraiserCampaign[]>([]);
@@ -50,11 +48,8 @@ export const FundraisersHome: React.FC<FundraisersHomeProps> = ({
   }, [load]);
 
   useEffect(() => {
-    if (initialFundraiserId) {
-      setOpenId(initialFundraiserId);
-      onInitialOpened?.();
-    }
-  }, [initialFundraiserId, onInitialOpened]);
+    if (initialFundraiserId) setOpenId(initialFundraiserId);
+  }, [initialFundraiserId]);
 
   const open = (id: string, created = false) => {
     setJustCreated(created);
@@ -71,7 +66,6 @@ export const FundraisersHome: React.FC<FundraisersHomeProps> = ({
           snapshot={snapshot}
           justCreated={justCreated}
           onSnapshotUpdate={onSnapshotUpdate}
-          onSelectTransaction={onSelectTransaction}
           onSignIn={onSignIn}
           onBack={() => {
             setOpenId(null);

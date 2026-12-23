@@ -1,548 +1,554 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { api, formatShortDate, formatSLE, setAuthToken } from '../../lib/api';
-import { GatewayCheckoutSession, LedgerTransaction, WorkspaceSnapshot } from '../../types';
-import { AuthGate } from '../AuthGate';
-import { AddMoneyFlow } from '../modals/AddMoneyFlow';
-import {
-  SecurityChallengeContext,
-  SecurityChallengeModal,
-} from '../SecurityChallengeModal';
+import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { api, ApiError, formatSLE, setAuthToken } from '../../lib/api';
+import { isNativeApp } from '../../lib/nativeApp';
+import { checkoutLink } from '../../lib/payLink';
+import { loadRememberedProfile, saveRememberedProfile, type RememberedUserProfile } from '../../lib/pinCrypto';
+import type { GatewayCheckoutSession, WorkspaceSnapshot } from '../../types';
+import { FintechAuthFlow } from '../FintechAuthFlow';
+import { LockScreen } from '../lock/LockScreen';
+import { QrCode } from '../QrCode';
+import { ConfirmPad } from '../SecurityChallengeModal';
+import { Face, Field, Icon, inputLook, MainButton, MainLink, Notice, QuietButton, TextButton, Waiting } from '../ui';
 
-export const GatewayCheckoutScreen: React.FC = () => {
-  const [session, setSession] = useState<GatewayCheckoutSession | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
+const AddMoneyFlow = lazy(() => import('../modals/AddMoneyFlow').then((m) => ({ default: m.AddMoneyFlow })));
 
-  const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
-  const [paidTx, setPaidTx] = useState<LedgerTransaction | null>(null);
-  const [proofSig, setProofSig] = useState<string | null>(null);
-  const [paying, setPaying] = useState(false);
-  const [payError, setPayError] = useState<string | null>(null);
+const NUMBER_KEY = 'anbarr_checkout_number';
+const ASK_EVERY_MS = 3000;
 
-  const [topUpOpen, setTopUpOpen] = useState(false);
+/** Inside a shop's own page, opened by anbarr-pay-sdk.js. */
+const embedded = typeof window !== 'undefined' && window.parent !== window;
 
-  // Pay from the app: the buyer types their number, approves in the Anbarr Pay app, and this page
-  // finds out by asking every few seconds. No sign-in here.
-  const [signInHere, setSignInHere] = useState(false);
-  const [phone, setPhone] = useState('');
-  const [sending, setSending] = useState(false);
-  const [sendError, setSendError] = useState<string | null>(null);
-  const [waitingForApp, setWaitingForApp] = useState(false);
-  const [declinedInApp, setDeclinedInApp] = useState(false);
-  const [paidInApp, setPaidInApp] = useState(false);
-  const returnTimer = useRef<number | null>(null);
-  const [challengeOpen, setChallengeOpen] = useState(false);
-  const [challengeContext, setChallengeContext] = useState<SecurityChallengeContext | null>(null);
+const whoIs = ({ user }: WorkspaceSnapshot): RememberedUserProfile => ({
+  id: user.id,
+  name: user.name,
+  handle: user.handle,
+  phone: user.phone || undefined,
+  biometricsEnabled: user.biometricsEnabled,
+});
 
+const wrong = (err: unknown) => (err instanceof Error ? err.message : 'That did not work. Please try again.');
+
+function readLink() {
   const params = new URLSearchParams(window.location.search);
-  const sessionParam = params.get('session');
-  const pkParam = params.get('pk');
-  const amountParam = params.get('amount');
-  const titleParam = params.get('title');
-  const referenceParam = params.get('reference') || undefined;
-  const customerEmailParam = params.get('customerEmail') || undefined;
-  const returnUrlParam = params.get('returnUrl') || undefined;
-  const cancelUrlParam = params.get('cancelUrl') || undefined;
-  const parentOriginParam = params.get('parentOrigin') || undefined;
+  const get = (name: string) => params.get(name) || undefined;
+  return {
+    sessionId: get('session'),
+    publicKey: get('pk'),
+    amount: get('amount'),
+    title: get('title'),
+    reference: get('reference'),
+    customerEmail: get('customerEmail'),
+    returnUrl: get('returnUrl'),
+    cancelUrl: get('cancelUrl'),
+    parentOrigin: get('parentOrigin'),
+    /** Opened by scanning the code on a computer: the computer goes on by itself afterwards. */
+    scanned: get('scan') === '1',
+  };
+}
 
-  const postToHost = useCallback(
-    (type: 'anbarr:payment.success' | 'anbarr:payment.close' | 'anbarr:payment.error', data?: unknown, s?: GatewayCheckoutSession | null) => {
-      if (window.parent === window) return;
-      const targetSession = s ?? session;
-      const allowed = targetSession?.allowedOrigins ?? [];
-      let targetOrigin: string | null = null;
-      if (targetSession?.parentOrigin) {
-        targetOrigin = targetSession.parentOrigin;
-      } else if (parentOriginParam && (allowed.includes('*') || allowed.includes(parentOriginParam))) {
-        targetOrigin = parentOriginParam;
-      } else if (allowed.includes('*')) {
-        targetOrigin = '*';
-      }
-      if (!targetOrigin) return;
-      window.parent.postMessage({ type, data }, targetOrigin);
+type Step =
+  /** This phone knows the buyer: only the PIN is left. */
+  | 'pin'
+  /** Their number, so the payment shows up in their app. */
+  | 'number'
+  | 'app'
+  | 'sign-in'
+  | 'new-account'
+  | 'new-pin'
+  /** The connection dropped while paying. */
+  | 'unsure';
+
+/** Where shops send people to pay. One page: who gets it, how much, and one thing to do. */
+export const GatewayCheckoutScreen: React.FC = () => {
+  const [link] = useState(readLink);
+  const [session, setSession] = useState<GatewayCheckoutSession | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [buyer, setBuyer] = useState<RememberedUserProfile | null>(() => loadRememberedProfile());
+  const [step, setStep] = useState<Step>(() => (loadRememberedProfile() ? 'pin' : 'number'));
+  const [wallet, setWallet] = useState<WorkspaceSnapshot | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [number, setNumber] = useState(() => {
+    try {
+      return localStorage.getItem(NUMBER_KEY) ?? '';
+    } catch {
+      return '';
+    }
+  });
+
+  const tellShop = useCallback(
+    (type: 'anbarr:payment.success' | 'anbarr:payment.close' | 'anbarr:payment.error', data?: unknown, about?: GatewayCheckoutSession | null) => {
+      if (!embedded) return;
+      const allowed = about?.allowedOrigins ?? [];
+      const { parentOrigin } = link;
+      const target =
+        about?.parentOrigin ??
+        (parentOrigin && (allowed.includes('*') || allowed.includes(parentOrigin)) ? parentOrigin : allowed.includes('*') ? '*' : null);
+      if (target) window.parent.postMessage({ type, data }, target);
     },
-    [session, parentOriginParam],
+    [link],
   );
 
   useEffect(() => {
-    let active = true;
-    const init = async () => {
-      setLoading(true);
-      setLoadError(null);
-      try {
-        if (sessionParam) {
-          const res = await api.getGatewaySession(sessionParam);
-          if (active) setSession(res.session);
-        } else if (pkParam && amountParam && titleParam) {
-          const parsedAmount = Number(amountParam);
-          if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
-            throw new Error('Checkout amount must be a positive SLE figure.');
-          }
-          const res = await api.createGatewaySession({
-            publicKey: pkParam,
-            amount: parsedAmount,
-            title: titleParam,
-            reference: referenceParam,
-            customerEmail: customerEmailParam,
-            returnUrl: returnUrlParam,
-            cancelUrl: cancelUrlParam,
-            parentOrigin: parentOriginParam,
-          });
-          if (active) setSession(res.session);
-        } else {
-          throw new Error('Missing checkout session ID or merchant publishable key.');
-        }
-      } catch (err) {
-        if (active) {
-          setLoadError(err instanceof Error ? err.message : 'Unable to load Anbarr Pay checkout.');
-        }
-      } finally {
-        if (active) setLoading(false);
-      }
+    let gone = false;
+    const open = async () => {
+      const amount = Number(link.amount);
+      if (link.sessionId) return api.getGatewaySession(link.sessionId);
+      if (!link.publicKey || !link.title || !(amount > 0)) throw new Error('This payment link is not complete.');
+      return api.createGatewaySession({
+        publicKey: link.publicKey,
+        amount,
+        title: link.title,
+        reference: link.reference,
+        customerEmail: link.customerEmail,
+        returnUrl: link.returnUrl,
+        cancelUrl: link.cancelUrl,
+        parentOrigin: link.parentOrigin,
+      });
     };
-    void init();
+    open().then(
+      (found) => !gone && setSession(found.session),
+      (err: unknown) => !gone && setProblem(wrong(err)),
+    );
     return () => {
-      active = false;
+      gone = true;
     };
-  }, [sessionParam, pkParam, amountParam, titleParam, referenceParam, customerEmailParam, returnUrlParam, cancelUrlParam, parentOriginParam]);
+  }, [link]);
 
+  const backToShop = session?.returnUrl && !link.scanned ? session.returnUrl : null;
+
+  /** The shop hears about it, and the buyer goes back there. */
+  const paid = useCallback(
+    (next: GatewayCheckoutSession, more: Record<string, unknown> = {}) => {
+      setSession(next);
+      tellShop(
+        'anbarr:payment.success',
+        { sessionId: next.id, amount: next.amount, currency: 'SLE', merchantHandle: next.merchantHandle, reference: next.reference, ...more },
+        next,
+      );
+    },
+    [tellShop],
+  );
+
+  const open = session?.status === 'open';
   useEffect(() => {
-    if (!waitingForApp || !session) return;
-    let active = true;
-    const sessionId = session.id;
-    const tick = async () => {
+    if (session?.status !== 'paid' || !backToShop || embedded) return;
+    const timer = window.setTimeout(() => window.location.assign(backToShop), 3000);
+    return () => window.clearTimeout(timer);
+  }, [session?.status, backToShop]);
+
+  // Agreed in the app, or by scanning the code: this page finds out by asking.
+  const id = session?.id;
+  const elsewhere = open && (step === 'app' || step === 'number');
+  useEffect(() => {
+    if (!elsewhere || !id) return;
+    let gone = false;
+    const look = async () => {
+      if (document.visibilityState !== 'visible') return;
       try {
-        const res = await api.getGatewaySession(sessionId);
-        if (!active) return;
-        const next = res.session;
-        if (next.status === 'paid') {
-          setWaitingForApp(false);
-          setPaidInApp(true);
-          setSession(next);
-          postToHost('anbarr:payment.success', {
-            sessionId: next.id,
-            amount: next.amount,
-            currency: 'SLE',
-            merchantHandle: next.merchantHandle,
-            reference: next.reference,
-          }, next);
-          if (next.returnUrl && window.parent === window) {
-            const url = next.returnUrl;
-            returnTimer.current = window.setTimeout(() => window.location.assign(url), 3000);
-          }
-        } else if (next.status !== 'open') {
-          setWaitingForApp(false);
-          setSession(next);
-        } else if (next.approvalDeclined) {
-          setWaitingForApp(false);
-          setDeclinedInApp(true);
+        const { session: now } = await api.getGatewaySession(id);
+        if (gone) return;
+        if (now.status === 'paid') paid(now);
+        else if (now.status !== 'open') setSession(now);
+        else if (now.approvalDeclined && step === 'app') {
+          setStep('number');
+          setNote('You said no in the app. Nothing was taken.');
         }
       } catch {
-        // A weak connection: the next tick tries again.
+        // A weak connection: it asks again in a moment.
       }
     };
-    const timer = window.setInterval(() => void tick(), 3000);
+    const timer = window.setInterval(() => void look(), ASK_EVERY_MS);
+    document.addEventListener('visibilitychange', look);
     return () => {
-      active = false;
+      gone = true;
       window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', look);
     };
-  }, [waitingForApp, session, postToHost]);
+  }, [elsewhere, id, step, paid]);
 
-  useEffect(() => () => {
-    if (returnTimer.current) window.clearTimeout(returnTimer.current);
-  }, []);
+  const go = (next: Step) => {
+    setError(null);
+    setNote(null);
+    setStep(next);
+  };
 
-  const sendToApp = async (event?: React.FormEvent) => {
-    event?.preventDefault();
+  const leave = () => {
+    if (embedded) tellShop('anbarr:payment.close', undefined, session);
+    else if (session?.cancelUrl && !link.scanned) window.location.assign(session.cancelUrl);
+    else window.location.assign(backToShop ?? '/');
+  };
+
+  const sendToApp = async () => {
     if (!session) return;
-    setSending(true);
-    setSendError(null);
-    setDeclinedInApp(false);
+    setBusy(true);
+    setError(null);
+    setNote(null);
     try {
-      await api.requestGatewayApproval(session.id, phone);
-      setWaitingForApp(true);
+      await api.requestGatewayApproval(session.id, number);
+      try {
+        localStorage.setItem(NUMBER_KEY, number.trim());
+      } catch {
+        // They type it again next time.
+      }
+      setStep('app');
     } catch (err) {
-      setSendError(err instanceof Error ? err.message : 'Could not send it to your app. Try again.');
+      setError(wrong(err));
     } finally {
-      setSending(false);
+      setBusy(false);
     }
   };
 
-  const handleOpenSecurityChallenge = () => {
-    if (!session || !snapshot) return;
-    setPayError(null);
-    setChallengeContext({
-      mode: 'gateway-pay',
-      identifier: snapshot.user.handle,
-      displayName: snapshot.user.name,
-      biometricsEnrolled: snapshot.user.biometricsEnabled,
-      sessionId: session.id,
-      merchantName: session.merchantName,
-      amount: session.amount,
-      onAuthorized: async (scaToken) => {
-        setPaying(true);
-        setPayError(null);
-        try {
-          const res = await api.payGatewaySession(session.id, scaToken);
-          setSession(res.session);
-          setPaidTx(res.transaction);
-          setProofSig(res.proofSignature);
-          setSnapshot(res.snapshot);
-          postToHost(
-            'anbarr:payment.success',
-            {
-              sessionId: res.session.id,
-              transactionId: res.transaction.id,
-              amount: res.session.amount,
-              currency: 'SLE',
-              merchantHandle: res.session.merchantHandle,
-              payerHandle: res.session.payerHandle,
-              reference: res.session.reference,
-              proofSignature: res.proofSignature,
-            },
-            res.session,
-          );
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Payment settlement failed.';
-          setPayError(msg);
-          postToHost('anbarr:payment.error', { message: msg }, session);
-        } finally {
-          setPaying(false);
-        }
-      },
-    });
-    setChallengeOpen(true);
+  const signedIn = (next: WorkspaceSnapshot) => {
+    setWallet(next);
+    setBuyer(whoIs(next));
+    go(next.user.hasPin ? 'pin' : 'new-pin');
+  };
+
+  const pay = async (scaToken: string, opened?: WorkspaceSnapshot) => {
+    if (!session) return;
+    setError(null);
+    setNote(null);
+    const known = opened ?? wallet;
+    if (opened) setWallet(opened);
+    if (known && known.user.balance < session.amount) return;
+    try {
+      const done = await api.payGatewaySession(session.id, scaToken);
+      setWallet(done.snapshot);
+      // Next time this phone only needs the PIN.
+      if (!embedded) saveRememberedProfile(whoIs(done.snapshot));
+      paid(done.session, {
+        transactionId: done.transaction.id,
+        payerHandle: done.session.payerHandle,
+        proofSignature: done.proofSignature,
+      });
+    } catch (err) {
+      if (!(err instanceof ApiError) || !err.explained) return setStep('unsure');
+      tellShop('anbarr:payment.error', { message: err.message }, session);
+      // Paid somewhere else meanwhile, or the wallet has less than this page thought.
+      const [now, mine] = await Promise.all([api.getGatewaySession(session.id).catch(() => null), api.me().catch(() => null)]);
+      if (now) setSession(now.session);
+      if (mine) setWallet(mine);
+      if (!mine || mine.user.balance >= session.amount) setError(err.message);
+    }
+  };
+
+  const findOut = async () => {
+    if (!session) return;
+    setBusy(true);
+    try {
+      const { session: now } = await api.getGatewaySession(session.id);
+      if (now.status === 'paid') paid(now);
+      else {
+        setSession(now);
+        go('pin');
+        setNote('It did not go through, and nothing was taken. Enter your PIN to try again.');
+      }
+    } catch (err) {
+      setError(wrong(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (session && step === 'new-pin' && wallet) {
+    return (
+      <LockScreen
+        user={wallet.user}
+        initialMode="setup-create"
+        onUnlockSuccess={signedIn}
+        onSetupSuccess={signedIn}
+        onRequireFullLogin={() => go('sign-in')}
+      />
+    );
+  }
+
+  const short = session && wallet ? Math.round((session.amount - wallet.user.balance) * 100) / 100 : 0;
+
+  const page = () => {
+    if (problem) {
+      return (
+        <State icon="error" tone="bad" title="We could not open this payment" detail={`${problem} No money was taken. Go back to the shop and try again.`}>
+          <MainButton onClick={leave}>Go back</MainButton>
+        </State>
+      );
+    }
+    if (!session) {
+      return (
+        <div className="py-24">
+          <Waiting>One moment…</Waiting>
+        </div>
+      );
+    }
+    const shop = session.merchantName;
+
+    if (session.status === 'paid') {
+      return (
+        <State
+          icon="check"
+          tone="good"
+          title={`${formatSLE(session.amount)} paid`}
+          detail={
+            link.scanned
+              ? `${shop} has it. You can go back to your computer.`
+              : backToShop && !embedded
+                ? `${shop} has it. We are taking you back there.`
+                : `${shop} has it.`
+          }
+        >
+          {backToShop ? (
+            <MainButton onClick={() => window.location.assign(backToShop)}>Back to {shop}</MainButton>
+          ) : (
+            <MainButton onClick={() => (embedded ? tellShop('anbarr:payment.close', undefined, session) : window.location.assign('/'))}>Done</MainButton>
+          )}
+          {backToShop && isNativeApp() && <QuietButton onClick={() => window.location.assign('/')}>Open my wallet</QuietButton>}
+        </State>
+      );
+    }
+    if (session.status !== 'open') {
+      return (
+        <State
+          icon={session.status === 'refunded' ? 'undo' : 'schedule'}
+          tone="waiting"
+          title={session.status === 'refunded' ? 'This was paid back' : 'This payment ran out of time'}
+          detail={session.status === 'refunded' ? `${shop} sent the money back.` : `Nothing was taken. Go back to ${shop} to start again.`}
+        >
+          <MainButton onClick={leave}>Go back</MainButton>
+        </State>
+      );
+    }
+
+    return (
+      <>
+        <div className="pt-2 text-center">
+          <p className="text-lg text-ink-muted">Pay {shop}</p>
+          <h1 className="font-display text-[2.5rem] leading-tight font-bold text-ink tabular-nums">{formatSLE(session.amount)}</h1>
+          <p className="mt-0.5 text-base text-ink-muted">
+            {session.title}
+            {session.reference && !session.title.includes(session.reference) && ` · ${session.reference}`}
+          </p>
+        </div>
+        <div className="mt-5 border-t border-border pt-5">{todo(session)}</div>
+      </>
+    );
+  };
+
+  const todo = (order: GatewayCheckoutSession) => {
+    const bad = error && <Notice tone="bad">{error}</Notice>;
+    const said = note && <Notice>{note}</Notice>;
+
+    if (step === 'unsure') {
+      return (
+        <div className="space-y-4">
+          <Notice tone="careful">We lost the connection, so we do not know yet if you paid. Check before you try again.</Notice>
+          {bad}
+          <MainButton busy={busy && 'Checking…'} onClick={() => void findOut()}>
+            Check now
+          </MainButton>
+        </div>
+      );
+    }
+
+    if (step === 'pin' && buyer) {
+      const person = (
+        <div className="flex items-center gap-3">
+          <Face name={buyer.name} />
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-[17px] leading-snug font-semibold text-ink">{buyer.name}</p>
+            <p className="truncate text-[15px] text-ink-muted">{buyer.handle}</p>
+          </div>
+          <TextButton
+            onClick={() => {
+              setAuthToken(null);
+              setWallet(null);
+              go('number');
+            }}
+          >
+            Not you?
+          </TextButton>
+        </div>
+      );
+      if (buyer.id === order.merchantId) {
+        return (
+          <div className="space-y-4">
+            {person}
+            <Notice tone="careful">This is your own shop. Somebody else has to pay it.</Notice>
+          </div>
+        );
+      }
+      if (short > 0 && wallet) {
+        return (
+          <div className="space-y-5">
+            {person}
+            <p className="text-center text-lg text-ink">
+              You have {formatSLE(wallet.user.balance)}. Add {formatSLE(short)} and you can pay.
+            </p>
+            {bad}
+            <MainButton onClick={() => setAdding(true)}>Add {formatSLE(short)}</MainButton>
+          </div>
+        );
+      }
+      return (
+        <div className="space-y-5">
+          {person}
+          {said}
+          {bad}
+          <ConfirmPad
+            key={buyer.id}
+            label="Enter your PIN to pay. No fee."
+            context={{
+              mode: 'gateway-pay',
+              identifier: buyer.handle,
+              displayName: buyer.name,
+              biometricsEnrolled: buyer.biometricsEnabled,
+              sessionId: order.id,
+              merchantName: order.merchantName,
+              amount: order.amount,
+              onAuthorized: pay,
+            }}
+          />
+        </div>
+      );
+    }
+
+    if (step === 'sign-in' || step === 'new-account') {
+      return (
+        <div className="space-y-4">
+          <FintechAuthFlow key={step} initialTab={step === 'sign-in' ? 'signin' : 'signup'} onSuccess={signedIn} />
+          <p className="text-center">
+            <TextButton onClick={() => go('number')}>Go back</TextButton>
+          </p>
+        </div>
+      );
+    }
+
+    if (step === 'app') {
+      return (
+        <div className="space-y-5 text-center">
+          <div>
+            <h2 className="font-display text-xl font-bold text-ink">Now open Anbarr Pay on your phone</h2>
+            <p className="mt-2 text-base text-ink-muted">Say yes to {order.merchantName} there with your PIN.</p>
+          </div>
+          <Waiting>This page goes on by itself</Waiting>
+          <MainLink href="/" target="_blank" rel="noopener" className="md:hidden">
+            Open Anbarr Pay
+          </MainLink>
+          <p className="text-base text-ink-muted">
+            Nothing there? We sent it to <span className="font-semibold text-ink tabular-nums">{number.trim()}</span>.
+          </p>
+          <p className="-mt-3">
+            <TextButton onClick={() => go('number')}>Change the number</TextButton>
+            <TextButton onClick={() => go('sign-in')}>Sign in here</TextButton>
+          </p>
+        </div>
+      );
+    }
+
+    return (
+      <>
+        <form
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void sendToApp();
+          }}
+        >
+          {said}
+          <Field id="buyer-number" label="Your phone number" hint="The one on your Anbarr Pay account">
+            <input
+              id="buyer-number"
+              type="tel"
+              autoComplete="tel"
+              placeholder="076 123456"
+              value={number}
+              onChange={(e) => {
+                setNumber(e.target.value);
+                setError(null);
+              }}
+              className={inputLook}
+            />
+          </Field>
+          {bad}
+          <MainButton type="submit" disabled={number.replace(/\D/g, '').length < 8} busy={busy && 'One moment…'}>
+            Continue
+          </MainButton>
+        </form>
+        <p className="mt-2 text-center">
+          <TextButton onClick={() => go('sign-in')}>Sign in here</TextButton>
+          <TextButton onClick={() => go('new-account')}>I am new</TextButton>
+        </p>
+        {!link.scanned && (
+          <div className="mt-4 hidden items-center gap-5 border-t border-border pt-5 md:flex">
+            <QrCode text={checkoutLink(order.id)} label="QR code to pay on your phone" className="h-32 w-32 shrink-0 rounded-xl" />
+            <p className="text-base text-ink">Or scan this with your phone and pay there.</p>
+          </div>
+        )}
+      </>
+    );
   };
 
   return (
-    <div className="min-h-screen bg-surface text-ink flex items-center justify-center p-4">
-      <div className="w-full max-w-md bg-surface-card border border-border rounded-3xl shadow-xl overflow-hidden">
-        {/* Compact Branded Merchant Header */}
-        <div className="bg-hero text-on-hero p-5 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <img src="/icon.svg" alt="" className="w-8 h-8 rounded-xl shrink-0" />
-            <div className="min-w-0">
-              <div className="font-display text-sm font-bold tracking-tight truncate">
-                Anbarr Pay
-              </div>
-              <div className="text-[11px] text-white/70 font-medium truncate">
-                {session ? `Checkout for ${session.merchantName}` : 'Checkout'}
-              </div>
-            </div>
-          </div>
-
+    <div className="min-h-dvh bg-surface-card text-ink sm:bg-surface sm:py-10">
+      <main className="mx-auto w-full max-w-md bg-surface-card sm:rounded-3xl sm:border sm:border-border">
+        <header className="flex h-16 items-center justify-between pr-2 pl-5">
+          <span className="inline-flex items-center gap-2.5 font-display text-base font-semibold text-ink">
+            <img src="/icon.svg" alt="" className="h-8 w-8 rounded-lg" />
+            Anbarr Pay
+          </span>
           <button
             type="button"
-            aria-label="Cancel and close checkout"
-            onClick={() => {
-              if (window.parent === window && session?.cancelUrl) {
-                window.location.assign(session.cancelUrl);
-              } else {
-                postToHost('anbarr:payment.close');
-              }
-            }}
-            className="w-9 h-9 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
+            aria-label="Close and go back to the shop"
+            onClick={leave}
+            className="flex h-12 w-12 items-center justify-center rounded-full text-ink-muted hover:bg-surface-muted cursor-pointer"
           >
-            <span className="material-symbols-outlined text-[18px]">close</span>
+            <Icon name="close" />
           </button>
-        </div>
+        </header>
+        <div className="px-5 pb-8">{page()}</div>
+      </main>
 
-        <div className="p-5 sm:p-6 space-y-5">
-          {loading ? (
-            <div className="py-12 text-center space-y-2">
-              <div className="text-sm font-semibold text-ink">Opening your checkout…</div>
-              <div className="text-xs text-ink-muted">This takes a few seconds.</div>
-            </div>
-          ) : loadError || !session ? (
-            <div className="py-8 text-center space-y-4">
-              <div className="w-12 h-12 mx-auto rounded-2xl bg-danger-soft text-danger flex items-center justify-center">
-                <span className="material-symbols-outlined text-[24px]">error</span>
-              </div>
-              <div className="space-y-1">
-                <h1 className="font-display text-lg font-bold text-ink">We couldn’t open this checkout</h1>
-                <p className="text-xs text-ink-muted">{loadError || 'This payment link is not valid.'}</p>
-                <p className="text-xs text-ink-muted">No money has left your wallet. Go back to the shop and try again.</p>
-              </div>
-            </div>
-          ) : (
-            <>
-              {/* Merchant Order Summary */}
-              <div className="p-4 rounded-2xl bg-surface-muted border border-border space-y-2">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium text-ink-muted truncate">
-                      Pay {session.merchantName}
-                    </div>
-                    <h1 className="font-display text-base font-bold text-ink truncate mt-0.5">
-                      {session.title}
-                    </h1>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <div className="font-display text-xl font-bold text-ink tabular-nums">
-                      {formatSLE(session.amount)}
-                    </div>
-                  </div>
-                </div>
-                {session.reference && (
-                  <div className="text-[11px] font-mono text-ink-subtle pt-1 border-t border-border/70">
-                    Order ref: {session.reference}
-                  </div>
-                )}
-              </div>
-
-              {session.status === 'paid' && (paidTx || paidInApp) ? (
-                <div className="space-y-4 py-2">
-                  <div className="p-4 rounded-2xl bg-success-soft border border-success/20 text-center space-y-2">
-                    <span className="material-symbols-outlined text-success text-[30px]">
-                      check_circle
-                    </span>
-                    <div className="font-display text-base font-bold text-ink">Payment sent</div>
-                    <p className="text-xs text-ink-muted">
-                      Paid {formatSLE(session.amount)} to {session.merchantName}
-                      {paidTx ? ` on ${formatShortDate(paidTx.createdAt)}` : ' from your Anbarr Pay app'}.
-                    </p>
-                    {paidInApp && session.returnUrl && window.parent === window && (
-                      <p className="text-xs text-ink-muted">Taking you back to {session.merchantName}…</p>
-                    )}
-                  </div>
-
-                  {paidTx && (
-                    <dl className="divide-y divide-border text-xs">
-                      <div className="py-2 flex justify-between gap-3">
-                        <dt className="text-ink-muted">Receipt number</dt>
-                        <dd className="font-mono font-semibold text-ink">{paidTx.id}</dd>
-                      </div>
-                    </dl>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (session.returnUrl) {
-                        window.location.assign(session.returnUrl);
-                      } else {
-                        postToHost('anbarr:payment.close');
-                      }
-                    }}
-                    className="w-full h-11 rounded-2xl bg-primary hover:bg-primary-hover text-on-primary text-sm font-semibold cursor-pointer"
-                  >
-                    {session.returnUrl ? `Back to ${session.merchantName}` : 'Done'}
-                  </button>
-                </div>
-              ) : session.status !== 'open' ? (
-                <div className="space-y-4">
-                  <div className="p-4 rounded-2xl bg-surface-muted text-xs text-ink-muted text-center">
-                    {session.status === 'expired'
-                      ? `This checkout has expired. Go back to ${session.merchantName} to pay again.`
-                      : session.status === 'refunded'
-                        ? 'This order was paid and then refunded.'
-                        : 'This order has already been paid.'}
-                  </div>
-                  {session.returnUrl && (
-                    <button
-                      type="button"
-                      onClick={() => window.location.assign(session.returnUrl!)}
-                      className="w-full h-11 rounded-2xl bg-primary hover:bg-primary-hover text-on-primary text-sm font-semibold cursor-pointer"
-                    >
-                      Back to {session.merchantName}
-                    </button>
-                  )}
-                </div>
-              ) : !snapshot && signInHere ? (
-                <div className="space-y-3">
-                  <AuthGate
-                    title="Sign in to pay"
-                    subtitle={`Use your Anbarr Pay wallet to pay ${session.merchantName}. You’ll see the amount again before you confirm.`}
-                    onSuccess={(snap) => setSnapshot(snap)}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setSignInHere(false)}
-                    className="w-full text-xs font-semibold text-primary hover:underline cursor-pointer"
-                  >
-                    Approve in my Anbarr Pay app instead
-                  </button>
-                </div>
-              ) : !snapshot && waitingForApp ? (
-                <div className="space-y-4" aria-live="polite">
-                  <div className="p-4 rounded-2xl bg-primary-soft border border-primary/20 text-center space-y-2">
-                    <span className="material-symbols-outlined text-primary text-[32px] animate-pulse" aria-hidden="true">
-                      phone_iphone
-                    </span>
-                    <h2 className="font-display text-base font-bold text-ink">Check your Anbarr Pay app</h2>
-                    <p className="text-xs text-ink-muted leading-relaxed">
-                      Open Anbarr Pay and approve {formatSLE(session.amount)} to {session.merchantName} with your PIN.
-                      This page moves on by itself once you do.
-                    </p>
-                  </div>
-                  <a
-                    href="/"
-                    target="_blank"
-                    rel="noopener"
-                    className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover text-on-primary text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
-                  >
-                    <span className="material-symbols-outlined text-[20px]" aria-hidden="true">open_in_new</span>
-                    Open Anbarr Pay
-                  </a>
-                  <div className="text-[11px] text-ink-muted text-center leading-relaxed space-y-1">
-                    <p>Nothing showing in the app? Check that {phone.trim() || 'the number'} is the number on your Anbarr Pay account.</p>
-                    <p>
-                      <button
-                        type="button"
-                        onClick={() => setWaitingForApp(false)}
-                        className="font-semibold text-primary hover:underline cursor-pointer"
-                      >
-                        Change number or send again
-                      </button>
-                      {' · '}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setWaitingForApp(false);
-                          setSignInHere(true);
-                        }}
-                        className="font-semibold text-primary hover:underline cursor-pointer"
-                      >
-                        Sign in here instead
-                      </button>
-                    </p>
-                  </div>
-                </div>
-              ) : !snapshot ? (
-                <form className="space-y-4" onSubmit={(e) => void sendToApp(e)}>
-                  <div className="space-y-1">
-                    <h2 className="font-display text-base font-bold text-ink">Pay with your Anbarr Pay app</h2>
-                    <p className="text-xs text-ink-muted leading-relaxed">
-                      Type the phone number on your Anbarr Pay account. The payment pops up in your app, and you
-                      approve it there with your PIN. No need to sign in here.
-                    </p>
-                  </div>
-
-                  {declinedInApp && (
-                    <div role="status" className="p-3 rounded-xl bg-warning-soft text-xs font-medium text-ink">
-                      You declined this in your app. Nothing was taken. Send it again to pay.
-                    </div>
-                  )}
-
-                  <input
-                    type="tel"
-                    inputMode="tel"
-                    autoComplete="tel"
-                    aria-label="Phone number on your Anbarr Pay account"
-                    placeholder="076 123456"
-                    value={phone}
-                    onChange={(e) => setPhone(e.target.value)}
-                    className="w-full h-12 px-4 rounded-2xl border border-border-strong bg-surface text-base text-ink placeholder:text-ink-subtle focus:outline-2 focus:outline-primary"
-                  />
-
-                  {sendError && (
-                    <div role="alert" className="p-3 rounded-xl bg-danger-soft border border-danger/20 text-xs font-medium text-danger">
-                      {sendError}
-                    </div>
-                  )}
-
-                  <button
-                    type="submit"
-                    disabled={sending || phone.replace(/\D/g, '').length < 8}
-                    className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
-                  >
-                    <span className="material-symbols-outlined text-[20px]" aria-hidden="true">send_to_mobile</span>
-                    {sending ? 'Sending…' : 'Send to my app'}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setSignInHere(true)}
-                    className="w-full text-xs font-semibold text-primary hover:underline cursor-pointer"
-                  >
-                    Sign in on this page instead
-                  </button>
-                </form>
-              ) : (
-                <div className="space-y-4">
-                  <div className="p-4 rounded-2xl border border-border bg-surface flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="text-xs text-ink-muted">Paying from</div>
-                      <div className="text-xs font-semibold text-ink truncate mt-0.5">
-                        {snapshot.user.name} · <span className="font-mono">{formatSLE(snapshot.user.balance)}</span>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAuthToken(null);
-                        setSnapshot(null);
-                      }}
-                      className="text-xs font-semibold text-primary hover:underline cursor-pointer shrink-0"
-                    >
-                      Switch
-                    </button>
-                  </div>
-
-                  {payError && (
-                    <div
-                      role="alert"
-                      className="p-3 rounded-xl bg-danger-soft border border-danger/20 text-xs font-medium text-danger"
-                    >
-                      {payError}
-                    </div>
-                  )}
-
-                  {snapshot.user.id === session.merchantId ? (
-                    <div className="p-3.5 rounded-xl bg-warning-soft text-xs font-medium text-ink">
-                      This is your own checkout. Switch to a different account to pay it.
-                    </div>
-                  ) : snapshot.user.balance < session.amount ? (
-                    <div className="space-y-3">
-                      <div role="status" className="p-3.5 rounded-xl bg-warning-soft text-xs font-medium text-ink leading-relaxed">
-                        You need {formatSLE(session.amount - snapshot.user.balance)} more to pay this order. Add it from
-                        Orange Money or Afrimoney here: you dial one code, approve with your PIN, and come straight back.
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setTopUpOpen(true)}
-                        className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover text-on-primary text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
-                      >
-                        <span className="material-symbols-outlined text-[20px]" aria-hidden="true">add</span>
-                        <span>Add {formatSLE(session.amount - snapshot.user.balance)} from mobile money</span>
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={paying}
-                      onClick={handleOpenSecurityChallenge}
-                      className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
-                    >
-                      <span>{paying ? 'Paying…' : `Pay ${formatSLE(session.amount)}`}</span>
-                    </button>
-                  )}
-
-                  <p className="text-[11px] text-center text-ink-muted">
-                    No fee for you. Next, enter your PIN to confirm.
-                  </p>
-                </div>
-              )}
-            </>
-          )}
-        </div>
-      </div>
-
-      {topUpOpen && snapshot && session && (
-        <AddMoneyFlow
-          user={snapshot.user}
-          availableBalance={snapshot.user.balance}
-          initialAmount={Math.max(session.amount - snapshot.user.balance, 0)}
-          onClose={() => setTopUpOpen(false)}
-          onUpdated={(next) => setSnapshot(next)}
-        />
+      {adding && wallet && (
+        <Suspense fallback={null}>
+          <AddMoneyFlow
+            snapshot={wallet}
+            amount={short}
+            onClose={() => setAdding(false)}
+            onUpdated={setWallet}
+            onAdded={() => {
+              setAdding(false);
+              setNote('The money is in your wallet. Enter your PIN to pay.');
+            }}
+          />
+        </Suspense>
       )}
-
-      <SecurityChallengeModal
-        open={challengeOpen}
-        context={challengeContext}
-        onClose={() => setChallengeOpen(false)}
-      />
     </div>
   );
 };
+
+const LOOK = {
+  good: 'bg-success-soft text-success',
+  waiting: 'bg-warning-soft text-warning',
+  bad: 'bg-danger-soft text-danger',
+} as const;
+
+/** The whole page when there is nothing left to pay: what happened, and the way out. */
+const State: React.FC<{ icon: string; tone: keyof typeof LOOK; title: string; detail: string; children: React.ReactNode }> = ({
+  icon,
+  tone,
+  title,
+  detail,
+  children,
+}) => (
+  <div className="pt-6 text-center">
+    <div role={tone === 'bad' ? 'alert' : 'status'}>
+      <span className={`mx-auto flex h-20 w-20 items-center justify-center rounded-full ${LOOK[tone]}`}>
+        <Icon name={icon} className="text-[44px]" />
+      </span>
+      <h1 className="mt-5 font-display text-[1.75rem] leading-tight font-bold text-ink">{title}</h1>
+      <p className="mt-2 text-base text-ink-muted">{detail}</p>
+    </div>
+    <div className="mt-8 space-y-3">{children}</div>
+  </div>
+);

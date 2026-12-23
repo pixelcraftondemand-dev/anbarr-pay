@@ -1,241 +1,122 @@
 import React from 'react';
-import {
-  channelLabel,
-  formatShortDate,
-  formatSLE,
-  txTypeLabel,
-} from '../../lib/api';
-import { LedgerTransaction, ScreenId } from '../../types';
+import { describePayment, formatWhen, paymentState } from '../../lib/activity';
+import { formatSLE } from '../../lib/api';
+import { isNativeApp, shareSheet } from '../../lib/nativeApp';
+import type { LedgerTransaction, ScreenProps } from '../../types';
+import { BigCode, CopyButton, Empty, Icon, Page, QuietButton } from '../ui';
 
-interface ReceiptScreenProps {
-  transaction: LedgerTransaction | null;
-  accountName: string;
-  accountHandle: string;
-  onNavigate: (screen: ScreenId) => void;
-}
+const RESULT = {
+  waiting: ['schedule', 'text-warning'],
+  bad: ['error', 'text-danger'],
+  quiet: ['undo', 'text-ink-muted'],
+} as const;
 
-export const ReceiptScreen: React.FC<ReceiptScreenProps> = ({
-  transaction,
-  accountName,
-  accountHandle,
-  onNavigate,
-}) => {
-  if (!transaction) {
+const Line: React.FC<{ label: string; children: React.ReactNode }> = ({ label, children }) => (
+  <div className="flex items-start justify-between gap-6 py-3.5">
+    <dt className="shrink-0 text-base text-ink-muted">{label}</dt>
+    <dd className="min-w-0 text-right text-base font-semibold break-words text-ink">{children}</dd>
+  </div>
+);
+
+/** What a code on a receipt is for. */
+const CODE_FOR: Partial<Record<LedgerTransaction['type'], string>> = {
+  bill_payment: 'Type this into your meter',
+  agent_cash_in: 'The agent and the customer both see this code',
+  agent_cash_out: 'The agent and the customer both see this code',
+};
+
+export const ReceiptScreen: React.FC<ScreenProps> = ({ snapshot, openWith, onOpen, onBack }) => {
+  const picked = openWith.transaction;
+  // The wallet refreshes by itself, so a payment on its way changes here too.
+  const tx = picked && (snapshot.transactions.find((one) => one.id === picked.id) ?? picked);
+
+  if (!tx) {
     return (
-      <div className="mx-auto max-w-2xl px-4 sm:px-6 py-12">
-        <div className="bg-surface-card border border-border rounded-3xl p-8 text-center space-y-4">
-          <h1 className="font-display text-xl font-bold text-ink">No receipt selected</h1>
-          <p className="text-sm text-ink-muted">
-            Select a completed or escrowed transaction from your wallet ledger to view or print its receipt.
-          </p>
-          <button
-            type="button"
-            onClick={() => onNavigate('overview')}
-            className="h-11 px-5 rounded-2xl bg-primary hover:bg-primary-hover text-on-primary text-sm font-semibold cursor-pointer"
-          >
-            Back to Wallet
-          </button>
-        </div>
-      </div>
+      <Page title="Receipt" onBack={onBack}>
+        <Empty>We could not find that payment. Look in your payments list.</Empty>
+      </Page>
     );
   }
 
-  const handleDownloadTxt = () => {
-    const lines = [
-      'ANBARR PAY — TRANSACTION RECEIPT',
-      '========================================',
-      `Transaction ID:   ${transaction.id}`,
-      `Date:             ${new Date(transaction.createdAt).toUTCString()}`,
-      `Account:          ${accountName} (${accountHandle})`,
-      `Type:             ${txTypeLabel(transaction.type)}`,
-      `Status:           ${transaction.status.toUpperCase()}`,
-      `Channel:          ${channelLabel(transaction.channel)}`,
-      `Counterparty:     ${transaction.counterpartyName}${transaction.counterpartyHandle ? ` (${transaction.counterpartyHandle})` : ''}`,
-      `Amount:           ${transaction.direction === 'credit' ? '+' : '-'}${formatSLE(transaction.amount)}`,
-      `Fee:              ${formatSLE(transaction.fee)}`,
-      `Balance After:    ${formatSLE(transaction.balanceAfter)}`,
-      `Note:             ${transaction.note || '—'}`,
-      transaction.receiptToken ? `Token / Ref:      ${transaction.receiptToken}` : '',
-      transaction.orderId ? `Order Reference:  ${transaction.orderId}` : '',
-      '========================================',
-    ].filter(Boolean);
-
-    const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${transaction.id}.txt`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-  };
+  const { title, what } = describePayment(tx);
+  const state = paymentState(tx);
+  const credit = tx.direction === 'credit';
+  const [icon, colour] = state ? RESULT[state.tone] : (['check_circle', 'text-success'] as const);
+  const share = shareSheet();
+  const order = tx.orderId && snapshot.orders.find((one) => one.id === tx.orderId);
+  const note = tx.note && tx.note !== what && tx.note !== title ? tx.note : null;
 
   return (
-    <div className="mx-auto max-w-2xl px-4 sm:px-6 py-6 sm:py-8 space-y-6">
-      <div className="no-print flex items-center justify-between gap-4">
-        <button
-          type="button"
-          onClick={() => onNavigate('overview')}
-          className="inline-flex items-center gap-1.5 text-sm font-semibold text-primary hover:underline cursor-pointer"
-        >
-          <span className="material-symbols-outlined text-[18px]">arrow_back</span>
-          <span>Back to Wallet</span>
-        </button>
+    <Page title={title} hint={what} onBack={onBack}>
+      <div className="space-y-6">
+        <article className="rounded-3xl border border-border bg-surface-card px-5 py-5">
+          <p className={`font-display text-[2.25rem] leading-tight font-bold tabular-nums ${credit ? 'text-success' : 'text-ink'}`}>
+            {credit ? '+' : '−'}
+            {formatSLE(tx.amount)}
+          </p>
+          <p className={`mt-1 flex items-center gap-1.5 text-base font-semibold ${colour}`}>
+            <Icon name={icon} className="text-[22px]" />
+            {state?.text ?? 'Done'}
+          </p>
+          <dl className="mt-4 divide-y divide-border border-t border-border">
+            <Line label="When">{formatWhen(tx.createdAt)}</Line>
+            {tx.counterpartyHandle && tx.type !== 'bill_payment' && tx.type !== 'airtime' && (
+              <Line label={credit ? 'From' : 'To'}>
+                {tx.counterpartyName}
+                <span className="block font-normal text-ink-muted">{tx.counterpartyHandle}</span>
+              </Line>
+            )}
+            {note && <Line label="For">{note}</Line>}
+            {tx.fee > 0 && (
+              <>
+                <Line label="Fee">{formatSLE(tx.fee)}</Line>
+                <Line label={credit ? 'You got' : 'You paid'}>{formatSLE(credit ? tx.amount - tx.fee : tx.amount + tx.fee)}</Line>
+              </>
+            )}
+            <div className="flex items-center justify-between gap-4 pt-2">
+              <dt className="text-base text-ink-muted">
+                Payment number
+                <span className="block text-[15px] font-semibold break-all text-ink select-all">{tx.id}</span>
+              </dt>
+              <dd className="no-print">
+                <CopyButton text={tx.id} what="payment number" />
+              </dd>
+            </div>
+          </dl>
+        </article>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={handleDownloadTxt}
-            className="h-10 px-4 rounded-full border border-border bg-surface-card hover:bg-surface-muted text-xs font-semibold text-ink cursor-pointer whitespace-nowrap"
-          >
-            Download
-          </button>
-          <button
-            type="button"
-            onClick={() => window.print()}
-            className="h-10 px-4 rounded-full bg-primary hover:bg-primary-hover text-on-primary text-xs font-semibold cursor-pointer whitespace-nowrap"
-          >
-            Print / PDF
-          </button>
+        {tx.receiptToken && <BigCode label={CODE_FOR[tx.type] ?? 'Code'} code={tx.receiptToken} what="the code" />}
+
+        <div className="no-print space-y-3">
+          {order && <QuietButton onClick={() => onOpen('pay-safely', { orderId: order.id })}>See how it is going</QuietButton>}
+          {share ? (
+            <QuietButton
+              onClick={() =>
+                void share({
+                  title: 'Anbarr Pay receipt',
+                  text: [
+                    `${formatSLE(tx.amount)} ${credit ? 'from' : 'to'} ${title}`,
+                    formatWhen(tx.createdAt),
+                    state?.text ?? 'Done',
+                    `Anbarr Pay payment number ${tx.id}`,
+                  ].join('\n'),
+                  url: window.location.origin,
+                }).catch(() => {})
+              }
+            >
+              <Icon name="share" className="text-[22px]" />
+              Send this receipt
+            </QuietButton>
+          ) : (
+            !isNativeApp() && (
+              <QuietButton onClick={() => window.print()}>
+                <Icon name="print" className="text-[22px]" />
+                Print
+              </QuietButton>
+            )
+          )}
         </div>
       </div>
-
-      <article className="bg-surface-card border border-border rounded-3xl p-6 sm:p-8 space-y-6">
-        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-6 border-b border-border">
-          <div>
-            <div className="text-xs font-semibold uppercase tracking-wider text-ink-subtle">
-              Anbarr Pay Receipt
-            </div>
-            <h1
-              className={`font-display text-3xl sm:text-4xl font-bold mt-2 tabular-nums ${
-                transaction.direction === 'credit' ? 'text-success' : 'text-ink'
-              }`}
-            >
-              {transaction.direction === 'credit' ? '+' : '-'}
-              {formatSLE(transaction.amount)}
-            </h1>
-            <p className="text-sm text-ink-muted mt-1">
-              {txTypeLabel(transaction.type)} · {transaction.counterpartyName}
-            </p>
-          </div>
-
-          <div className="text-left sm:text-right">
-            <div className="inline-flex items-center gap-1.5 text-xs font-semibold">
-              <span className="material-symbols-outlined text-[16px]">
-                {transaction.status === 'in_escrow'
-                  ? 'hourglass_top'
-                  : transaction.status === 'refunded'
-                    ? 'undo'
-                    : transaction.status === 'pending'
-                      ? 'schedule'
-                      : transaction.status === 'failed'
-                        ? 'error'
-                        : 'check_circle'}
-              </span>
-              <span
-                className={
-                  transaction.status === 'in_escrow'
-                    ? 'text-warning'
-                    : transaction.status === 'refunded'
-                      ? 'text-ink-muted'
-                      : transaction.status === 'pending'
-                        ? 'text-warning'
-                        : transaction.status === 'failed'
-                          ? 'text-danger'
-                          : 'text-success'
-                }
-              >
-                {transaction.status === 'in_escrow'
-                  ? 'Held in Escrow'
-                  : transaction.status === 'refunded'
-                    ? 'Refunded'
-                    : transaction.status === 'pending'
-                      ? 'Sending, not arrived yet'
-                      : transaction.status === 'failed'
-                        ? 'Did not go through'
-                        : 'Completed'}
-              </span>
-            </div>
-            <div className="text-xs text-ink-subtle mt-1">
-              {formatShortDate(transaction.createdAt)}
-            </div>
-          </div>
-        </div>
-
-        {transaction.receiptToken && (
-          <div className="p-4 rounded-lg bg-primary-soft border border-primary/20 flex items-center justify-between gap-4">
-            <div>
-              <div className="text-xs font-semibold text-primary">
-                Utility / Recharge Token
-              </div>
-              <div className="font-mono text-base font-bold text-ink mt-0.5 select-all">
-                {transaction.receiptToken}
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                if (navigator.clipboard && transaction.receiptToken) {
-                  navigator.clipboard.writeText(transaction.receiptToken);
-                }
-              }}
-              className="px-3 py-1.5 rounded-lg bg-surface-card border border-border text-xs font-semibold text-ink cursor-pointer whitespace-nowrap"
-            >
-              Copy Token
-            </button>
-          </div>
-        )}
-
-        <dl className="divide-y divide-border text-sm">
-          <div className="py-3 flex items-center justify-between gap-4">
-            <dt className="text-ink-muted">Transaction ID</dt>
-            <dd className="font-mono font-semibold text-ink select-all">{transaction.id}</dd>
-          </div>
-          <div className="py-3 flex items-center justify-between gap-4">
-            <dt className="text-ink-muted">Account</dt>
-            <dd className="text-ink font-medium">
-              {accountName}{' '}
-              <span className="font-mono text-xs text-ink-subtle">({accountHandle})</span>
-            </dd>
-          </div>
-          <div className="py-3 flex items-center justify-between gap-4">
-            <dt className="text-ink-muted">Counterparty</dt>
-            <dd className="text-ink font-medium text-right">
-              {transaction.counterpartyName}
-              {transaction.counterpartyHandle && (
-                <span className="block font-mono text-xs text-ink-subtle">
-                  {transaction.counterpartyHandle}
-                </span>
-              )}
-            </dd>
-          </div>
-          <div className="py-3 flex items-center justify-between gap-4">
-            <dt className="text-ink-muted">Payment Channel</dt>
-            <dd className="text-ink font-medium">{channelLabel(transaction.channel)}</dd>
-          </div>
-          {transaction.orderId && (
-            <div className="py-3 flex items-center justify-between gap-4">
-              <dt className="text-ink-muted">Order Reference</dt>
-              <dd className="font-mono text-ink">{transaction.orderId}</dd>
-            </div>
-          )}
-          <div className="py-3 flex items-center justify-between gap-4">
-            <dt className="text-ink-muted">Fee</dt>
-            <dd className="font-mono text-ink tabular-nums">{formatSLE(transaction.fee)}</dd>
-          </div>
-          <div className="py-3 flex items-center justify-between gap-4">
-            <dt className="text-ink-muted">Balance After</dt>
-            <dd className="font-mono font-semibold text-ink tabular-nums">
-              {formatSLE(transaction.balanceAfter)}
-            </dd>
-          </div>
-          <div className="py-3 flex items-start justify-between gap-4">
-            <dt className="text-ink-muted shrink-0">Reference Note</dt>
-            <dd className="text-ink text-right">{transaction.note || '—'}</dd>
-          </div>
-        </dl>
-      </article>
-    </div>
+    </Page>
   );
 };

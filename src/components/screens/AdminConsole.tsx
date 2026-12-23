@@ -1,6 +1,8 @@
 import { ArrowLeft, ChevronRight, CircleAlert, Info, ShieldCheck, Siren, TriangleAlert, type LucideIcon } from 'lucide-react';
 import React, { useCallback, useEffect, useState } from 'react';
 import { formatSLE, getAuthToken } from '../../lib/api';
+import { AgentsTab, BillsTab, HeldTab, SwitchesTab } from '../admin/Desks';
+import { type Call, card, dangerButton, Empty, primaryButton, quietButton, useLoaded, when } from '../admin/kit';
 
 /** The owner's console. It only draws what the server sends; the server decides who may see it. */
 
@@ -73,6 +75,10 @@ interface Overview {
   team: Array<{ id: string; name: string; watches: string; open: number }>;
   lastMoneyCheck: number | null;
   idChecksWaiting?: number;
+  /** Airtime and electricity customers paid for, that somebody has to buy. */
+  toBuy?: number;
+  agentsWaiting?: number;
+  safePaymentsWaiting?: number;
 }
 
 interface AccountDetail {
@@ -92,9 +98,9 @@ interface LogEntry {
   at: number;
 }
 
-type Call = <T>(path: string, init?: { method: string; body?: unknown }) => Promise<T>;
-
-const TABS = ['Overview', 'Alerts', 'Accounts', 'Payments', 'Fundraisers', 'Log'] as const;
+const TABS = [
+  'Overview', 'Airtime and electricity', 'Agents', 'Held money', 'On and off', 'Alerts', 'Accounts', 'Payments', 'Fundraisers', 'Log',
+] as const;
 type Tab = (typeof TABS)[number];
 
 const SEVERITY: Record<Severity, { label: string; icon: LucideIcon; tone: string }> = {
@@ -104,42 +110,7 @@ const SEVERITY: Record<Severity, { label: string; icon: LucideIcon; tone: string
   low: { label: 'Low', icon: Info, tone: 'bg-surface-muted text-ink-muted' },
 };
 
-const when = (value: string | number) =>
-  new Date(value).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 const words = (value: string) => value.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase());
-
-const card = 'rounded-2xl border border-border bg-surface-card';
-const quietButton =
-  'h-10 px-4 rounded-xl border border-border-strong text-sm font-semibold text-ink hover:bg-surface-muted cursor-pointer disabled:opacity-50';
-const primaryButton =
-  'h-10 px-4 rounded-xl bg-primary text-on-primary text-sm font-semibold hover:bg-primary-hover cursor-pointer disabled:opacity-50';
-const dangerButton =
-  'h-10 px-4 rounded-xl bg-danger text-surface-card text-sm font-semibold hover:opacity-90 cursor-pointer disabled:opacity-50';
-
-const Empty: React.FC<{ children: React.ReactNode }> = ({ children }) => (
-  <p className="px-5 py-12 text-center text-sm text-ink-muted">{children}</p>
-);
-
-/** Loads one server path, and again whenever it changes or `reload` is called. */
-function useLoaded<T>(call: Call, path: string) {
-  const [data, setData] = useState<T | null>(null);
-  const [error, setError] = useState('');
-  const [turn, setTurn] = useState(0);
-  useEffect(() => {
-    let current = true;
-    call<T>(path)
-      .then((next) => {
-        if (!current) return;
-        setData(next);
-        setError('');
-      })
-      .catch((err: Error) => current && setError(err.message));
-    return () => {
-      current = false;
-    };
-  }, [call, path, turn]);
-  return { data, error, reload: useCallback(() => setTurn((t) => t + 1), []) };
-}
 
 // ---------------- charts ----------------
 
@@ -743,6 +714,8 @@ const OverviewTab: React.FC<{ call: Call; onTab: (tab: Tab) => void }> = ({ call
         <ChevronRight aria-hidden size={20} className="text-ink-subtle" />
       </button>
 
+      <ForYou data={data} onTab={onTab} />
+
       <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-2xl border border-border bg-border lg:grid-cols-4">
         {tiles.map(([label, value, note]) => (
           <div key={label} className="bg-surface-card p-4 sm:p-5">
@@ -817,6 +790,34 @@ const OverviewTab: React.FC<{ call: Call; onTab: (tab: Tab) => void }> = ({ call
   );
 };
 
+/** Customers and shops waiting for the owner. Nothing here means nobody waits. */
+const ForYou: React.FC<{ data: Overview; onTab: (tab: Tab) => void }> = ({ data, onTab }) => {
+  const waiting: Array<[number, string, () => void]> = [
+    [data.toBuy ?? 0, 'airtime or electricity to buy', () => onTab('Airtime and electricity')],
+    [data.safePaymentsWaiting ?? 0, 'problems with held money', () => onTab('Held money')],
+    [data.idChecksWaiting ?? 0, 'IDs to check', () => document.getElementById('id-checks')?.scrollIntoView({ behavior: 'smooth' })],
+    [data.agentsWaiting ?? 0, 'shops that want to be agents', () => onTab('Agents')],
+  ];
+  const now = waiting.filter(([count]) => count > 0);
+  if (now.length === 0) return null;
+  return (
+    <section className={card}>
+      <h2 className="border-b border-border px-5 py-4 font-display text-lg font-semibold text-ink">People are waiting for you</h2>
+      <ul className="divide-y divide-border">
+        {now.map(([count, what, open]) => (
+          <li key={what}>
+            <button type="button" onClick={open} className="flex w-full items-center gap-4 px-5 py-4 text-left hover:bg-surface-muted cursor-pointer">
+              <span className="min-w-8 font-display text-xl font-semibold tabular-nums text-ink">{count}</span>
+              <span className="flex-1 text-base text-ink">{what}</span>
+              <ChevronRight aria-hidden size={20} className="text-ink-subtle" />
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+};
+
 interface IdCheck {
   userId: string;
   handle: string | null;
@@ -866,7 +867,7 @@ const IdChecks: React.FC<{ call: Call; onChange: () => void }> = ({ call, onChan
   };
 
   return (
-    <section className={card}>
+    <section id="id-checks" className={card}>
       <div className="border-b border-border px-5 py-4">
         <h2 className="font-display text-lg font-semibold text-ink">ID checks</h2>
         <p className="text-sm text-ink-muted">Customers keep standard limits until you approve their ID.</p>
@@ -1184,6 +1185,10 @@ export const AdminConsole: React.FC<{ onExit: () => void }> = ({ onExit }) => {
       </nav>
       <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6 lg:px-8">
         {tab === 'Overview' && <OverviewTab call={call} onTab={setTab} />}
+        {tab === 'Airtime and electricity' && <BillsTab call={call} onOpenAccount={openAccount} />}
+        {tab === 'Agents' && <AgentsTab call={call} onOpenAccount={openAccount} />}
+        {tab === 'Held money' && <HeldTab call={call} onOpenAccount={openAccount} />}
+        {tab === 'On and off' && <SwitchesTab call={call} />}
         {tab === 'Alerts' && <Alerts call={call} onOpenAccount={openAccount} />}
         {tab === 'Accounts' && (accountId
           ? <AccountView key={accountId} call={call} id={accountId} onBack={() => setAccountId(null)} />

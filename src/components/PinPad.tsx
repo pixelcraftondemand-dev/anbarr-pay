@@ -84,7 +84,7 @@ export const PinPad: React.FC<PinPadProps> = ({
 
   return (
     <div className="space-y-4">
-      <p className="text-center text-sm text-ink-muted">{label}</p>
+      <p className="text-center text-base text-ink-muted">{label}</p>
       <PinDots
         length={length}
         filledCount={value.length}

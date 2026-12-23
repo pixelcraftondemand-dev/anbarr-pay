@@ -22,6 +22,8 @@ export function moneyThatArrived(before: WorkspaceSnapshot, after: WorkspaceSnap
   const [tx] = arrived;
   if (tx.type === 'deposit') return `${formatSLE(tx.amount)} added to your wallet`;
   if (tx.type === 'transfer_in') return `You received ${formatSLE(tx.amount)} from ${tx.counterpartyName}`;
+  // Something that could not be done: it left the wallet before, so it is not new money.
+  if (['withdrawal', 'escrow_refund', 'airtime', 'bill_payment'].includes(tx.type)) return `${formatSLE(tx.amount)} is back in your wallet`;
   return `You received ${formatSLE(tx.amount)}`;
 }
 

@@ -5,9 +5,8 @@ import { FintechAuthFlow } from '../FintechAuthFlow';
 const LAST_HANDLE_STORAGE_KEY = 'anbarr_last_identifier';
 
 interface AuthEntryScreenProps {
-  theme: 'light' | 'dark';
-  onToggleTheme: () => void;
-  pendingPayCode: string | null;
+  /** Why somebody is here, when they followed a link to pay. */
+  reason?: string;
   onAuthSuccess: (snapshot: WorkspaceSnapshot) => void;
 }
 
@@ -39,7 +38,7 @@ const Brand: React.FC<{ light?: boolean; heading?: boolean }> = ({ light, headin
 };
 
 /** Standard fintech sign-in: brand panel on wide screens, one card for Sign in and Create account. */
-export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ pendingPayCode, onAuthSuccess }) => {
+export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ reason, onAuthSuccess }) => {
   const [lastHandle] = useState(() => {
     try {
       return localStorage.getItem(LAST_HANDLE_STORAGE_KEY) || '';
@@ -82,12 +81,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ pendingPayCode
             <Brand heading />
           </div>
 
-          {pendingPayCode && (
-            <p className="mb-4 px-4 py-3 rounded-xl bg-primary-soft text-ink text-sm leading-relaxed">
-              Sign in to pay request <span className="font-semibold">{pendingPayCode}</span>. You will see the
-              amount before you pay.
-            </p>
-          )}
+          {reason && <p className="mb-4 px-4 py-3 rounded-2xl bg-primary-soft text-ink text-base">{reason}</p>}
 
           <div className="bg-surface-card border border-border rounded-3xl p-5 sm:p-8">
             <FintechAuthFlow

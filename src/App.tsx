@@ -15,6 +15,7 @@ import {
 import { checkPinWithServer } from './hooks/useAppLock';
 import { useLiveWallet } from './hooks/useLiveWallet';
 import { api, ApiError, setAuthToken } from './lib/api';
+import { onBackButton, useBackSteps } from './lib/backButton';
 import { fingerprintWindowOpen } from './lib/deviceFingerprint';
 import {
   clearLockoutState,
@@ -26,30 +27,30 @@ import {
   saveBackgroundLockSetting,
   saveRememberedProfile,
 } from './lib/pinCrypto';
-import { LedgerTransaction, ScreenId, WorkspaceSnapshot } from './types';
+import { linkIn, placeFor, tabsFor, type Place } from './lib/places';
+import type { OpenScreen, ScreenId, ScreenProps, WorkspaceSnapshot } from './types';
 import { infoPageFor, infoPagePath, type InfoPageId } from './lib/infoPages';
 import { closeTopmost, isNativeApp, tellAppTheme } from './lib/nativeApp';
 
-const loadOverview = () => import('./components/screens/OverviewScreen');
-const OverviewScreen = lazy(() => loadOverview().then((m) => ({ default: m.OverviewScreen })));
-const ServicesScreen = lazy(() =>
-  import('./components/screens/ServicesScreen').then((m) => ({ default: m.ServicesScreen })),
-);
-const SendPaymentScreen = lazy(() =>
-  import('./components/screens/SendPaymentScreen').then((m) => ({ default: m.SendPaymentScreen })),
-);
-const CardsScreen = lazy(() =>
-  import('./components/screens/CardsScreen').then((m) => ({ default: m.CardsScreen })),
-);
-const ReceiptScreen = lazy(() =>
-  import('./components/screens/ReceiptScreen').then((m) => ({ default: m.ReceiptScreen })),
-);
-const AdminConsole = lazy(() =>
-  import('./components/screens/AdminConsole').then((m) => ({ default: m.AdminConsole })),
-);
-const InfoPage = lazy(() =>
-  import('./components/screens/InfoPages').then((m) => ({ default: m.InfoPage })),
-);
+const loadHome = () => import('./components/screens/HomeScreen');
+const HomeScreen = lazy(() => loadHome().then((m) => ({ default: m.HomeScreen })));
+const ServicesScreen = lazy(() => import('./components/screens/ServicesScreen').then((m) => ({ default: m.ServicesScreen })));
+const AccountScreen = lazy(() => import('./components/screens/AccountScreen').then((m) => ({ default: m.AccountScreen })));
+const CardsScreen = lazy(() => import('./components/screens/CardsScreen').then((m) => ({ default: m.CardsScreen })));
+const SendScreen = lazy(() => import('./components/screens/SendScreen').then((m) => ({ default: m.SendScreen })));
+const ReceiveScreen = lazy(() => import('./components/screens/ReceiveScreen').then((m) => ({ default: m.ReceiveScreen })));
+const CashOutScreen = lazy(() => import('./components/screens/CashOutScreen').then((m) => ({ default: m.CashOutScreen })));
+const PayRequestScreen = lazy(() => import('./components/screens/PayRequestScreen').then((m) => ({ default: m.PayRequestScreen })));
+const PaySafelyScreen = lazy(() => import('./components/screens/PaySafelyScreen').then((m) => ({ default: m.PaySafelyScreen })));
+const BillScreen = lazy(() => import('./components/screens/BillScreen').then((m) => ({ default: m.BillScreen })));
+const AgentsScreen = lazy(() => import('./components/screens/AgentsScreen').then((m) => ({ default: m.AgentsScreen })));
+const FundraisersScreen = lazy(() => import('./components/screens/FundraisersScreen').then((m) => ({ default: m.FundraisersScreen })));
+const BusinessScreen = lazy(() => import('./components/screens/BusinessScreen').then((m) => ({ default: m.BusinessScreen })));
+const ActivityScreen = lazy(() => import('./components/screens/ActivityScreen').then((m) => ({ default: m.ActivityScreen })));
+const ReceiptScreen = lazy(() => import('./components/screens/ReceiptScreen').then((m) => ({ default: m.ReceiptScreen })));
+const AddMoneyFlow = lazy(() => import('./components/modals/AddMoneyFlow').then((m) => ({ default: m.AddMoneyFlow })));
+const AdminConsole = lazy(() => import('./components/screens/AdminConsole').then((m) => ({ default: m.AdminConsole })));
+const InfoPage = lazy(() => import('./components/screens/InfoPages').then((m) => ({ default: m.InfoPage })));
 const GatewayCheckoutScreen = lazy(() =>
   import('./components/screens/GatewayCheckoutScreen').then((m) => ({
     default: m.GatewayCheckoutScreen,
@@ -66,13 +67,13 @@ function fundraiserIdInPath(): string | null {
   return match ? match[1].toUpperCase() : null;
 }
 
+const HOME = placeFor('overview');
+
 const ScreenFallback: React.FC = () => (
-  <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8 py-6 space-y-5">
-    <div className="h-44 rounded-3xl bg-surface-muted animate-pulse" />
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-      <div className="lg:col-span-7 h-52 rounded-2xl bg-surface-card border border-border animate-pulse" />
-      <div className="lg:col-span-5 h-52 rounded-2xl bg-surface-card border border-border animate-pulse" />
-    </div>
+  <div className="mx-auto w-full max-w-lg space-y-5 px-5 pt-8" aria-hidden="true">
+    <div className="h-8 w-40 rounded-xl bg-surface-muted motion-safe:animate-pulse" />
+    <div className="h-44 rounded-3xl bg-surface-muted motion-safe:animate-pulse" />
+    <div className="h-52 rounded-3xl bg-surface-muted motion-safe:animate-pulse" />
   </div>
 );
 
@@ -82,7 +83,10 @@ interface ToastState {
 }
 
 export default function App() {
-  const [currentScreen, setCurrentScreen] = useState<ScreenId>('overview');
+  const [link] = useState(() => linkIn(window.location.search));
+  /** Home first, then every screen opened from it. The last one is on the screen. */
+  const [trail, setTrail] = useState<Place[]>(() => (link.place ? [HOME, link.place] : [HOME]));
+  const [addedId, setAddedId] = useState<string | null>(link.added ?? null);
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
   const [rememberedProfile, setRememberedProfile] = useState<RememberedUserProfile | null>(() =>
     loadRememberedProfile(),
@@ -94,18 +98,15 @@ export default function App() {
     loadBackgroundLockSetting(),
   );
   const [isBackgroundHidden, setIsBackgroundHidden] = useState(false);
-  const [selectedTx, setSelectedTx] = useState<LedgerTransaction | null>(null);
-  const [pendingPayCode, setPendingPayCode] = useState<string | null>(null);
   const [publicFundraiserId] = useState<string | null>(() => fundraiserIdInPath());
-  const [pendingFundraiserId, setPendingFundraiserId] = useState<string | null>(null);
-  const [isGatewayMode, setIsGatewayMode] = useState(() => {
-    if (typeof window === 'undefined') return false;
-    return new URLSearchParams(window.location.search).get('mode') === 'gateway';
-  });
+  const [isGatewayMode] = useState(() => new URLSearchParams(window.location.search).get('mode') === 'gateway');
   const [isAdminOpen, setIsAdminOpen] = useState(() => window.location.pathname.replace(/\/+$/, '') === '/admin');
   const [infoPage, setInfoPage] = useState<InfoPageId | null>(() => infoPageFor(window.location.pathname));
+  /** Help, Terms or Privacy was opened from inside the app, so Back returns to it. */
+  const [infoFromApp, setInfoFromApp] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
   const hiddenAtRef = useRef<number | null>(null);
+  const here = trail[trail.length - 1];
 
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     if (typeof window === 'undefined') return 'light';
@@ -131,21 +132,7 @@ export default function App() {
     }
     tellAppTheme(theme);
   }, [theme]);
-
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    setIsGatewayMode(params.get('mode') === 'gateway');
-    const payCode = params.get('pay');
-    if (payCode) {
-      setPendingPayCode(payCode);
-      setCurrentScreen('services');
-    }
-    const fundraiserId = params.get('fundraiser');
-    if (fundraiserId && /^[A-Za-z0-9-]{4,32}$/.test(fundraiserId)) {
-      setPendingFundraiserId(fundraiserId.toUpperCase());
-      setCurrentScreen('services');
-    }
-  }, []);
+  const toggleTheme = () => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
 
   const syncRememberedUser = (snap: WorkspaceSnapshot) => {
     if (!snap.user.hasPin) return;
@@ -166,11 +153,19 @@ export default function App() {
   };
 
   const hasPin = snapshot?.user.hasPin === true;
+  const settingUp = snapshot !== null && (!hasPin || securityOnboardingActive);
+  /** The wallet itself is on the screen, not the sign-in or the PIN. */
+  const isOpen = snapshot !== null && !isLocked && !settingUp;
 
   // The home screen is fetched while the PIN is being typed, so it is there when the PIN is right.
   useEffect(() => {
-    if (isLocked || (!snapshot && rememberedProfile)) void loadOverview().catch(() => {});
+    if (isLocked || (!snapshot && rememberedProfile)) void loadHome().catch(() => {});
   }, [isLocked, snapshot, rememberedProfile]);
+
+  // A link has done its work once the wallet is open: a reload should not open it again.
+  useEffect(() => {
+    if (isOpen && (link.place || link.added)) window.history.replaceState(window.history.state, '', window.location.pathname);
+  }, [isOpen, link]);
 
   // Locks after 5 minutes without a touch, or some time in the background; hides the balance at once.
   useEffect(() => {
@@ -243,10 +238,16 @@ export default function App() {
     }, Math.max(3000, message.length * 100));
   };
 
-  const handleNavigate = (screen: ScreenId) => {
+  const move = (next: (trail: Place[]) => Place[]) => {
     window.scrollTo({ top: 0, behavior: 'instant' });
-    setCurrentScreen(screen);
+    setTrail(next);
   };
+  const openScreen: OpenScreen = (screen, openWith) =>
+    move((prev) => (screen === 'overview' ? [HOME] : [...prev, placeFor(screen, openWith)]));
+  /** From the bar at the bottom: a new start, with only Home before it. */
+  const openTab = (screen: ScreenId) => move(() => (screen === 'overview' ? [HOME] : [HOME, placeFor(screen)]));
+  const stepBack = () => move((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
+  const goHome = () => move(() => [HOME]);
 
   const handleAuthSuccess = (nextSnapshot: WorkspaceSnapshot) => {
     // Full sign-in proves the owner, so old wrong-PIN counts must not lock them out again.
@@ -329,74 +330,70 @@ export default function App() {
     setIsLocked(false);
     setLockNotice(null);
     setSecurityOnboardingActive(false);
-    setSelectedTx(null);
-    handleNavigate('overview');
+    goHome();
   };
 
-  // Help, Terms and Privacy open at their own address, signed in or not, and Back returns to the app.
-  useEffect(() => {
-    const onBack = () => setInfoPage(infoPageFor(window.location.pathname));
-    window.addEventListener('popstate', onBack);
-    return () => window.removeEventListener('popstate', onBack);
-  }, []);
-  const openInfoPage = (page: InfoPageId | null) => {
-    window.history.pushState({}, '', page ? infoPagePath(page) : '/');
+  // Help, Terms and Privacy have their own address, signed in or not.
+  const openInfoPage = (page: InfoPageId) => {
+    const steps = Number((window.history.state as { steps?: number } | null)?.steps ?? 0);
+    if (infoPage) {
+      window.history.replaceState(window.history.state, '', infoPagePath(page));
+    } else {
+      window.history.pushState({ steps: steps + 1 }, '', infoPagePath(page));
+      setInfoFromApp(true);
+    }
+    window.scrollTo({ top: 0, behavior: 'instant' });
     setInfoPage(page);
   };
-
-  // The phone app's Back button: close what is open, then step back to the accounts screen.
-  useEffect(() => {
-    if (!isNativeApp()) return;
-    window.anbarrBack = () => {
-      if (infoPage) {
-        openInfoPage(null);
-        return true;
-      }
-      if (closeTopmost()) return true;
-      if (publicFundraiserId) {
-        window.location.assign('/');
-        return true;
-      }
-      if (snapshot && !isLocked && isAdminOpen) {
-        showAdmin(false);
-        return true;
-      }
-      if (snapshot && !isLocked && currentScreen !== 'overview') {
-        handleNavigate('overview');
-        return true;
-      }
-      return false;
-    };
-    return () => {
-      delete window.anbarrBack;
-    };
-  });
+  const closeInfoPage = () => {
+    if (window.location.pathname !== '/') window.history.replaceState(window.history.state, '', '/');
+    setInfoFromApp(false);
+    setInfoPage(null);
+  };
 
   const showAdmin = (open: boolean) => {
-    window.history.replaceState({}, '', open ? '/admin' : '/');
+    window.history.replaceState(window.history.state, '', open ? '/admin' : '/');
     window.scrollTo({ top: 0, behavior: 'instant' });
     setIsAdminOpen(open);
   };
 
-  const clearFundraiser = () => {
-    setPendingFundraiserId(null);
-    const url = new URL(window.location.href);
-    if (!url.searchParams.has('fundraiser')) return;
-    url.searchParams.delete('fundraiser');
-    window.history.replaceState({}, '', url.toString());
+  /** Closes the last thing that was opened. False when there is nothing left to close. */
+  const goBack = (): boolean => {
+    if (infoPage) {
+      closeInfoPage();
+      return true;
+    }
+    if (closeTopmost()) return true;
+    if (publicFundraiserId) {
+      window.location.assign('/');
+      return true;
+    }
+    if (!isOpen) return false;
+    if (isAdminOpen) {
+      showAdmin(false);
+      return true;
+    }
+    if (trail.length === 1) return false;
+    stepBack();
+    return true;
   };
+  const latestGoBack = useRef(goBack);
+  latestGoBack.current = goBack;
 
-  const clearPayCode = () => {
-    setPendingPayCode(null);
-    const url = new URL(window.location.href);
-    url.searchParams.delete('pay');
-    window.history.replaceState({}, '', url.toString());
-  };
+  useBackSteps((isOpen && !infoPage ? trail.length - 1 : 0) + (infoFromApp ? 1 : 0));
+  // The Back button of the browser, and the one of the phone app.
+  useEffect(() => {
+    if (!isNativeApp()) return onBackButton(() => void latestGoBack.current());
+    window.anbarrBack = () => latestGoBack.current();
+    return () => {
+      delete window.anbarrBack;
+    };
+  }, []);
 
   if (infoPage) {
     return (
       <Suspense fallback={<ScreenFallback />}>
-        <InfoPage page={infoPage} onClose={() => openInfoPage(null)} onOpen={openInfoPage} />
+        <InfoPage page={infoPage} onClose={() => (infoFromApp ? window.history.back() : closeInfoPage())} onOpen={openInfoPage} />
       </Suspense>
     );
   }
@@ -458,9 +455,7 @@ export default function App() {
       <div className="min-h-screen flex flex-col bg-surface text-ink antialiased transition-colors">
         <OfflineIndicator />
         <AuthEntryScreen
-          theme={theme}
-          onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
-          pendingPayCode={pendingPayCode}
+          reason={link.reason}
           onAuthSuccess={handleAuthSuccess}
         />
       </div>
@@ -474,6 +469,19 @@ export default function App() {
       </Suspense>
     );
   }
+
+  const screen: ScreenProps & { key: number } = {
+    key: here.id,
+    snapshot,
+    openWith: here.openWith,
+    onOpen: openScreen,
+    onBack: stepBack,
+    onDone: goHome,
+    onSnapshotUpdate: handleSnapshotUpdate,
+  };
+  const tabs = tabsFor(snapshot);
+  const onTab = tabs.some((tab) => tab.id === here.screen);
+  const tab = trail.findLast((place) => tabs.some((one) => one.id === place.screen))?.screen ?? 'overview';
 
   return (
     <div className="min-h-screen flex flex-col bg-surface text-ink antialiased transition-colors">
@@ -491,87 +499,65 @@ export default function App() {
         </div>
       )}
 
-      <div className="min-h-screen flex flex-col pb-20 md:pb-0">
-        <Navbar
-          currentScreen={currentScreen}
-          isAuthenticated={Boolean(snapshot)}
-          theme={theme}
-          onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
-          onNavigate={handleNavigate}
-          onPrimaryCta={() => handleNavigate('send')}
-          onOpenHelp={() => openInfoPage('help')}
-        />
+      <div className={`min-h-screen flex flex-col ${onTab ? 'pb-20' : 'pb-safe'} md:pb-0`}>
+        <Navbar tabs={tabs} current={tab} onOpen={openTab} />
 
         <main className="flex-1">
-          <ScreenErrorBoundary key={currentScreen}>
-          <Suspense fallback={<ScreenFallback />}>
-            {currentScreen === 'overview' && (
-              <OverviewScreen
-                snapshot={snapshot}
-                theme={theme}
-                backgroundLockOption={backgroundLockOption}
-                isAppSwitcherHidden={isBackgroundHidden}
-                onChangeBackgroundLockOption={handleChangeBackgroundLockOption}
-                onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
-                onAuthSuccess={handleAuthSuccess}
-                onSnapshotUpdate={handleSnapshotUpdate}
-                onLockWallet={handleLockWallet}
-                onLogout={handleLogout}
-                onOpenAdmin={() => showAdmin(true)}
-                onNavigate={handleNavigate}
-                onSelectTransaction={(tx) => setSelectedTx(tx)}
-              />
-            )}
-
-            {currentScreen === 'services' && (
-              <ServicesScreen
-                snapshot={snapshot}
-                pendingPayCode={pendingPayCode}
-                onClearPayCode={clearPayCode}
-                pendingFundraiserId={pendingFundraiserId}
-                onClearFundraiser={clearFundraiser}
-                onAuthSuccess={handleAuthSuccess}
-                onSnapshotUpdate={handleSnapshotUpdate}
-                onNavigate={handleNavigate}
-                onSelectTransaction={(tx) => setSelectedTx(tx)}
-              />
-            )}
-
-            {currentScreen === 'send' && (
-              <SendPaymentScreen
-                snapshot={snapshot}
-                onAuthSuccess={handleAuthSuccess}
-                onSnapshotUpdate={handleSnapshotUpdate}
-                onNavigate={handleNavigate}
-                onSelectTransaction={(tx) => setSelectedTx(tx)}
-              />
-            )}
-
-            {currentScreen === 'cards' && (
-              <CardsScreen
-                snapshot={snapshot}
-                onAuthSuccess={handleAuthSuccess}
-                onSnapshotUpdate={handleSnapshotUpdate}
-                onNavigate={handleNavigate}
-                onSelectTransaction={(tx) => setSelectedTx(tx)}
-              />
-            )}
-
-            {currentScreen === 'receipt' && (
-              <ReceiptScreen
-                transaction={selectedTx}
-                accountName={snapshot.user.name}
-                accountHandle={snapshot.user.handle}
-                onNavigate={handleNavigate}
-              />
-            )}
-          </Suspense>
+          <ScreenErrorBoundary key={here.id}>
+            <Suspense fallback={<ScreenFallback />}>
+              {here.screen === 'overview' && (
+                <HomeScreen
+                  snapshot={snapshot}
+                  covered={isBackgroundHidden}
+                  topUpsOnTheWay={live.topUpsOnTheWay}
+                  onOpen={openScreen}
+                  onSnapshotUpdate={handleSnapshotUpdate}
+                />
+              )}
+              {here.screen === 'services' && <ServicesScreen {...screen} />}
+              {here.screen === 'cards' && <CardsScreen {...screen} />}
+              {here.screen === 'account' && (
+                <AccountScreen
+                  {...screen}
+                  theme={theme}
+                  onToggleTheme={toggleTheme}
+                  lockAfter={backgroundLockOption}
+                  onChangeLockAfter={handleChangeBackgroundLockOption}
+                  onLock={handleLockWallet}
+                  onSignOut={() => void handleLogout()}
+                  onOpenPage={openInfoPage}
+                  onOpenAdmin={() => showAdmin(true)}
+                />
+              )}
+              {here.screen === 'send' && <SendScreen {...screen} />}
+              {here.screen === 'receive' && <ReceiveScreen {...screen} />}
+              {here.screen === 'cash-out' && <CashOutScreen {...screen} />}
+              {here.screen === 'pay-request' && <PayRequestScreen {...screen} />}
+              {here.screen === 'pay-safely' && <PaySafelyScreen {...screen} />}
+              {(here.screen === 'airtime' || here.screen === 'electricity') && <BillScreen {...screen} kind={here.screen} />}
+              {here.screen === 'agents' && <AgentsScreen {...screen} />}
+              {here.screen === 'fundraisers' && <FundraisersScreen {...screen} />}
+              {here.screen === 'business' && <BusinessScreen {...screen} />}
+              {here.screen === 'activity' && <ActivityScreen {...screen} />}
+              {here.screen === 'receipt' && <ReceiptScreen {...screen} />}
+            </Suspense>
           </ScreenErrorBoundary>
         </main>
 
-        <Footer onNavigate={handleNavigate} onOpenInfo={openInfoPage} />
-        <BottomNav currentScreen={currentScreen} onNavigate={handleNavigate} />
+        {onTab && <Footer onOpenInfo={openInfoPage} />}
+        {onTab && <BottomNav tabs={tabs} current={tab} onOpen={openTab} />}
       </div>
+
+      {addedId && (
+        <Suspense fallback={null}>
+          <AddMoneyFlow
+            snapshot={snapshot}
+            movementId={addedId}
+            onClose={() => setAddedId(null)}
+            onUpdated={handleSnapshotUpdate}
+          />
+        </Suspense>
+      )}
 
       <ShopApprovalSheet requests={live.approvals} snapshot={snapshot} onSnapshotUpdate={handleSnapshotUpdate} />
 
@@ -579,7 +565,7 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className="no-print fixed bottom-22 md:bottom-6 left-1/2 -translate-x-1/2 z-50 w-max max-w-[calc(100vw-2rem)] px-5 py-3 rounded-2xl bg-ink text-surface text-sm font-semibold text-center shadow-xl"
+          className={`no-print fixed ${onTab ? 'bottom-22' : 'bottom-6'} md:bottom-6 left-1/2 -translate-x-1/2 z-50 w-max max-w-[calc(100vw-2rem)] px-5 py-3 rounded-2xl bg-ink text-surface text-base font-semibold text-center shadow-xl`}
         >
           {toast.message}
         </div>

@@ -441,3 +441,47 @@ test('opening the app re-sends an unanswered cash-out with the same key, and ask
     await app.stop();
   }
 });
+
+test('send to an Afrimoney number: paid through the rail, named as a payment, and returned if refused', async () => {
+  const app = await start();
+  try {
+    const user = await register(app.baseUrl, 'buyer');
+    await app.memDb.runInTransaction(async () => {
+      await app.memDb.updateUser({ ...(await app.memDb.getUserById(user.userId))!, balance: 100 });
+    });
+    const post = (path: string, body: unknown) => fetch(app.baseUrl + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${user.token}` },
+      body: JSON.stringify(body),
+    });
+    await post('/api/auth/pin', { pin: '482916' });
+    const send = async (amount: number) => {
+      const recipient = '077555444';
+      const sca = (await (await post('/api/auth/sca-authorize', { action: 'transfer', target: recipient, amount, method: 'pin', pin: '482916' })).json()) as { scaToken: string };
+      return post('/api/transfers', { amount, channel: 'africell', recipient, recipientName: 'Mariama', note: 'School fees', scaToken: sca.scaToken });
+    };
+
+    const sent = await send(40);
+    assert.equal(sent.status, 202, await sent.clone().text());
+    const { transaction } = (await sent.json()) as { transaction: Record<string, unknown> };
+    assert.deepEqual(
+      [transaction.type, transaction.status, transaction.channel, transaction.counterpartyName, transaction.note],
+      ['transfer_out', 'pending', 'africell', 'Mariama', 'School fees'],
+    );
+    assert.deepEqual([app.rail.payouts[0].network, app.rail.payouts[0].phoneE164, app.rail.payouts[0].amountMinor], ['africell', '+23277555444', 4000]);
+    assert.equal((await balanceOf(app.memDb, user.userId)).balance, 59.6);
+    await monime(app.baseUrl, 'payout.completed', 'pyt-1', {});
+    const after = (await app.memDb.getUserTransactions(user.userId, { limit: 5, offset: 0 })).transactions;
+    assert.equal(after.find((t) => t.id === transaction.id)!.status, 'completed');
+
+    app.rail.payoutAnswer = 'refused';
+    const refused = await send(20);
+    assert.equal(refused.status, 502);
+    assert.match(((await refused.json()) as { error: string }).error, /back in your wallet/);
+    assert.equal((await balanceOf(app.memDb, user.userId)).balance, 59.6);
+    assert.equal((await send(500)).status, 400);
+    assert.equal(app.rail.payouts.length, 2);
+  } finally {
+    await app.stop();
+  }
+});

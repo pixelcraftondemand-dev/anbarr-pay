@@ -153,7 +153,9 @@ export const SendPaymentScreen: React.FC<SendPaymentScreenProps> = ({
             res.snapshot,
             res.order
               ? `${formatSLE(parsedAmount)} on hold until you confirm delivery`
-              : `Sent ${formatSLE(parsedAmount)}`,
+              : res.transaction.status === 'pending'
+                ? `Sending ${formatSLE(parsedAmount)}`
+                : `Sent ${formatSLE(parsedAmount)}`,
           );
           onSelectTransaction(res.transaction);
           onNavigate('receipt');

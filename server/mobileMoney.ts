@@ -221,6 +221,8 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
 
   async function startWithdrawal(user: StoredUser, input: {
     channel?: unknown; phone: unknown; amount: number; fee: number; idempotencyKey: string;
+    /** Set when it is a payment to someone else (Send) rather than the user's own cash-out. */
+    payment?: { name?: string; note?: string };
   }) {
     const phone = sierraLeonePhone(input.phone);
     const network = networkFor(input.channel, phone);
@@ -255,14 +257,15 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
       const tx: StoredTransaction = {
         id: deps.newId('TXN'),
         userId: fresh.id,
-        type: 'withdrawal',
+        type: input.payment ? 'transfer_out' : 'withdrawal',
         status: 'pending',
         amount: input.amount,
         fee: input.fee,
         direction: 'debit',
         channel: network,
-        counterpartyName: maskPhone(phone),
-        note: `Payout to ${maskPhone(phone)} (${network === 'orange' ? 'Orange Money' : 'Afrimoney'})`,
+        counterpartyName: input.payment?.name || maskPhone(phone),
+        counterpartyHandle: input.payment ? maskPhone(phone) : undefined,
+        note: input.payment?.note || `Payout to ${maskPhone(phone)} (${network === 'orange' ? 'Orange Money' : 'Afrimoney'})`,
         createdAt: now(),
         balanceAfter: fresh.balance,
       };
@@ -311,7 +314,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
         await applyPayoutOutcome(
           () => db.getRailMovement(m.id, { forUpdate: true }),
           'failed',
-          'The mobile-money network did not accept this cash-out. Your money is back in your wallet.',
+          'The mobile-money network did not accept this payment. Your money is back in your wallet.',
         );
         return;
       }

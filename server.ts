@@ -3137,7 +3137,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
     // Without a payout rail nobody would actually be paid, so production refuses, as cash-out does.
-    if (channel !== 'anbarr' && IS_PROD && !process.env.PAYOUT_RAIL_WEBHOOK_URL?.trim()) {
+    const toMobileMoney = mobileMoney.available() && (channel === 'orange' || channel === 'africell');
+    if (channel !== 'anbarr' && !toMobileMoney && IS_PROD && !process.env.PAYOUT_RAIL_WEBHOOK_URL?.trim()) {
       res.status(503).json({
         error: channel === 'orange' || channel === 'africell'
           ? 'Sending to mobile money is not available here yet. Use Cash out to send to this number.'
@@ -3161,6 +3162,32 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const fee = computeTransferFee(channel, amount);
     const totalDebit = fromMinor(toMinor(amount) + toMinor(fee));
     const txId = newId('TXN');
+
+    // The same payout as a cash-out: money leaves the wallet first and returns if the network says no.
+    if (toMobileMoney) {
+      try {
+        const movement = await mobileMoney.startWithdrawal(sender, {
+          channel,
+          phone: recipientInput,
+          amount,
+          fee,
+          idempotencyKey: mobileMoney.idempotencyKeyFrom(req.headers['idempotency-key'] ?? `${sender.id}:${txId}`),
+          payment: { name: recipientNameInput, note },
+        });
+        if (movement.status === 'failed') {
+          res.status(502).json({ error: movement.failureReason || 'The payment did not go through. Your money is back in your wallet.' });
+          return;
+        }
+        const snapshot = await buildSnapshot((await db.getUserById(sender.id))!);
+        res.status(202).json({
+          transaction: snapshot.transactions.find((t) => t.id === movement.transactionId),
+          snapshot,
+        });
+      } catch (err) {
+        sendMobileMoneyError(res, err);
+      }
+      return;
+    }
 
     if (channel !== 'anbarr') {
       try {

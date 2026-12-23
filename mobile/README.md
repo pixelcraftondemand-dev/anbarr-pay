@@ -42,7 +42,8 @@ powershell -ExecutionPolicy Bypass -File mobile\scripts\make-signing-key.ps1
 **Back up that whole folder in two places.** Never put it in the project, an email or a chat.
 Google Play re-signs the app with a second key of its own. After the first upload, copy its
 SHA-256 from Play Console > Test and release > App integrity > App signing, and add it to
-`sha256_cert_fingerprints` in `assetlinks.json`. Without it, fingerprint unlock and links do not
+`sha256_cert_fingerprints` in `assetlinks.json` and to `APP_ORIGINS` in `server.ts` (a test checks
+the two match). Without both, fingerprint unlock and links do not
 work in the version people download from Google Play.
 
 ## Build for iPhone

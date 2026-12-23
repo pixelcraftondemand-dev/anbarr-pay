@@ -191,7 +191,15 @@ function resolveRpContext(req: Request): { rpId: string } {
   return { rpId };
 }
 
-function isAllowedWebAuthnOrigin(origin: string, rpId: string): boolean {
+/**
+ * Inside the Android app the phone names the app's signing key as the origin, not the website.
+ * One entry per certificate in public/.well-known/assetlinks.json, as unpadded base64url SHA-256.
+ */
+const APP_RP_ID = 'anbarrpay.com';
+const APP_ORIGINS = new Set(['android:apk-key-hash:_a-nB3yNNT3d2Ft73rl2rVN5NkBTLXBkSGPJHX8Ry24']);
+
+export function isAllowedWebAuthnOrigin(origin: string, rpId: string): boolean {
+  if (APP_ORIGINS.has(origin)) return rpId === APP_RP_ID;
   try {
     const parsed = new URL(origin);
     if (parsed.hostname.toLowerCase() !== rpId) return false;

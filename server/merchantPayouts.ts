@@ -11,13 +11,16 @@ import {
   type WebhookEventType,
 } from './db.ts';
 import { MobileMoneyError, maskPhone, networkFor, sierraLeonePhone, type MobileMoney } from './mobileMoney.ts';
+import { WalletLinkError, type WalletLinks } from './walletLinks.ts';
 
 /**
  * Merchant payouts: a merchant (ABU Marketplace, for its sellers) pays someone out of its own
  * Anbarr Pay balance, through `POST /api/v1/payouts` with its secret key.
  *
  * To an Anbarr Pay wallet: one ledger transaction moves the money from the merchant to the
- * recipient (both rows locked), free, like any wallet-to-wallet transfer.
+ * recipient (both rows locked), free, like any wallet-to-wallet transfer. The wallet is named by
+ * an approved wallet link (`linkId`, server/walletLinks.ts), which its holder confirmed in the
+ * app, or by an email or @handle. A phone number pays only when exactly one account has it.
  *
  * To an Orange Money or Afrimoney number: the payout rides on the same withdrawal path as a
  * customer's cash-out (server/mobileMoney.ts). The merchant is debited first; if the network
@@ -48,7 +51,7 @@ export interface MerchantPayoutDeps {
   cashOutFee: (amount: number) => number;
   checkOutflowLimits: (user: StoredUser, amount: number) => Promise<{ ok: true } | { ok: false; error: string }>;
   checkBalanceCap: (user: StoredUser, amount: number) => { ok: true } | { ok: false; error: string };
-  findAccountByPhone: (raw: unknown) => Promise<StoredUser | null>;
+  walletLinks: Pick<WalletLinks, 'accountForPayout' | 'soleAccount'>;
   isHeld: (userId: string) => Promise<boolean>;
   recordSecurityEvent: (
     userId: string,
@@ -74,7 +77,7 @@ export class PayoutError extends Error {
 export interface PayoutRequest {
   amount: number;
   destination:
-    | { type: 'anbarr_wallet'; account: string }
+    | { type: 'anbarr_wallet'; linkId?: string; account?: string }
     | { type: 'mobile_money'; phone: string; network?: string };
   feeBearer: MerchantPayoutFeeBearer;
   reference?: string;
@@ -111,9 +114,11 @@ export function parsePayoutRequest(body: unknown): PayoutRequest {
   const type = clean(dest.type, 20);
   let destination: PayoutRequest['destination'];
   if (type === 'anbarr_wallet') {
+    const linkId = clean(dest.linkId, 48).toUpperCase();
     const account = clean(dest.account, 120);
-    if (!account) throw new PayoutError('destination.account (the wallet\'s phone, email or @handle) is required.', 400);
-    destination = { type, account };
+    if (linkId) destination = { type, linkId };
+    else if (account) destination = { type, account };
+    else throw new PayoutError('destination.linkId (an approved wallet link) or destination.account is required.', 400);
   } else if (type === 'mobile_money') {
     const phone = clean(dest.phone, 20);
     if (!phone) throw new PayoutError('destination.phone is required for a mobile-money payout.', 400);
@@ -165,7 +170,7 @@ export function publicPayout(p: StoredMerchantPayout) {
     debit: p.debit,
     currency: 'SLE',
     destination: p.destination === 'anbarr_wallet'
-      ? { type: p.destination, handle: p.recipientHandle ? '@' + p.recipientHandle : null }
+      ? { type: p.destination, handle: p.recipientHandle ? '@' + p.recipientHandle : null, linkId: p.walletLinkId ?? null }
       : { type: p.destination, network: p.network ?? null, phone: p.phone ? maskPhone(p.phone) : null },
     reference: p.reference ?? null,
     description: p.description ?? null,
@@ -242,7 +247,9 @@ export function createMerchantPayouts(deps: MerchantPayoutDeps) {
     const sameType = existing.destination === request.destination.type;
     const sameBearer = existing.feeBearer === request.feeBearer;
     const requested = existing.feeBearer === 'recipient' ? existing.debit : existing.amount;
-    if (!sameType || !sameBearer || toMinor(requested) !== toMinor(request.amount)) {
+    const linkId = request.destination.type === 'anbarr_wallet' ? request.destination.linkId : undefined;
+    const sameLink = !linkId || existing.walletLinkId === linkId;
+    if (!sameType || !sameBearer || !sameLink || toMinor(requested) !== toMinor(request.amount)) {
       throw new PayoutError('This Idempotency-Key was already used for a different payout.', 409);
     }
   }
@@ -262,12 +269,24 @@ export function createMerchantPayouts(deps: MerchantPayoutDeps) {
   // ---------------- to an Anbarr Pay wallet ----------------
 
   async function payWallet(merchant: StoredUser, request: PayoutRequest & { destination: { type: 'anbarr_wallet' } }, key: string) {
-    const account = request.destination.account;
-    const found = /^[+\d][\d\s().-]{6,}$/.test(account)
-      ? await deps.findAccountByPhone(account)
-      : await db.getUserByEmailOrHandle(account);
-    if (!found || isClosedAccount(found)) {
-      throw new PayoutError('No Anbarr Pay wallet matches that phone, email or handle.', 404);
+    const { linkId, account } = request.destination;
+    let found: StoredUser | null;
+    if (linkId) {
+      try {
+        found = (await deps.walletLinks.accountForPayout(merchant, linkId)).account;
+      } catch (err) {
+        if (err instanceof WalletLinkError) throw new PayoutError(err.message, err.status);
+        throw err;
+      }
+    } else {
+      // Several accounts can share a phone number; then nobody is paid.
+      found = await deps.walletLinks.soleAccount(account!);
+      if (!found || isClosedAccount(found)) {
+        throw new PayoutError(
+          'No single Anbarr Pay wallet matches that phone, email or handle. Pay through an approved wallet link (destination.linkId).',
+          404,
+        );
+      }
     }
     if (found.id === merchant.id) throw new PayoutError('A merchant cannot pay out to its own wallet.', 400);
     if (await deps.isHeld(found.id)) throw new PayoutError('That wallet cannot receive payouts right now.', 409);
@@ -290,6 +309,7 @@ export function createMerchantPayouts(deps: MerchantPayoutDeps) {
           destination: 'anbarr_wallet',
           recipientUserId: receiver.id,
           recipientHandle: receiver.handle,
+          walletLinkId: linkId,
           amount,
           fee,
           feeBearer: request.feeBearer,

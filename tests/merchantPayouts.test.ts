@@ -320,3 +320,122 @@ test('quote shows the fee before paying', async () => {
     await app.stop();
   }
 });
+
+// ---------------- wallet links ----------------
+
+const PIN = '482916';
+
+test('wallet link: the seller approves in the app with their PIN, then payouts go to that account only', async () => {
+  const app = await start(ALLOW);
+  try {
+    assert.equal((await app.call('POST', '/api/auth/pin', app.seller.token, { pin: PIN })).status, 200);
+
+    const asked = await app.call('POST', '/api/v1/wallet-links', SECRET, { account: '077 700002', reference: 'abu-seller-9' });
+    assert.equal(asked.status, 201, JSON.stringify(asked.body));
+    const link = asked.body.walletLink;
+    assert.equal(link.status, 'pending');
+    assert.equal(link.account, null);
+    assert.equal(link.reference, 'abu-seller-9');
+
+    // A number with no account gets the same answer, so the endpoint cannot check numbers.
+    const unknown = await app.call('POST', '/api/v1/wallet-links', SECRET, { account: '079 999999' });
+    assert.equal(unknown.status, 201);
+    assert.deepEqual(Object.keys(unknown.body.walletLink).sort(), Object.keys(link).sort());
+    assert.equal(unknown.body.walletLink.status, 'pending');
+
+    // The request shows in the seller's app, and nowhere else.
+    const inbox = await app.call('GET', '/api/wallet-links', app.seller.token);
+    assert.equal(inbox.body.requests.length, 1);
+    assert.equal(inbox.body.requests[0].id, link.id);
+    assert.equal(inbox.body.requests[0].merchantName, `User ${app.abu.handle}`);
+    assert.equal((await app.call('GET', '/api/wallet-links', app.otherShop.token)).body.requests.length, 0);
+
+    // Not approved yet: nothing is paid.
+    const early = await app.pay({ amount: 50, destination: { type: 'anbarr_wallet', linkId: link.id } });
+    assert.equal(early.status, 409);
+    assert.equal(await app.balance(app.seller.userId), 0);
+
+    // Someone else cannot answer it, and a wrong PIN does not approve it.
+    assert.equal((await app.call('POST', `/api/wallet-links/${link.id}/approve`, app.otherShop.token, { pin: PIN })).status, 400);
+    assert.notEqual((await app.call('POST', `/api/wallet-links/${link.id}/approve`, app.seller.token, { pin: '135790' })).status, 200);
+    assert.equal((await app.call('GET', `/api/v1/wallet-links/${link.id}`, SECRET)).body.walletLink.status, 'pending');
+
+    const ok = await app.call('POST', `/api/wallet-links/${link.id}/approve`, app.seller.token, { pin: PIN });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal((await app.call('POST', `/api/wallet-links/${link.id}/approve`, app.seller.token, { pin: PIN })).status, 409);
+
+    const seen = await app.call('GET', `/api/v1/wallet-links/${link.id}`, SECRET);
+    assert.equal(seen.body.walletLink.status, 'approved');
+    assert.equal(seen.body.walletLink.account.handle, '@' + app.seller.handle);
+    // Another merchant cannot see or use it.
+    assert.equal((await app.call('GET', `/api/v1/wallet-links/${link.id}`, OTHER_SECRET)).status, 404);
+
+    const paid = await app.pay({ amount: 120, destination: { type: 'anbarr_wallet', linkId: link.id }, reference: 'abu-wd-link-1' }, 'link-key-1');
+    assert.equal(paid.status, 201, JSON.stringify(paid.body));
+    assert.equal(paid.body.payout.destination.linkId, link.id);
+    assert.equal(paid.body.payout.destination.handle, '@' + app.seller.handle);
+    assert.equal(await app.balance(app.seller.userId), 120);
+    assert.equal(await app.balance(app.abu.userId), 880);
+
+    // The same key through another link is a different payout.
+    const replay = await app.pay({ amount: 120, destination: { type: 'anbarr_wallet', linkId: 'WL-OTHER' }, reference: 'abu-wd-link-1' }, 'link-key-1');
+    assert.equal(replay.status, 409);
+
+    // Once the shop revokes the link, it pays nobody.
+    assert.equal((await app.call('DELETE', `/api/v1/wallet-links/${link.id}`, SECRET)).body.walletLink.status, 'revoked');
+    const after = await app.pay({ amount: 10, destination: { type: 'anbarr_wallet', linkId: link.id } });
+    assert.equal(after.status, 409);
+    assert.equal(await app.balance(app.seller.userId), 120);
+  } finally {
+    await app.stop();
+  }
+});
+
+test('wallet link: a declined, foreign or unknown link pays nobody, and only payout merchants may ask', async () => {
+  const app = await start(ALLOW);
+  try {
+    const asked = await app.call('POST', '/api/v1/wallet-links', SECRET, { account: '@' + app.seller.handle });
+    const id = asked.body.walletLink.id;
+    assert.equal((await app.call('POST', `/api/wallet-links/${id}/decline`, app.seller.token)).status, 200);
+    assert.equal((await app.call('GET', `/api/v1/wallet-links/${id}`, SECRET)).body.walletLink.status, 'declined');
+    assert.equal((await app.pay({ amount: 10, destination: { type: 'anbarr_wallet', linkId: id } })).status, 409);
+    assert.equal((await app.pay({ amount: 10, destination: { type: 'anbarr_wallet', linkId: 'WL-NOPE' } })).status, 404);
+    assert.equal(await app.balance(app.seller.userId), 0);
+
+    // The other shop is not turned on for payouts, so it cannot send requests to people's apps.
+    const refused = await app.call('POST', '/api/v1/wallet-links', OTHER_SECRET, { account: '077 700002' });
+    assert.equal(refused.status, 403);
+    assert.equal((await app.call('GET', '/api/wallet-links', app.seller.token)).body.requests.length, 0);
+  } finally {
+    await app.stop();
+  }
+});
+
+test('a phone number two accounts share pays nobody and asks nobody', async () => {
+  const app = await start(ALLOW);
+  try {
+    // A second account holds the same number, stored in another spelling.
+    await app.memDb.runInTransaction(async () => {
+      const other = (await app.memDb.getUserById(app.otherShop.userId))!;
+      await app.memDb.updateUser({ ...other, phone: '077700002' });
+    });
+
+    const byPhone = await app.pay({ amount: 50, destination: { type: 'anbarr_wallet', account: '+23277700002' } });
+    assert.equal(byPhone.status, 404, JSON.stringify(byPhone.body));
+    assert.match(byPhone.body.error, /linkId/);
+    assert.equal(await app.balance(app.seller.userId), 0);
+    assert.equal(await app.balance(app.otherShop.userId), 1000);
+
+    const asked = await app.call('POST', '/api/v1/wallet-links', SECRET, { account: '077 700002' });
+    assert.equal(asked.status, 201);
+    assert.equal((await app.call('GET', '/api/wallet-links', app.seller.token)).body.requests.length, 0);
+    assert.equal((await app.call('GET', '/api/wallet-links', app.otherShop.token)).body.requests.length, 0);
+
+    // An @handle still names exactly one account.
+    const byHandle = await app.pay({ amount: 50, destination: { type: 'anbarr_wallet', account: '@' + app.seller.handle } });
+    assert.equal(byHandle.status, 201, JSON.stringify(byHandle.body));
+    assert.equal(await app.balance(app.seller.userId), 50);
+  } finally {
+    await app.stop();
+  }
+});

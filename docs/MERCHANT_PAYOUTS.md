@@ -22,9 +22,45 @@ The merchant's KYC tier limits still apply on top of these. A merchant on the st
 send at most SLE 2,500 per payout and SLE 5,000 per day, so a marketplace account should be
 verified.
 
-The `merchant_payouts` table is created when the app starts (`server/migrations.ts`), the same way
-as the other mobile money tables. `supabase/migrations/20261225000000_merchant_payouts.sql` holds
-the same SQL for anyone who prefers to run it by hand.
+The `merchant_payouts` and `merchant_wallet_links` tables are created when the app starts
+(`server/migrations.ts`), the same way as the other mobile money tables.
+`supabase/migrations/20261225000000_merchant_payouts.sql` holds the same SQL for anyone who
+prefers to run it by hand.
+
+## Link a wallet first
+
+Before paying someone's Anbarr Pay wallet, ask them to confirm which account is theirs. A phone
+number alone is not enough: numbers get passed on, and more than one account can hold the same
+number in different spellings.
+
+`POST /api/v1/wallet-links` with `{ "account": "077 123456", "reference": "abu-seller-42" }`. The
+account can be a phone number, email or `@handle`. If exactly one open account matches, the request
+appears in that account's Anbarr Pay app, where its holder approves it with their PIN or declines
+it. The answer is always 201 with a pending link, whether one account matched, several did or none
+did, so the endpoint cannot be used to find out who has an account. When several accounts share a
+phone number, nobody is asked and the link expires.
+
+```json
+{
+  "walletLink": {
+    "id": "WL-...",
+    "object": "wallet_link",
+    "status": "pending",
+    "reference": "abu-seller-42",
+    "account": null,
+    "createdAt": "...",
+    "expiresAt": "...",
+    "decidedAt": null
+  }
+}
+```
+
+A request stays open for 30 minutes. Poll `GET /api/v1/wallet-links/:id` until `status` is
+`approved`, `declined` or `expired`. Once approved, `account` shows the wallet's `@handle` and name,
+so the shop can show the seller which wallet it will pay. Keep the link id with the seller's
+record and pay through it. `DELETE /api/v1/wallet-links/:id` revokes a link, after which it pays
+nobody. Only merchants turned on for payouts can ask for links, and a link is visible and usable
+only by the merchant that asked for it.
 
 ## Create a payout
 
@@ -43,8 +79,13 @@ same payout (HTTP 200) and moves no money. Reusing the key for a different payou
 }
 ```
 
-For a wallet, use `{ "type": "anbarr_wallet", "account": "+23277123456" }`. The account can be the
-wallet's phone number, email or `@handle`.
+For a wallet, use `{ "type": "anbarr_wallet", "linkId": "WL-..." }` with an approved wallet link.
+The payout goes to the account that approved the link and to no other. A link that is pending,
+declined, expired or revoked pays nothing (409).
+
+`{ "type": "anbarr_wallet", "account": "@handle" }` also works with an email or `@handle`. A phone
+number works there only when exactly one account has it; otherwise the payout is refused with 404
+and nobody is paid. Use a link for anyone you pay more than once.
 
 `reference` is optional but recommended. While a payout with that reference is pending, processing
 or completed, another payout with the same reference is refused with 409, even under a new key.
@@ -101,5 +142,6 @@ the API key's own webhook URL receives them too, so a shop does not need to chan
 | 400 | Bad body, unsupported number, amount over the per-payout limit, paying yourself |
 | 402 | Merchant balance too low |
 | 403 | Payouts not turned on, over the daily limit, over a KYC limit, or mobile money not open to this merchant |
-| 404 | No wallet matches the account, or the payout is not yours |
-| 409 | Key reused for a different payout, reference already paid, or the recipient's wallet cannot take the amount |
+| 404 | No single wallet matches the account, the wallet link or payout is not yours |
+| 409 | Key reused for a different payout, reference already paid, the wallet link is not approved, or the recipient's wallet cannot take the amount |
+| 410 | The linked account was closed |

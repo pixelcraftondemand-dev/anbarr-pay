@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { MonimeRail, monimeConfigFromEnv, verifyMonimeSignature, type MobileMoneyRail } from './server/monime.ts';
 import { accountPhone, createMobileMoney, MobileMoneyError, publicMovement } from './server/mobileMoney.ts';
 import { createMerchantPayouts, PayoutError, publicPayout, type MerchantPayouts } from './server/merchantPayouts.ts';
+import { createWalletLinks, WalletLinkError } from './server/walletLinks.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,6 +11,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import {
   AnbarrDatabase,
   fromMinor,
+  isClosedAccount,
   toMinor,
   type StoredCard,
   type StoredCheckoutSession,
@@ -2751,6 +2753,27 @@ export async function createServerApp(options: AppServerOptions = {}) {
     onWithdrawalSettled: (m) => merchantPayouts.onWithdrawalSettled(m),
   });
 
+  /** Every account on this phone number, in each spelling it may be stored in (at most a few). */
+  const findAccountsByPhone = async (raw: unknown): Promise<StoredUser[]> => {
+    const e164 = accountPhone(raw);
+    if (!e164) return [];
+    const spellings = e164.startsWith('+232') ? [e164, '0' + e164.slice(4), e164.slice(4)] : [e164];
+    const found = new Map<string, StoredUser>();
+    for (const spelling of spellings) {
+      for (const u of await db.getUsersByPhone(spelling)) found.set(u.id, u);
+    }
+    return Array.from(found.values());
+  };
+
+  // Wallet links (/api/v1/wallet-links): the account holder confirms in the app which account a
+  // merchant may pay, so payouts never go to whoever happens to have a phone number first.
+  const walletLinks = createWalletLinks({
+    db,
+    newId,
+    findAccountsByPhone,
+    isPhone: (raw) => /^[+\d][\d\s().-]{6,}$/.test(raw),
+  });
+
   // Merchant payouts (/api/v1/payouts): a merchant such as ABU pays its sellers from its balance.
   const merchantPayouts: MerchantPayouts = createMerchantPayouts({
     db,
@@ -2759,7 +2782,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     cashOutFee: (amount) => computeTransferFee('orange', amount),
     checkOutflowLimits,
     checkBalanceCap,
-    findAccountByPhone: (raw) => findAccountByPhone(raw),
+    walletLinks,
     isHeld: async (userId) => {
       try {
         await assertNotHeld(userId);
@@ -4767,6 +4790,52 @@ export async function createServerApp(options: AppServerOptions = {}) {
     res.json({ payout: publicPayout(payout) });
   }));
 
+  // ---------------- wallet links ----------------
+
+  function sendWalletLinkError(res: Response, err: unknown) {
+    if (err instanceof WalletLinkError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    throw err;
+  }
+
+  // Asks the account with this phone, email or @handle to approve, in their app, that this merchant
+  // may pay it. The answer is the same whether or not an account matched. Only merchants enabled
+  // for payouts may ask, so nobody else can send requests to people's apps.
+  app.post('/api/v1/wallet-links', requireSecretApiKey, asyncHandler(async (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    if (!merchantPayouts.isAllowed(merchant)) {
+      res.status(403).json({ error: 'Payouts are not enabled for this merchant account. Contact Anbarr Pay to turn them on.' });
+      return;
+    }
+    try {
+      res.status(201).json({ walletLink: await walletLinks.requestLink(merchant, req.body) });
+    } catch (err) {
+      sendWalletLinkError(res, err);
+    }
+  }));
+
+  app.get('/api/v1/wallet-links/:linkId', requireSecretApiKey, asyncHandler(async (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    const link = await walletLinks.getLink(merchant, sanitizeText(req.params.linkId, 48).toUpperCase());
+    if (!link) {
+      res.status(404).json({ error: 'Wallet link not found.' });
+      return;
+    }
+    res.json({ walletLink: link });
+  }));
+
+  app.delete('/api/v1/wallet-links/:linkId', requireSecretApiKey, asyncHandler(async (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    const link = await walletLinks.revokeLink(merchant, sanitizeText(req.params.linkId, 48).toUpperCase());
+    if (!link) {
+      res.status(404).json({ error: 'Wallet link not found.' });
+      return;
+    }
+    res.json({ walletLink: link });
+  }));
+
   app.get('/api/v1/webhooks/deliveries', requireSecretApiKey, asyncHandler(async (req, res) => {
     const merchant = res.locals.merchantUser as StoredUser;
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
@@ -5104,15 +5173,10 @@ export async function createServerApp(options: AppServerOptions = {}) {
   // Anbarr Pay app, where they approve it with their PIN (the same /authorize and /pay as above).
   const APPROVAL_REQUESTS_PER_SESSION = 3;
 
+  // A number that more than one account uses names nobody: the request goes to no app.
   const findAccountByPhone = async (raw: unknown): Promise<StoredUser | null> => {
-    const e164 = accountPhone(raw);
-    if (!e164) return null;
-    const spellings = e164.startsWith('+232') ? [e164, '0' + e164.slice(4), e164.slice(4)] : [e164];
-    for (const spelling of spellings) {
-      const found = await db.getUserByPhone(spelling);
-      if (found) return found;
-    }
-    return null;
+    const open = (await findAccountsByPhone(raw)).filter((u) => !isClosedAccount(u));
+    return open.length === 1 ? open[0] : null;
   };
 
   /** Shows an open checkout in the app of the account with this phone number. */
@@ -5166,6 +5230,45 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const nowIso = new Date().toISOString();
     const open = await db.listApprovalRequests(user.id, nowIso);
     res.json({ requests: open.map(toShopApproval) });
+  }));
+
+  // A shop asked to link this account for payouts; the holder answers in the app.
+  app.get('/api/wallet-links', requireAuth, asyncHandler(async (_req, res) => {
+    const user = res.locals.user as StoredUser;
+    res.json({ requests: await walletLinks.listRequests(user) });
+  }));
+
+  app.post('/api/wallet-links/:linkId/approve', pinVerifyLimiter, requireAuth, asyncHandler(async (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+    if (!isValidPin(pin)) {
+      res.status(400).json({ error: 'Enter your PIN to approve.' });
+      return;
+    }
+    const check = await verifyUserPinWithLockout(user, pin);
+    if (check.ok === false) {
+      res.status(check.status).json({ error: check.error });
+      return;
+    }
+    try {
+      const link = await walletLinks.decide(user, sanitizeText(req.params.linkId, 48).toUpperCase(), true);
+      const merchant = await db.getUserById(link.merchantId);
+      await recordSecurityEvent(user.id, 'merchant_payout', 'pin', 'success',
+        `Linked this account to ${merchant?.name ?? 'a shop'} for payouts (${link.id})`);
+      res.json({ approved: true });
+    } catch (err) {
+      sendWalletLinkError(res, err);
+    }
+  }));
+
+  app.post('/api/wallet-links/:linkId/decline', requireAuth, asyncHandler(async (req, res) => {
+    const user = res.locals.user as StoredUser;
+    try {
+      await walletLinks.decide(user, sanitizeText(req.params.linkId, 48).toUpperCase(), false);
+      res.json({ declined: true });
+    } catch (err) {
+      sendWalletLinkError(res, err);
+    }
   }));
 
   app.post('/api/shop-approvals/:sessionId/decline', requireAuth, asyncHandler(async (req, res) => {

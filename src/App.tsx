@@ -6,6 +6,7 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { ScreenErrorBoundary } from './components/ScreenErrorBoundary';
 import { LockScreen } from './components/lock/LockScreen';
 import { ShopApprovalSheet } from './components/ShopApprovalSheet';
+import { WalletLinkSheet } from './components/WalletLinkSheet';
 import { AuthEntryScreen } from './components/screens/AuthEntryScreen';
 import {
   APP_LOCK_CONFIG,
@@ -533,6 +534,7 @@ export default function App() {
       </div>
 
       <ShopApprovalSheet snapshot={snapshot} onSnapshotUpdate={handleSnapshotUpdate} />
+      <WalletLinkSheet onDone={showToast} />
 
       {toast && (
         <div

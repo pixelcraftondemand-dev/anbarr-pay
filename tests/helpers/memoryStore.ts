@@ -21,6 +21,7 @@ import type {
   StoredSecurityEvent,
   StoredTransaction,
   StoredUser,
+  StoredWalletLink,
   StoredWebhookDelivery,
   StoredWebhookEndpoint,
   WebAuthnChallengeRecord,
@@ -88,6 +89,7 @@ export class MemoryAnbarrDatabase {
   private railMovements = new Map<string, StoredRailMovement>();
   private railEvents = new Set<string>();
   private merchantPayouts = new Map<string, StoredMerchantPayout>();
+  private walletLinks = new Map<string, StoredWalletLink>();
   private fundraisers = new Map<string, StoredFundraiser>();
   private fundraiserDonations = new Map<string, StoredFundraiserDonation>();
   private fundraiserUpdates: StoredFundraiserUpdate[] = [];
@@ -114,6 +116,7 @@ export class MemoryAnbarrDatabase {
       checkoutSessions: clone(Array.from(this.checkoutSessions.entries())),
       railMovements: clone(Array.from(this.railMovements.entries())),
       merchantPayouts: clone(Array.from(this.merchantPayouts.entries())),
+      walletLinks: clone(Array.from(this.walletLinks.entries())),
       fundraisers: clone(Array.from(this.fundraisers.entries())),
       fundraiserDonations: clone(Array.from(this.fundraiserDonations.entries())),
       scaAuths: clone(Array.from(this.scaAuths.entries())),
@@ -133,6 +136,7 @@ export class MemoryAnbarrDatabase {
     this.checkoutSessions = new Map(snap.checkoutSessions);
     this.railMovements = new Map(snap.railMovements);
     this.merchantPayouts = new Map(snap.merchantPayouts);
+    this.walletLinks = new Map(snap.walletLinks);
     this.fundraisers = new Map(snap.fundraisers);
     this.fundraiserDonations = new Map(snap.fundraiserDonations);
     this.scaAuths = new Map(snap.scaAuths);
@@ -226,6 +230,30 @@ export class MemoryAnbarrDatabase {
 
   public async releaseRailWebhookEvent(provider: string, eventId: string): Promise<void> {
     this.railEvents.delete(`${provider}:${eventId}`);
+  }
+
+  // ---------------- merchant wallet links ----------------
+
+  public async insertWalletLink(l: StoredWalletLink): Promise<void> {
+    this.walletLinks.set(l.id, clone(l));
+  }
+
+  public async updateWalletLink(l: StoredWalletLink): Promise<void> {
+    const existing = this.walletLinks.get(l.id);
+    if (existing) this.walletLinks.set(l.id, clone({ ...existing, userId: l.userId, status: l.status, decidedAt: l.decidedAt }));
+  }
+
+  public async getWalletLink(id: string): Promise<StoredWalletLink | null> {
+    const l = this.walletLinks.get(id);
+    return l ? clone(l) : null;
+  }
+
+  public async listWalletLinkRequests(userId: string, nowIso: string): Promise<StoredWalletLink[]> {
+    return Array.from(this.walletLinks.values())
+      .filter((l) => l.candidateUserId === userId && l.status === 'pending' && l.expiresAt > nowIso)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, 5)
+      .map((l) => clone(l));
   }
 
   // ---------------- merchant payouts ----------------
@@ -442,6 +470,15 @@ export class MemoryAnbarrDatabase {
       if (u.email === clean) return clone(u);
     }
     return null;
+  }
+
+  public async getUsersByPhone(phone: string, limit = 3): Promise<StoredUser[]> {
+    const digits = phone.replace(/\D/g, '');
+    if (digits.length < 7) return [];
+    return Array.from(this.users.values())
+      .filter((u) => u.phone.replace(/\D/g, '') === digits)
+      .slice(0, limit)
+      .map((u) => clone(u));
   }
 
   public async getUserByPhone(phone: string): Promise<StoredUser | null> {

@@ -25,6 +25,7 @@ import {
   listings,
   merchantKeys,
   merchantPayouts,
+  merchantWalletLinks,
   meters,
   orders,
   paymentRequests,
@@ -396,6 +397,8 @@ export interface StoredMerchantPayout {
   destination: MerchantPayoutDestination;
   recipientUserId?: string;
   recipientHandle?: string;
+  /** The approved wallet link the payout went through, when it went through one. */
+  walletLinkId?: string;
   network?: string;
   phone?: string;
   /** What the recipient receives. */
@@ -415,6 +418,24 @@ export interface StoredMerchantPayout {
   createdAt: string;
   updatedAt: string;
   completedAt?: string;
+}
+
+export type WalletLinkStatus = 'pending' | 'approved' | 'declined' | 'revoked';
+
+/**
+ * A merchant's link to one Anbarr Pay account (server/walletLinks.ts). `candidateUserId` is who
+ * was asked to approve; `userId` is set only once that person approved it in the app.
+ */
+export interface StoredWalletLink {
+  id: string;
+  merchantId: string;
+  candidateUserId?: string;
+  userId?: string;
+  reference?: string;
+  status: WalletLinkStatus;
+  createdAt: string;
+  expiresAt: string;
+  decidedAt?: string;
 }
 
 export type FundraiserStatus = 'active' | 'paused' | 'completed' | 'taken_down';
@@ -733,6 +754,82 @@ export class AnbarrDatabase {
     }
   }
 
+  // ---------------- merchant wallet links ----------------
+
+  private mapWalletLinkRow(row: typeof merchantWalletLinks.$inferSelect): StoredWalletLink {
+    return {
+      id: row.id,
+      merchantId: row.merchantId,
+      candidateUserId: row.candidateUserId ?? undefined,
+      userId: row.userId ?? undefined,
+      reference: row.reference ?? undefined,
+      status: row.status as WalletLinkStatus,
+      createdAt: row.createdAt,
+      expiresAt: row.expiresAt,
+      decidedAt: row.decidedAt ?? undefined,
+    };
+  }
+
+  public async insertWalletLink(l: StoredWalletLink): Promise<void> {
+    try {
+      await this.conn.insert(merchantWalletLinks).values({
+        id: l.id,
+        merchantId: l.merchantId,
+        candidateUserId: l.candidateUserId ?? null,
+        userId: l.userId ?? null,
+        reference: l.reference ?? null,
+        status: l.status,
+        createdAt: l.createdAt,
+        expiresAt: l.expiresAt,
+        decidedAt: l.decidedAt ?? null,
+      });
+    } catch (err) {
+      this.wrapDbError('insertWalletLink', err);
+    }
+  }
+
+  public async updateWalletLink(l: StoredWalletLink): Promise<void> {
+    try {
+      await this.conn
+        .update(merchantWalletLinks)
+        .set({ userId: l.userId ?? null, status: l.status, decidedAt: l.decidedAt ?? null })
+        .where(eq(merchantWalletLinks.id, l.id));
+    } catch (err) {
+      this.wrapDbError('updateWalletLink', err);
+    }
+  }
+
+  public async getWalletLink(id: string, opts: { forUpdate?: boolean } = {}): Promise<StoredWalletLink | null> {
+    try {
+      const base = this.conn.select().from(merchantWalletLinks).where(eq(merchantWalletLinks.id, id));
+      const rows = opts.forUpdate && this.txStorage.getStore() ? await base.for('update') : await base;
+      return rows[0] ? this.mapWalletLinkRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getWalletLink', err);
+    }
+  }
+
+  /** Links waiting for this person's answer in the app, newest first. */
+  public async listWalletLinkRequests(userId: string, nowIso: string): Promise<StoredWalletLink[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(merchantWalletLinks)
+        .where(
+          and(
+            eq(merchantWalletLinks.candidateUserId, userId),
+            eq(merchantWalletLinks.status, 'pending'),
+            gt(merchantWalletLinks.expiresAt, nowIso),
+          ),
+        )
+        .orderBy(desc(merchantWalletLinks.createdAt))
+        .limit(5);
+      return rows.map((r) => this.mapWalletLinkRow(r));
+    } catch (err) {
+      this.wrapDbError('listWalletLinkRequests', err);
+    }
+  }
+
   // ---------------- merchant payouts ----------------
 
   private mapMerchantPayoutRow(row: typeof merchantPayouts.$inferSelect): StoredMerchantPayout {
@@ -748,6 +845,7 @@ export class AnbarrDatabase {
       destination: row.destination as MerchantPayoutDestination,
       recipientUserId: row.recipientUserId ?? undefined,
       recipientHandle: row.recipientHandle ?? undefined,
+      walletLinkId: row.walletLinkId ?? undefined,
       network: row.network ?? undefined,
       phone: row.phone ?? undefined,
       amount: fromMinor(Number(row.amountMinor)),
@@ -779,6 +877,7 @@ export class AnbarrDatabase {
           destination: p.destination,
           recipientUserId: p.recipientUserId ?? null,
           recipientHandle: p.recipientHandle ?? null,
+          walletLinkId: p.walletLinkId ?? null,
           network: p.network ?? null,
           phone: p.phone ?? null,
           amountMinor: toMinor(p.amount),
@@ -1323,6 +1422,22 @@ export class AnbarrDatabase {
       return this.mapUserRow(rows[0]);
     } catch (err) {
       this.wrapDbError('getUserByEmailExact', err);
+    }
+  }
+
+  /** Every account whose phone has these digits (at most {@code limit}), to tell one match from several. */
+  public async getUsersByPhone(phone: string, limit = 3): Promise<StoredUser[]> {
+    try {
+      const digits = phone.replace(/\D/g, '');
+      if (digits.length < 7) return [];
+      const rows = await this.conn
+        .select()
+        .from(users)
+        .where(sql`regexp_replace(${users.phone}, '[^0-9]', '', 'g') = ${digits}`)
+        .limit(limit);
+      return rows.map((r) => this.mapUserRow(r)).filter((u): u is StoredUser => Boolean(u));
+    } catch (err) {
+      this.wrapDbError('getUsersByPhone', err);
     }
   }
 

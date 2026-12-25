@@ -34,6 +34,7 @@ import { payOutRefundHolds, refundHoldSummary } from './server/refundHold.ts';
 import { REFUND_HOLD_DAYS } from './src/lib/refundHold.ts';
 import { createFundraiserRouter, fundraiserAdmin, fundraiserIdFrom } from './server/fundraisers.ts';
 import { loadIndexTemplate, renderFundraiserHtml } from './server/fundraiserShare.ts';
+import { createEmbeddedCheckout, embedAncestors, embedFrameHeaders, EmbedError } from './server/embeddedCheckout.ts';
 import { decideIdCheck, getIdCheck, readIdCheckDetails, saveIdCheck, toSubmissionSummary } from './server/idChecks.ts';
 import { createGuard, looksHostile, type Observed, type Queryable } from './server/guard.ts';
 import { deleteAccount, findDeletionBlockers } from './server/accountDeletion.ts';
@@ -566,6 +567,26 @@ export async function createServerApp(options: AppServerOptions = {}) {
     max: 10,
     bucket: 'auth:otp-verify',
     message: 'Too many verification code attempts. Please wait before trying again.',
+  });
+  // Embedded checkout (server/embeddedCheckout.ts). These are per server instance; the hard caps
+  // on codes per checkout and per phone or email live in the database.
+  const embedIdentifyLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    bucket: 'embed:identify',
+    message: 'Too many code requests from this device. Wait a few minutes and try again.',
+  });
+  const embedVerifyLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 20,
+    bucket: 'embed:verify',
+    message: 'Too many tries from this device. Wait a few minutes and try again.',
+  });
+  const embedPayLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 20,
+    bucket: 'embed:pay',
+    message: 'Too many tries from this device. Wait a few minutes and try again.',
   });
   const publicLookupLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
@@ -4549,6 +4570,23 @@ export async function createServerApp(options: AppServerOptions = {}) {
         : 15;
     // DealGuard: hold the whole payment until the merchant releases it.
     const escrow = req.body?.escrow === true;
+    // The shop's own page that will show the checkout in a frame (embedded checkout). It must be
+    // listed exactly on this key's allowed origins; "*" on the key is not enough.
+    const rawEmbedOrigin = sanitizeText(req.body?.embedOrigin, 200);
+    let embedOrigin: string | undefined;
+    if (rawEmbedOrigin) {
+      try {
+        embedOrigin = new URL(rawEmbedOrigin).origin;
+      } catch {
+        embedOrigin = undefined;
+      }
+      if (!embedOrigin || embedAncestors({ parentOrigin: embedOrigin, allowedOrigins: key.allowedOrigins }).length === 0) {
+        res.status(400).json({
+          error: 'embedOrigin must be an https origin listed exactly in this API key\'s allowed origins.',
+        });
+        return;
+      }
+    }
 
     if (amount === null) {
       res.status(400).json({ error: 'Enter a valid positive amount (SLE).' });
@@ -4569,6 +4607,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       metadata,
       returnUrl,
       cancelUrl,
+      parentOrigin: embedOrigin,
       expiresInMinutes,
       escrow,
     });
@@ -4576,8 +4615,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const host = (req.get('x-forwarded-host') || req.get('host') || 'localhost:3000').split(',')[0].trim();
     const proto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
     const checkoutUrl = `${proto}://${host}/?mode=gateway&session=${encodeURIComponent(sessionRecord.id)}`;
+    const embedUrl = embedOrigin ? `${proto}://${host}/embed/checkout/${encodeURIComponent(sessionRecord.id)}` : undefined;
 
-    const responseBody = { session: toPublicSession(sessionRecord), checkoutUrl };
+    const responseBody = { session: toPublicSession(sessionRecord), checkoutUrl, ...(embedUrl ? { embedUrl } : {}) };
     res.status(201).json(responseBody);
   }));
 
@@ -4937,6 +4977,76 @@ export async function createServerApp(options: AppServerOptions = {}) {
     res.json({ session: toPublicGatewayCheckoutView(sessionRecord) });
   }));
 
+  // ==================== EMBEDDED CHECKOUT (pay inside the shop's page) ====================
+  // The page itself is served by GET /embed/checkout/:sessionId further down. These calls come from
+  // that page, on this site's own origin, so they need no CORS.
+  const embeddedCheckout = createEmbeddedCheckout({
+    db,
+    findAccountsByPhone,
+    normalizePhone: (raw) => accountPhone(raw) || null,
+    isClosed: (u) => isClosedAccount(u),
+    phoneCodesAvailable: () => otpChannels(IS_PROD).phone,
+    sendCode: async ({ channel, destination, code, userName }) => {
+      const sent = await dispatchPinResetOtp({ channel, destination, code, userName, isProd: IS_PROD });
+      if (sent.ok === false) console.warn('[embed] checkout code not delivered:', sent.error);
+      return sent;
+    },
+    background: keepAlive,
+    hashCode: (code, salt) => hashPassword(code, salt),
+    checkCode: (code, salt, hash) => verifyPassword(code, salt, hash),
+    verifyPin: (user, pin) => verifyUserPinWithLockout(user, pin),
+    isValidPin: (pin) => isValidPin(pin),
+    verifyPasskey: (user, assertion) => verifyBiometricAssertionForUser(user, assertion),
+    settle: async (payer, sessionId, method) => {
+      // The buyer just passed a PIN or passkey check for this checkout, so issue the same one-use
+      // authorization the checkout page gets from /authorize and settle through the same code.
+      const sessionRecord = await db.getCheckoutSessionById(sessionId);
+      if (!sessionRecord) return { status: 404, body: { error: 'Checkout session not found.' } };
+      const scaToken = `sca_${crypto.randomBytes(24).toString('hex')}`;
+      await db.saveScaAuthorization(hashSha256(scaToken), {
+        userId: payer.id,
+        action: 'gateway_pay',
+        target: sessionRecord.id,
+        amountMinor: toMinor(sessionRecord.amount),
+        method,
+        expiresAt: Date.now() + SCA_TTL_MS,
+      });
+      await recordSecurityEvent(payer.id, 'sca_authorized', method, 'success',
+        `Embedded checkout confirmed for ${sessionRecord.id} (SLE ${sessionRecord.amount})`);
+      return settleGatewayPayment(payer, sessionRecord.id, scaToken, { snapshot: false });
+    },
+    recordSecurityEvent: (userId, type, method, outcome, detail) => recordSecurityEvent(userId, type, method, outcome, detail),
+    newId,
+  });
+
+  const embedRoute = (
+    handler: (req: Request, sessionId: string) => Promise<unknown>,
+  ) => asyncHandler(async (req, res) => {
+    const sessionId = sanitizeText(req.params.sessionId, 48).toUpperCase();
+    try {
+      res.json(await handler(req, sessionId));
+    } catch (err) {
+      if (err instanceof EmbedError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/embed/sessions/:sessionId/identify', embedIdentifyLimiter, embedRoute((req, id) =>
+    embeddedCheckout.identify(id, req.body?.identifier)));
+  app.post('/api/embed/sessions/:sessionId/verify', embedVerifyLimiter, embedRoute((req, id) =>
+    embeddedCheckout.verifyCode(id, sanitizeText(req.body?.challengeId, 48), req.body?.code)));
+  app.post('/api/embed/sessions/:sessionId/passkey-options', embedVerifyLimiter, embedRoute((req, id) =>
+    embeddedCheckout.passkeyOptions(id, sanitizeText(req.body?.challengeId, 48), req.body?.token, resolveRpContext(req).rpId)));
+  app.post('/api/embed/sessions/:sessionId/pay', embedPayLimiter, embedRoute((req, id) =>
+    embeddedCheckout.pay(id, sanitizeText(req.body?.challengeId, 48), req.body?.token, {
+      method: req.body?.method,
+      pin: req.body?.pin,
+      passkey: typeof req.body?.passkey === 'object' && req.body.passkey ? req.body.passkey : undefined,
+    })));
+
   app.post('/api/gateway/sessions/:sessionId/authorize', scaLimiter, requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
@@ -5005,7 +5115,22 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const payer = res.locals.user as StoredUser;
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
     const scaToken = sanitizeText(req.body?.scaToken, 128);
+    const { status, body } = await settleGatewayPayment(payer, cleanId, scaToken, { snapshot: true });
+    res.status(status).json(body);
+  }));
 
+  /**
+   * Pays an open checkout from the payer's wallet once they passed a PIN or fingerprint check for
+   * exactly this checkout and amount (`scaToken`). The checkout page, the app's approval and the
+   * embedded checkout (server/embeddedCheckout.ts) all settle here, so DealGuard and the refund
+   * hold work the same whichever way the buyer paid.
+   */
+  async function settleGatewayPayment(
+    payer: StoredUser,
+    cleanId: string,
+    scaToken: string,
+    opts: { snapshot: boolean },
+  ): Promise<{ status: number; body: Record<string, unknown> }> {
     let auditFailureMessage: string | null = null;
 
     try {
@@ -5139,8 +5264,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       });
 
       if (result.ok === false) {
-        res.status(result.status).json({ error: result.error });
-        return;
+        return { status: result.status, body: { error: result.error } };
       }
 
       await dispatchMerchantWebhookEvent(
@@ -5150,12 +5274,15 @@ export async function createServerApp(options: AppServerOptions = {}) {
         result.sessionRecord.id,
       );
 
-      res.status(201).json({
-        session: toPublicSession(result.sessionRecord),
-        transaction: result.payerTx,
-        proofSignature: result.proofSignature,
-        snapshot: await buildSnapshot(result.freshPayer),
-      });
+      return {
+        status: 201,
+        body: {
+          session: toPublicSession(result.sessionRecord),
+          transaction: result.payerTx,
+          proofSignature: result.proofSignature,
+          ...(opts.snapshot ? { snapshot: await buildSnapshot(result.freshPayer) } : {}),
+        },
+      };
     } catch (err) {
       if (auditFailureMessage) {
         await recordSecurityEvent(payer.id, 'login_failed', 'gateway', 'blocked', auditFailureMessage).catch(() => {});
@@ -5164,9 +5291,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
       const [code, ...rest] = rawMsg.split(':');
       const msg = rest.length > 0 ? rest.join(':') : rawMsg;
       const status = code === 'NOT_FOUND' ? 404 : code === 'FORBIDDEN' ? 403 : 400;
-      res.status(status).json({ error: msg });
+      return { status, body: { error: msg } };
     }
-  }));
+  }
 
   // ==================== APPROVE IN THE APP (no sign-in on the checkout page) ====================
   // The buyer types their phone number on the checkout page; the payment shows up in their
@@ -5358,6 +5485,25 @@ export async function createServerApp(options: AppServerOptions = {}) {
   // A fundraiser's public page: the web app, with that fundraiser's title, story and photo in
   // the HTML head so shared links show a proper preview. (On Vercel, vercel.json sends /f/* here.)
   let devIndexHtml: ((url: string) => Promise<string>) | null = null;
+  // The embedded checkout page. Served here rather than as a static file so it can say which one
+  // site may show it in a frame: the shop origin this checkout was created for, and nobody else.
+  app.get('/embed/checkout/:sessionId', asyncHandler(async (req, res, next) => {
+    const host = (req.get('host') || 'anbarrpay.com').split(',')[0].trim();
+    const proto = /^(localhost|127\.0\.0\.1)(:|$)/.test(host) ? 'http' : 'https';
+    const template = devIndexHtml ? await devIndexHtml(req.originalUrl) : await loadIndexTemplate(`${proto}://${host}`);
+    if (!template) {
+      next();
+      return;
+    }
+    const sessionRecord = await db.getCheckoutSessionById(sanitizeText(req.params.sessionId, 48).toUpperCase());
+    const ancestors = embedAncestors(sessionRecord);
+    // An unknown checkout still gets the page (it shows its own error) but may not be framed at all.
+    for (const [name, value] of Object.entries(embedFrameHeaders(template, ancestors, { strict: IS_PROD }))) {
+      res.setHeader(name, value);
+    }
+    res.status(ancestors.length ? 200 : 404).send(template);
+  }));
+
   app.get('/f/:id', asyncHandler(async (req, res, next) => {
     const host = (req.get('host') || 'anbarrpay.com').split(',')[0].trim();
     const proto = /^(localhost|127\.0\.0\.1)(:|$)/.test(host) ? 'http' : 'https';

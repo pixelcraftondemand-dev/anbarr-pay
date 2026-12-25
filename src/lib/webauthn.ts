@@ -182,6 +182,47 @@ export async function captureBiometricAssertion(
   }
 }
 
+/** Asks the device for a passkey with options the server already issued (embedded checkout). */
+export async function captureAssertionFromOptions(
+  challengeId: string,
+  options: {
+    challenge: string;
+    rpId: string;
+    timeout: number;
+    userVerification: UserVerificationRequirement;
+    allowCredentials: { id: string; type: 'public-key' }[];
+  },
+): Promise<BiometricAssertionPayload> {
+  if (typeof window === 'undefined' || !window.PublicKeyCredential || !navigator.credentials) {
+    throw new Error('Passkeys are not supported in this browser. Use your PIN.');
+  }
+  try {
+    const assertion = (await navigator.credentials.get({
+      publicKey: {
+        challenge: base64UrlToUint8Array(options.challenge),
+        rpId: options.rpId,
+        timeout: options.timeout,
+        userVerification: options.userVerification,
+        allowCredentials: options.allowCredentials.map((c) => ({
+          id: base64UrlToUint8Array(c.id),
+          type: 'public-key',
+        })),
+      },
+    })) as PublicKeyCredential | null;
+    if (!assertion) throw new Error('Passkey check cancelled.');
+    const response = assertion.response as AuthenticatorAssertionResponse;
+    return {
+      challengeId,
+      credentialId: assertion.id,
+      clientDataJSON: bufferToBase64Url(response.clientDataJSON),
+      authenticatorData: bufferToBase64Url(response.authenticatorData),
+      signature: bufferToBase64Url(response.signature),
+    };
+  } catch (err) {
+    throw new Error(mapBiometricError(err));
+  }
+}
+
 export async function signInWithDeviceBiometric(
   identifier: string,
   signal?: AbortSignal,

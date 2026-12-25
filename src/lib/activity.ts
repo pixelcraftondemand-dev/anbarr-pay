@@ -40,7 +40,7 @@ export function describePayment(tx: LedgerTransaction): Described {
         ? { icon: 'undo', title: 'Money back', what: 'Cash out did not go through' }
         : { icon: 'north_east', title: tx.counterpartyName, what: network ? `Sent to ${network}` : 'Cash out' };
     case 'transfer_out':
-      return { icon: 'north_east', title: tx.counterpartyName, what: 'Sent' };
+      return { icon: 'north_east', title: tx.counterpartyName, what: network ? `Sent to ${network}` : 'Sent' };
     case 'transfer_in':
       return { icon: 'south_west', title: tx.counterpartyName, what: 'Received' };
     case 'escrow_hold':

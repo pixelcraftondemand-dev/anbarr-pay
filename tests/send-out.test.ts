@@ -35,7 +35,7 @@ test('money goes to a bank account, with the name shown first and 1% taken', asy
     app.monime.refusePayouts = true;
     const refused = await send(50);
     assert.equal(refused.body.movement.status, 'failed');
-    assert.match(refused.body.movement.failureReason, /The bank did not accept this cash-out\. Your money is back/);
+    assert.match(refused.body.movement.failureReason, /The bank did not accept this payment\. Your money is back/);
     assert.equal(await app.balance(aminata), 399, 'all of it came back');
     assert.equal(await app.db.getUserDailyOutflow(aminata.id), 101, 'and the failed one does not count as spent today');
   } finally {

@@ -318,6 +318,8 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
 
   async function startWithdrawal(user: StoredUser, input: {
     channel?: unknown; phone: unknown; bankId?: unknown; payeeName?: string; amount: number; fee: number; idempotencyKey: string;
+    /** Set when it is a payment to someone else (Send) rather than the person's own cash-out. */
+    paymentNote?: string;
   }) {
     const { to, network, account: phone, where } = await readPayee(user, input);
     if ('network' in to) requireRail(to.network, user);
@@ -353,7 +355,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
       const tx: StoredTransaction = {
         id: deps.newId('TXN'),
         userId: fresh.id,
-        type: 'withdrawal',
+        type: input.paymentNote ? 'transfer_out' : 'withdrawal',
         status: 'pending',
         amount: input.amount,
         fee: input.fee,
@@ -362,7 +364,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
         // The customer's own record: the full number, so they can see whom they paid.
         counterpartyName: record.payeeName ?? localNumber(phone),
         counterpartyHandle: 'bankId' in to ? maskPayee(record) : localNumber(phone),
-        note: `${where} · ${'bankId' in to ? maskPayee(record) : localNumber(phone)}`,
+        note: input.paymentNote || `${where} · ${'bankId' in to ? maskPayee(record) : localNumber(phone)}`,
         createdAt: now(),
         balanceAfter: fresh.balance,
       };
@@ -410,7 +412,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
         await applyPayoutOutcome(
           () => db.getRailMovement(m.id, { forUpdate: true }),
           'failed',
-          `${m.network === BANK ? 'The bank' : 'The mobile-money network'} did not accept this cash-out. Your money is back in your wallet.`,
+          `${m.network === BANK ? 'The bank' : 'The mobile-money network'} did not accept this payment. Your money is back in your wallet.`,
         );
         return;
       }

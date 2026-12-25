@@ -9,8 +9,13 @@
 /** The site the phone app opens (mobile/capacitor.config.ts). */
 const APP_SITE = 'anbarrpay.com';
 
-/** Same certificate as public/.well-known/assetlinks.json. */
-const APP_CERTIFICATE = 'FD:AF:A7:07:7C:8D:35:3D:DD:D8:5B:7B:DE:B9:76:AD:53:79:36:40:53:2D:70:64:48:63:C9:1D:7F:11:CB:6E';
+/**
+ * The same certificates as public/.well-known/assetlinks.json (a test checks they match).
+ * Google Play re-signs apps with its own key: add that one to both once the app is on Play.
+ */
+const APP_CERTIFICATES = [
+  'FD:AF:A7:07:7C:8D:35:3D:DD:D8:5B:7B:DE:B9:76:AD:53:79:36:40:53:2D:70:64:48:63:C9:1D:7F:11:CB:6E',
+];
 
 /** "FD:AF:…" as Google Play and keytool print it → the form Android puts in a passkey answer. */
 export function androidOriginFor(certificateSha256: string): string {
@@ -18,16 +23,10 @@ export function androidOriginFor(certificateSha256: string): string {
   return `android:apk-key-hash:${Buffer.from(hex, 'hex').toString('base64url')}`;
 }
 
-function appOrigins(): Set<string> {
-  // Google Play re-signs apps with its own key; add that certificate here once the app is on Play.
-  const extra = (process.env.ANDROID_APP_CERTIFICATES || '').split(',').map((c) => c.trim());
-  return new Set(
-    [APP_CERTIFICATE, ...extra].filter((c) => c.replace(/[^0-9a-f]/gi, '').length === 64).map(androidOriginFor),
-  );
-}
+const APP_ORIGINS = new Set(APP_CERTIFICATES.map(androidOriginFor));
 
 export function isAllowedPasskeyOrigin(origin: string, rpId: string): boolean {
-  if (origin.startsWith('android:')) return rpId === APP_SITE && appOrigins().has(origin);
+  if (origin.startsWith('android:')) return rpId === APP_SITE && APP_ORIGINS.has(origin);
   try {
     const parsed = new URL(origin);
     if (parsed.hostname.toLowerCase() !== rpId) return false;

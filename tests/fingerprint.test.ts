@@ -129,15 +129,19 @@ test('fingerprint unlock: register this phone, then sign in with it; replays and
 });
 
 test('fingerprint inside our Android app: Android names the app instead of a web address, and only ours counts', async () => {
-  // The certificate the app is signed with, as our website lists it for Android.
+  // Every certificate our website lists for Android has to be accepted.
   const links = JSON.parse(fs.readFileSync('public/.well-known/assetlinks.json', 'utf8')) as Array<{ target: { sha256_cert_fingerprints?: string[] } }>;
-  const certificate = links.flatMap((l) => l.target.sha256_cert_fingerprints ?? [])[0];
-  const ours = androidOriginFor(certificate);
-  assert.match(ours, /^android:apk-key-hash:[A-Za-z0-9_-]{43}$/);
+  const listed = links.flatMap((l) => l.target.sha256_cert_fingerprints ?? []).map(androidOriginFor);
+  assert.ok(listed.length > 0);
+  for (const origin of listed) {
+    assert.match(origin, /^android:apk-key-hash:[A-Za-z0-9_-]{43}$/);
+    assert.equal(isAllowedPasskeyOrigin(origin, 'anbarrpay.com'), true);
+    assert.equal(isAllowedPasskeyOrigin(origin, 'other-site.example'), false);
+  }
+  const ours = listed[0];
   const someoneElse = androidOriginFor(crypto.randomBytes(32).toString('hex'));
-  assert.equal(isAllowedPasskeyOrigin(ours, 'anbarrpay.com'), true);
-  assert.equal(isAllowedPasskeyOrigin(ours, 'other-site.example'), false);
   assert.equal(isAllowedPasskeyOrigin(someoneElse, 'anbarrpay.com'), false);
+  assert.equal(isAllowedPasskeyOrigin('https://anbarrpay.com', 'anbarrpay.com'), true);
 
   const { app, close } = await createServerApp({
     db: new MemoryAnbarrDatabase().asAnbarrDatabase(), isProd: false, attachVite: false, disableWorker: true,

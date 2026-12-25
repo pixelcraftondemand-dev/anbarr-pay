@@ -38,6 +38,16 @@ import type {
 
 import { isCompleteNumber, networkFromStart } from './networks';
 
+/** What the embedded checkout shows about the buyer once their code is checked. */
+export interface EmbedPayer {
+  firstName: string;
+  handle: string;
+  enoughBalance: boolean;
+  shortBy: number;
+  hasPin: boolean;
+  hasPasskey: boolean;
+}
+
 let authToken: string | null = null;
 
 export function setAuthToken(token: string | null): void {
@@ -963,6 +973,66 @@ export const api = {
         body: JSON.stringify(payload),
       },
     );
+  },
+
+  /** Embedded checkout (inside a shop's page): send a one-time code to the buyer's account. */
+  embedIdentify(sessionId: string, identifier: string) {
+    return request<{ challengeId: string; channel: 'email' | 'phone'; message: string; expiresAt: string }>(
+      `/api/embed/sessions/${encodeURIComponent(sessionId)}/identify`,
+      { method: 'POST', body: JSON.stringify({ identifier }) },
+    );
+  },
+
+  embedVerify(sessionId: string, challengeId: string, code: string) {
+    return request<{ token: string; payer: EmbedPayer }>(
+      `/api/embed/sessions/${encodeURIComponent(sessionId)}/verify`,
+      { method: 'POST', body: JSON.stringify({ challengeId, code }) },
+    );
+  },
+
+  embedPasskeyOptions(sessionId: string, challengeId: string, token: string) {
+    return request<{
+      challengeId: string;
+      options: {
+        challenge: string;
+        rpId: string;
+        timeout: number;
+        userVerification: UserVerificationRequirement;
+        allowCredentials: { id: string; type: 'public-key' }[];
+      };
+    }>(`/api/embed/sessions/${encodeURIComponent(sessionId)}/passkey-options`, {
+      method: 'POST',
+      body: JSON.stringify({ challengeId, token }),
+    });
+  },
+
+  embedPay(
+    sessionId: string,
+    payload: {
+      challengeId: string;
+      token: string;
+      method: 'pin' | 'passkey';
+      pin?: string;
+      passkey?: {
+        challengeId: string;
+        credentialId: string;
+        clientDataJSON: string;
+        authenticatorData: string;
+        signature: string;
+      };
+    },
+  ) {
+    return request<{
+      paid: boolean;
+      sessionId: string;
+      reference: string | null;
+      transactionId: string | null;
+      amount: number;
+      merchantName: string;
+    }>(`/api/embed/sessions/${encodeURIComponent(sessionId)}/pay`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 
   /** Checkout page: send this payment to the Anbarr Pay app on the account with this phone number. */

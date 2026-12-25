@@ -199,6 +199,12 @@ export const MOBILE_MONEY_SCHEMA = [
   `CREATE INDEX IF NOT EXISTS idx_help_messages_status ON help_messages (status, created_at)`,
   `CREATE INDEX IF NOT EXISTS idx_help_messages_user ON help_messages (user_id, created_at)`,
   `ALTER TABLE help_messages ENABLE ROW LEVEL SECURITY`,
+  // Only this server reads the fundraiser tables, like every other table.
+  `ALTER TABLE fundraisers ENABLE ROW LEVEL SECURITY`,
+  `ALTER TABLE fundraiser_donations ENABLE ROW LEVEL SECURITY`,
+  `ALTER TABLE fundraiser_updates ENABLE ROW LEVEL SECURITY`,
+  `ALTER TABLE fundraiser_reports ENABLE ROW LEVEL SECURITY`,
+  `ALTER TABLE fundraiser_photos ENABLE ROW LEVEL SECURITY`,
 ];
 
 /**

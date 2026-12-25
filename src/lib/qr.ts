@@ -5,7 +5,7 @@
  */
 
 /** Per size (1 to 10): error-correction bytes in each block, then the data bytes of every block. */
-const BLOCKS: Array<[number, number[]]> = [
+export const BLOCKS: Array<[number, number[]]> = [
   [10, [16]],
   [16, [28]],
   [26, [44]],
@@ -21,14 +21,14 @@ const BLOCKS: Array<[number, number[]]> = [
 /** Where the small alignment squares sit, per size. */
 const ALIGNMENT = [[], [6, 18], [6, 22], [6, 26], [6, 30], [6, 34], [6, 22, 38], [6, 24, 42], [6, 26, 46], [6, 28, 50]];
 
-const EXP = new Uint8Array(510);
-const LOG = new Uint8Array(256);
+export const EXP = new Uint8Array(510);
+export const LOG = new Uint8Array(256);
 for (let i = 0, value = 1; i < 255; i += 1) {
   EXP[i] = EXP[i + 255] = value;
   LOG[value] = i;
   value = value & 128 ? (value << 1) ^ 0x11d : value << 1;
 }
-const multiply = (a: number, b: number) => (a && b ? EXP[LOG[a] + LOG[b]] : 0);
+export const multiply = (a: number, b: number) => (a && b ? EXP[LOG[a] + LOG[b]] : 0);
 
 /** Reed-Solomon: the bytes that let a scanner repair a damaged block. */
 export function errorCorrection(data: number[], count: number): number[] {
@@ -76,7 +76,7 @@ function encode(text: string): { size: number; bytes: number[] } {
   return { size, bytes };
 }
 
-const MASKS: Array<(row: number, col: number) => boolean> = [
+export const MASKS: Array<(row: number, col: number) => boolean> = [
   (r, c) => (r + c) % 2 === 0,
   (r) => r % 2 === 0,
   (_, c) => c % 3 === 0,
@@ -88,7 +88,7 @@ const MASKS: Array<(row: number, col: number) => boolean> = [
 ];
 
 /** Appends the check bits that protect the mask number and the size. */
-function protect(value: number, polynomial: number, bits: number): number {
+export function protect(value: number, polynomial: number, bits: number): number {
   let rest = value << bits;
   while (rest.toString(2).length > bits) rest ^= polynomial << (rest.toString(2).length - bits - 1);
   return (value << bits) | rest;
@@ -118,11 +118,30 @@ function difficulty(grid: boolean[][]): number {
   return score + Math.floor(Math.abs((dark * 100) / (width * width) - 50) / 5) * 10;
 }
 
-/** The squares of the code, row by row; true is dark. `onlyMask` is for the tests. */
-export function qrSquares(text: string, onlyMask?: number): boolean[][] {
-  const { size, bytes } = encode(text);
+/** A code while it is being made: undefined where data goes. */
+type Grid = Array<Array<boolean | undefined>>;
+
+/** The note says which mask was used. Each of its 15 squares sits in two places. */
+export const notePlaces = (width: number): Array<[[number, number], [number, number]]> =>
+  Array.from({ length: 15 }, (_, i) => [
+    [i < 6 ? i : i < 8 ? i + 1 : width - 15 + i, 8],
+    [8, i < 8 ? width - 1 - i : i < 9 ? 7 : 14 - i],
+  ]);
+
+/** Level M is 00, so the note is only the mask number. */
+export const noteFor = (mask: number): number => protect(mask, 0x537, 10) ^ 0x5412;
+
+function writeNote(grid: Grid, mask: number) {
+  notePlaces(grid.length).forEach((places, i) => {
+    for (const [r, c] of places) grid[r][c] = ((noteFor(mask) >> i) & 1) === 1;
+  });
+  grid[grid.length - 8][8] = true;
+}
+
+/** Everything in a code of this size (1 to 10) that is the same whatever it says. */
+export function fixedSquares(size: number): Grid {
   const width = 17 + size * 4;
-  const fixed: Array<Array<boolean | undefined>> = Array.from({ length: width }, () => new Array(width).fill(undefined));
+  const fixed: Grid = Array.from({ length: width }, () => new Array(width).fill(undefined));
   const put = (r: number, c: number, on: boolean) => {
     if (r >= 0 && c >= 0 && r < width && c < width) fixed[r][c] = on;
   };
@@ -156,39 +175,39 @@ export function qrSquares(text: string, onlyMask?: number): boolean[][] {
       put(width - 11 + (i % 3), Math.floor(i / 3), on);
     }
   }
-  /** Level M is 00, so the note is only the mask number. */
-  const note = (grid: Array<Array<boolean | undefined>>, mask: number) => {
-    const info = protect(mask, 0x537, 10) ^ 0x5412;
-    for (let i = 0; i < 15; i += 1) {
-      const on = ((info >> i) & 1) === 1;
-      grid[i < 6 ? i : i < 8 ? i + 1 : width - 15 + i][8] = on;
-      grid[8][i < 8 ? width - 1 - i : i < 9 ? 7 : 14 - i] = on;
-    }
-    grid[width - 8][8] = true;
-  };
-  note(fixed, 0); // keeps the places free while the data goes in
+  writeNote(fixed, 0); // keeps the places free while the data goes in
+  return fixed;
+}
 
-  const isData = fixed.map((row) => row.map((square) => square === undefined));
+/** Goes through the squares that hold data, in the order their bits come. */
+export function eachDataSquare(fixed: Grid, visit: (row: number, col: number, nth: number) => void) {
+  const width = fixed.length;
   let nth = 0;
   for (let right = width - 1; right > 0; right -= 2) {
     if (right === 6) right = 5;
     const goingUp = Math.floor((width - 1 - right - (right < 6 ? 1 : 0)) / 2) % 2 === 0;
     for (let step = 0; step < width; step += 1) {
       const r = goingUp ? width - 1 - step : step;
-      for (const c of [right, right - 1]) {
-        if (!isData[r][c]) continue;
-        fixed[r][c] = ((bytes[nth >> 3] ?? 0) >> (7 - (nth & 7)) & 1) === 1;
-        nth += 1;
-      }
+      for (const c of [right, right - 1]) if (fixed[r][c] === undefined) visit(r, c, nth++);
     }
   }
+}
+
+/** The squares of the code, row by row; true is dark. `onlyMask` is for the tests. */
+export function qrSquares(text: string, onlyMask?: number): boolean[][] {
+  const { size, bytes } = encode(text);
+  const fixed = fixedSquares(size);
+  const isData = fixed.map((row) => row.map((square) => square === undefined));
+  eachDataSquare(fixed, (r, c, nth) => {
+    fixed[r][c] = (((bytes[nth >> 3] ?? 0) >> (7 - (nth & 7))) & 1) === 1;
+  });
 
   let best: boolean[][] = [];
   let lowest = Infinity;
   MASKS.forEach((flips, mask) => {
     if (onlyMask !== undefined && mask !== onlyMask) return;
     const grid = fixed.map((row, r) => row.map((on, c) => Boolean(on) !== (isData[r][c] && flips(r, c))));
-    note(grid, mask);
+    writeNote(grid, mask);
     const score = difficulty(grid);
     if (score < lowest) {
       lowest = score;

@@ -58,6 +58,8 @@ export interface MobileMoneyDeps {
     payload: Record<string, unknown>,
     sessionId?: string,
   ) => Promise<unknown>;
+  /** Told once whenever a withdrawal reaches its final status (merchant payouts ride on these). */
+  onWithdrawalSettled?: (m: StoredRailMovement) => Promise<void>;
 }
 
 export class MobileMoneyError extends Error {
@@ -373,6 +375,10 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
       return { found: true as const, changed: true, m };
     });
     if (!result.found) return false;
+    if (result.changed && result.m.kind === 'withdrawal' && deps.onWithdrawalSettled) {
+      await deps.onWithdrawalSettled(result.m).catch((err) =>
+        console.error(`[mobile-money] could not update what rides on ${result.m.id}:`, err instanceof Error ? err.message : err));
+    }
     if (result.changed && result.m.kind === 'refund_payout' && result.m.sessionId && result.m.userId) {
       await deps.dispatchMerchantWebhookEvent(
         result.m.userId,

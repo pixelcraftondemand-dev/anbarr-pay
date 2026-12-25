@@ -174,6 +174,16 @@ export interface ShopApproval {
   escrow?: boolean;
 }
 
+/** A shop asked to link this account so it can pay out to it (server/walletLinks.ts). */
+export interface WalletLinkRequest {
+  id: string;
+  merchantName: string;
+  merchantHandle: string | null;
+  reference: string | null;
+  requestedAt: string;
+  expiresAt: string;
+}
+
 export interface IntegrationOverview {
   keys: MerchantGatewayKey[];
   webhooks: WebhookEndpoint[];

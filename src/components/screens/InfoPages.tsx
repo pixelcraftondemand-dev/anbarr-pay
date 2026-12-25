@@ -385,7 +385,7 @@ const TermsPage: React.FC = () => (
     <Section title="3. Adding and cashing out money">
       <List
         items={[
-          'You can add money from Orange Money and Afrimoney, and cash out to them or to a bank account. We reach them through a payment partner.',
+          'You can add money from Orange Money and Afrimoney, and from a bank card or bank account when the app offers it. You can cash out to mobile money or to a bank account. We reach them through a payment partner.',
           'Money arrives once the network or the bank confirms it. Mobile money sometimes takes a few minutes, a bank can take longer.',
           'Sending to another Anbarr Pay wallet is free. Cashing out to mobile money or a bank costs 1% of the amount. Every fee is shown before you confirm.',
           'An agent can take your cash and add it to your wallet, or give you cash from it. Count the cash before you leave, and only pay an agent when they have your cash ready.',

@@ -78,13 +78,19 @@ export const CardsScreen: React.FC<ScreenProps & { onTab: boolean }> = ({ onTab,
 };
 
 const CardFace: React.FC<{ card: VirtualCard }> = ({ card }) => (
-  <div className={`rounded-3xl px-5 py-5 text-white ${card.currency === 'SLE' ? 'bg-hero' : 'bg-[#10282a]'} ${card.frozen ? 'opacity-60' : ''}`}>
+  <div
+    className={`rounded-3xl border px-5 py-5 ${
+      card.frozen
+        ? 'border-border-strong bg-surface-muted text-ink'
+        : `border-transparent text-white ${card.currency === 'SLE' ? 'bg-hero' : 'bg-[#10282a]'}`
+    }`}
+  >
     <div className="flex items-center justify-between gap-3">
       <span className="font-display text-lg font-semibold">{card.label}</span>
-      {card.frozen && <span className="rounded-full bg-white/20 px-3 py-1 text-sm font-semibold">Paused</span>}
+      {card.frozen && <span className="rounded-full bg-ink px-3 py-1 text-sm font-semibold text-surface">Paused</span>}
     </div>
     <p className="mt-6 font-display text-[2.1rem] leading-tight font-bold tabular-nums">{formatCardMoney(card.balance, card.currency)}</p>
-    <div className="mt-6 flex items-center justify-between gap-3 text-base text-white/90 tabular-nums">
+    <div className="mt-6 flex items-center justify-between gap-3 text-base tabular-nums">
       <span>•••• {card.last4}</span>
       <span>{card.expiry}</span>
     </div>

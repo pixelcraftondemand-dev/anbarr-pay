@@ -80,6 +80,7 @@ interface Overview {
   agentsWaiting?: number;
   safePaymentsWaiting?: number;
   messagesWaiting?: number;
+  fundraisersReported?: number;
 }
 
 interface AccountDetail {
@@ -289,7 +290,7 @@ const FundraiserRow: React.FC<{ f: AdminFundraiser; call: Call; onChanged: () =>
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const act = async (action: 'pause' | 'take-down' | 'restore') => {
+  const act = async (action: 'pause' | 'take-down' | 'restore' | 'keep') => {
     setBusy(true);
     setError('');
     try {
@@ -324,7 +325,7 @@ const FundraiserRow: React.FC<{ f: AdminFundraiser; call: Call; onChanged: () =>
           </span>
         </span>
         <span className="flex items-center gap-2 shrink-0">
-          {f.reportCount > 0 && <span className="rounded-full bg-danger-soft px-2 py-0.5 text-xs font-semibold text-danger">{f.reportCount} reports</span>}
+          {f.reportCount > 0 && <span className="rounded-full bg-danger-soft px-2 py-0.5 text-xs font-semibold text-danger">{f.reportCount} {f.reportCount === 1 ? 'report' : 'reports'}</span>}
           <span className={`rounded-full px-2 py-0.5 text-xs font-semibold ${tone}`}>{words(f.status)}</span>
           <ChevronRight className={`h-4 w-4 text-ink-subtle transition-transform ${open ? 'rotate-90' : ''}`} aria-hidden="true" />
         </span>
@@ -362,6 +363,9 @@ const FundraiserRow: React.FC<{ f: AdminFundraiser; call: Call; onChanged: () =>
               placeholder="Why (the organiser sees this when taken down)"
               className="h-10 min-w-0 flex-1 rounded-xl border border-border-strong bg-surface-card px-3 text-sm text-ink"
             />
+            {f.reportCount > 0 && (
+              <button type="button" className={quietButton} disabled={busy} onClick={() => void act('keep')}>Nothing is wrong</button>
+            )}
             {f.status === 'active' && (
               <button type="button" className={quietButton} disabled={busy} onClick={() => void act('pause')}>Pause</button>
             )}
@@ -395,7 +399,7 @@ const Fundraisers: React.FC<{ call: Call; onOpenAccount: (id: string) => void }>
       </div>
       {error && <Empty>{error}</Empty>}
       {data && data.fundraisers.length === 0 && (
-        <Empty>{filter === 'reported' ? 'Nobody has reported a fundraiser.' : 'No fundraisers here.'}</Empty>
+        <Empty>{filter === 'reported' ? 'No reports are waiting.' : 'No fundraisers here.'}</Empty>
       )}
       <ul className="divide-y divide-border">
         {data?.fundraisers.map((f) => (
@@ -800,6 +804,7 @@ const ForYou: React.FC<{ data: Overview; onTab: (tab: Tab) => void }> = ({ data,
     [...some(data.safePaymentsWaiting, 'problem with held money', 'problems with held money'), () => onTab('Held money')],
     [...some(data.idChecksWaiting, 'ID to check', 'IDs to check'), () => document.getElementById('id-checks')?.scrollIntoView({ behavior: 'smooth' })],
     [...some(data.agentsWaiting, 'shop that wants to be an agent', 'shops that want to be agents'), () => onTab('Agents')],
+    [...some(data.fundraisersReported, 'fundraiser somebody reported', 'fundraisers somebody reported'), () => onTab('Fundraisers')],
   ];
   const now = waiting.filter(([count]) => count > 0);
   if (now.length === 0) return null;

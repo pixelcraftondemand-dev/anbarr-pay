@@ -74,6 +74,10 @@ export function describePayment(tx: LedgerTransaction): Described {
     case 'fundraiser_payout':
       return { icon: 'volunteer_activism', title: tx.counterpartyName, what: 'From your fundraiser' };
     case 'gateway_checkout':
+      // A shop paying its customer back is a payment of its own, on both sides.
+      if (tx.status === 'refunded') {
+        return { icon: 'undo', title: tx.counterpartyName, what: tx.direction === 'credit' ? 'Money back' : 'Paid back' };
+      }
       return { icon: 'storefront', title: tx.counterpartyName, what: tx.direction === 'credit' ? 'Sale' : 'Paid online' };
   }
 }
@@ -88,7 +92,7 @@ export function paymentState(tx: LedgerTransaction): { text: string; tone: 'wait
     case 'failed':
       return { text: 'Did not go through', tone: 'bad' };
     case 'refunded':
-      return { text: 'Paid back', tone: 'quiet' };
+      return tx.type === 'gateway_checkout' ? null : { text: 'Paid back', tone: 'quiet' };
     default:
       return null;
   }

@@ -248,9 +248,9 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
 
   const submitForgot = (e: React.FormEvent) => {
     e.preventDefault();
-    const target = identifier.trim();
+    const target = email.trim();
     const byPhone = !target.includes('@') && isPhone(target);
-    if (byPhone ? !options?.codes.phone : !EMAIL.test(target)) return point('identifier', 'Type the email on your account.');
+    if (byPhone ? !options?.codes.phone : !EMAIL.test(target)) return point('email', 'Type the email on your account.');
     void run(async () => {
       await sendCode(target);
       setPassword('');
@@ -373,7 +373,13 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
             </Field>
             <div>
               {passwordField('Password', 'current-password')}
-              <TextButton className="-ml-2 mt-1" onClick={() => go('forgot')}>
+              <TextButton
+                className="-ml-2 mt-1"
+                onClick={() => {
+                  if (EMAIL.test(identifier.trim())) setEmail(identifier.trim());
+                  go('forgot');
+                }}
+              >
                 I forgot my password
               </TextButton>
             </div>
@@ -427,11 +433,13 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
               </Field>
             ) : (
               handle && (
-                <p className="flex flex-wrap items-center gap-x-1 text-base text-ink-muted">
+                <p className="flex flex-wrap items-center gap-x-3 text-base text-ink-muted">
                   <span>
                     People will send you money at <strong className="break-all text-ink">@{handle}</strong>
                   </span>
-                  <TextButton onClick={() => setChoosing(true)}>Change</TextButton>
+                  <TextButton className="-ml-2" onClick={() => setChoosing(true)}>
+                    Change
+                  </TextButton>
                 </p>
               )
             )}
@@ -508,7 +516,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
       {step === 'forgot' &&
         (options && !options.codes.email && !options.codes.phone ? (
           <>
-            {head('Write to us', 'Tell us you forgot your password and leave your phone number. A person will help you. Your money stays where it is.')}
+            {head('We will help you', 'Write that you forgot your password and leave your phone number. A person answers you. Your money stays where it is.')}
             {/* In a shop's checkout the order stays open behind it. */}
             <MainLink href={infoPagePath('help')} target={window.location.search.includes('mode=gateway') ? '_blank' : undefined} rel="noreferrer">
               Write to us
@@ -518,15 +526,15 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
           <form onSubmit={submitForgot} noValidate>
             {head('Make a new password', 'We send a code to your email first.')}
             <div className="space-y-6">
-              <Field id="auth-identifier" label="Your email" error={problem('identifier')}>
+              <Field id="auth-email" label="Your email" error={problem('email')}>
                 <input
-                  {...input('identifier')}
+                  {...input('email')}
                   type="text"
                   inputMode="email"
                   autoComplete="email"
                   autoCapitalize="none"
-                  value={identifier}
-                  onChange={(e) => setIdentifier(e.target.value)}
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
                 />
               </Field>
               {notice}

@@ -570,21 +570,31 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
 
 /** What the admin console may do with fundraisers (server/admin.ts). */
 export function fundraiserAdmin(db: AnbarrDatabase) {
+  /** How many reports nobody has dealt with yet, for each fundraiser that has any. */
+  const openReports = async () => {
+    const counts = new Map<string, number>();
+    for (const r of await db.listFundraiserReports(undefined, 200)) {
+      if (r.status === 'open') counts.set(r.fundraiserId, (counts.get(r.fundraiserId) ?? 0) + 1);
+    }
+    return counts;
+  };
   return {
+    /** Fundraisers with a report that waits for an answer. */
+    reported: async () => (await openReports()).size,
     async list(filter: 'all' | 'reported' | 'taken_down') {
-      const all = await db.listFundraisers({ limit: 200 });
-      const shown = filter === 'reported' ? all.filter((f) => f.reportCount > 0) : filter === 'taken_down' ? all.filter((f) => f.status === 'taken_down') : all;
+      const [all, reports] = await Promise.all([db.listFundraisers({ limit: 200 }), openReports()]);
+      const shown = filter === 'reported' ? all.filter((f) => reports.has(f.id)) : filter === 'taken_down' ? all.filter((f) => f.status === 'taken_down') : all;
       return shown.map((f) => ({
         ...toPublicCampaign(f, f.organiserId),
         organiserId: f.organiserId,
-        reportCount: f.reportCount,
+        reportCount: reports.get(f.id) ?? 0,
       }));
     },
     async reports(fundraiserId: string) {
       return db.listFundraiserReports(fundraiserId, 50);
     },
-    /** pause | take_down | restore. Returns false when there is no such fundraiser. */
-    async setStatus(id: string, action: 'pause' | 'take_down' | 'restore', reason: string) {
+    /** 'keep' means the reports were looked at and nothing is wrong. Returns false when there is no such fundraiser. */
+    async setStatus(id: string, action: 'pause' | 'take_down' | 'restore' | 'keep', reason: string) {
       return db.runInTransaction(async () => {
         const f = await db.getFundraiserById(id, { forUpdate: true });
         if (!f) return false;

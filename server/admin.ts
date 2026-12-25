@@ -158,7 +158,7 @@ export function createAdminRouter(deps: AdminDeps): Router {
     const now = Date.now();
     const twoWeeks = new Date(now - 13 * DAY).toISOString().slice(0, 10);
     const dayAgo = new Date(now - DAY).toISOString();
-    const [users, signups, flows, pending, held, alerts, sweep, units, idWaiting, toBuy, newAgents, disagreements, questions] = await Promise.all([
+    const [users, signups, flows, pending, held, alerts, sweep, units, idWaiting, toBuy, newAgents, disagreements, questions, reported] = await Promise.all([
       rows(
         `SELECT COUNT(*) AS total, SUM(CASE WHEN created_at >= $1 THEN 1 ELSE 0 END) AS today,
                 SUM(CASE WHEN role = 'merchant' THEN 1 ELSE 0 END) AS merchants,
@@ -189,6 +189,7 @@ export function createAdminRouter(deps: AdminDeps): Router {
       deps.agents.list('waiting'),
       deps.safePay.problems(),
       deps.help.list('waiting'),
+      deps.fundraisers?.reported() ?? 0,
     ]);
     const days = Array.from({ length: 14 }, (_, i) => new Date(now - (13 - i) * DAY).toISOString().slice(0, 10));
     const open = Object.fromEntries(alerts.map((a) => [a.severity, num(a.n)]));
@@ -218,6 +219,7 @@ export function createAdminRouter(deps: AdminDeps): Router {
       agentsWaiting: newAgents.length,
       safePaymentsWaiting: disagreements.length,
       messagesWaiting: questions.length,
+      fundraisersReported: reported,
     });
   }));
 
@@ -475,7 +477,7 @@ export function createAdminRouter(deps: AdminDeps): Router {
     if (!deps.fundraisers) return notFound(res);
     const id = text(req.params.id, 40).toUpperCase();
     const action = req.params.action;
-    if (action !== 'pause' && action !== 'take-down' && action !== 'restore') return notFound(res);
+    if (action !== 'pause' && action !== 'take-down' && action !== 'restore' && action !== 'keep') return notFound(res);
     const reason = text(req.body?.reason, 200);
     if (action === 'take-down' && reason.length < 4) {
       return res.status(400).json({ error: 'Write why you are taking this fundraiser down. The organiser sees it.' });

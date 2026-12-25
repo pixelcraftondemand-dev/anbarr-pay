@@ -395,7 +395,7 @@ const NewKey: React.FC<{
           onMake(label.trim(), origins.length ? origins : ['*']);
         }}
       >
-        <Field id="key-label" label="Name of your shop or website" hint="Customers see this when they pay.">
+        <Field id="key-label" label="Which website is it for?" hint={`Only you see this. Customers see “Pay ${name}”.`}>
           <input id="key-label" type="text" maxLength={60} value={label} onChange={(e) => setLabel(e.target.value)} className={inputLook} />
         </Field>
         <Field id="key-site" label="Address of your website" hint="Only this website can use the key. Leave it empty to allow any.">
@@ -412,7 +412,7 @@ const NewKey: React.FC<{
           />
         </Field>
         {problem}
-        <MainButton type="submit" missing={label.trim().length < 2 && 'Type the name of your shop.'} busy={busy && 'One moment…'}>
+        <MainButton type="submit" missing={label.trim().length < 2 && 'Type which website it is for.'} busy={busy && 'One moment…'}>
           Make the key
         </MainButton>
       </form>

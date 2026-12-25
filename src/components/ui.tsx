@@ -69,16 +69,39 @@ type ButtonProps = React.ButtonHTMLAttributes<HTMLButtonElement> & {
 const bigButton =
   'w-full min-h-14 px-5 rounded-full text-base font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:cursor-not-allowed';
 
-export const MainButton: React.FC<ButtonProps> = ({ busy, disabled, className = '', children, ...rest }) => (
-  <button
-    type="button"
-    {...rest}
-    disabled={disabled || Boolean(busy)}
-    className={`${bigButton} bg-primary hover:bg-primary-hover text-on-primary disabled:opacity-40 ${className}`}
-  >
-    {busy || children}
-  </button>
-);
+type MainButtonProps = ButtonProps & {
+  /** What still has to be done first. A press then says so: a button that does nothing leaves people stuck. */
+  missing?: string | false | null;
+};
+
+export const MainButton: React.FC<MainButtonProps> = ({ busy, missing, disabled, onClick, className = '', children, ...rest }) => {
+  const [asked, setAsked] = useState(false);
+  return (
+    <>
+      {asked && missing && (
+        <p role="alert" className="!mb-3 text-center text-base font-semibold text-danger">
+          {missing}
+        </p>
+      )}
+      <button
+        type="button"
+        {...rest}
+        disabled={disabled || Boolean(busy)}
+        onClick={
+          missing
+            ? (e) => {
+                e.preventDefault();
+                setAsked(true);
+              }
+            : onClick
+        }
+        className={`${bigButton} bg-primary hover:bg-primary-hover text-on-primary disabled:opacity-40 ${className}`}
+      >
+        {busy || children}
+      </button>
+    </>
+  );
+};
 
 /** Looks like the main button, but goes somewhere outside the page: the dialler, a bank's page. */
 export const MainLink: React.FC<React.AnchorHTMLAttributes<HTMLAnchorElement>> = ({ className = '', ...rest }) => (

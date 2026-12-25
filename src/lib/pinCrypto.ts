@@ -136,25 +136,25 @@ export function validatePinStrength(pin: string, expectedLength = APP_LOCK_CONFI
     return `PIN must be ${expectedLength} numeric digits.`;
   }
   if (/^(\d)\1+$/.test(pin)) {
-    return `Avoid repeated digits like ${pin}.`;
+    return `${pin} is too easy to guess. Choose another PIN.`;
   }
   const digits = pin.split('').map(Number);
   const ascending = digits.every((d, i) => i === 0 || d === (digits[i - 1] + 1) % 10);
   const descending = digits.every((d, i) => i === 0 || (d + 1) % 10 === digits[i - 1]);
   if (ascending || descending) {
-    return `Avoid sequential PINs like ${pin}.`;
+    return `${pin} is too easy to guess. Choose another PIN.`;
   }
   if (
     pin.length === 4 &&
     (/^(\d{2})\1$/.test(pin) || /^(\d)\1(\d)\2$/.test(pin) || pin === '2580' || pin === '0852')
   ) {
-    return 'Avoid predictable repeating or keypad patterns.';
+    return 'That PIN is too easy to guess. Choose another one.';
   }
   if (
     pin.length === 6 &&
     (/^(\d{2})\1\1$/.test(pin) || /^(\d)\1(\d)\2(\d)\3$/.test(pin) || /^(\d{3})\1$/.test(pin))
   ) {
-    return 'Avoid predictable repeating PIN patterns.';
+    return 'That PIN is too easy to guess. Choose another one.';
   }
   return null;
 }
@@ -266,6 +266,18 @@ export function clearRememberedProfile(): void {
   }
 }
 
+/** Where the sign-in page keeps who was here last, to fill in their ID. */
+export const LAST_SIGN_IN_KEY = 'anbarr_last_identifier';
+
+/** Somebody else wants to use this phone: they start on the first page, not with another person's ID filled in. */
+export function forgetLastSignIn(): void {
+  try {
+    localStorage.removeItem(LAST_SIGN_IN_KEY);
+  } catch {
+    // Storage may be unavailable.
+  }
+}
+
 /** The PIN changed on another phone: this one must ask the server again. */
 export function forgetPin(userId: string): void {
   try {
@@ -281,9 +293,5 @@ export function forgetAccountOnDevice(userId: string, handle: string): void {
   clearLockoutState(userId);
   forgetPin(userId);
   forgetFingerprint(handle);
-  try {
-    localStorage.removeItem('anbarr_last_identifier');
-  } catch {
-    // Storage may be unavailable.
-  }
+  forgetLastSignIn();
 }

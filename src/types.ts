@@ -43,6 +43,8 @@ export interface ScreenProps {
   onBack: () => void;
   /** Finished: back to the wallet. */
   onDone: () => void;
+  /** Opens the Help page, to write about this. */
+  onAskForHelp: (about: string) => void;
   onSnapshotUpdate: (snapshot: WorkspaceSnapshot, message?: string) => void;
 }
 
@@ -490,6 +492,15 @@ export interface FundraiserUpdate {
   createdAt: string;
 }
 
+/** Something this person wrote on the Help page, and the answer. */
+export interface HelpMessage {
+  id: string;
+  text: string;
+  answer: string | null;
+  createdAt: string;
+  answeredAt: string | null;
+}
+
 export interface WorkspaceSnapshot {
   /** Changes whenever the balance, payments or orders do (see useLiveWallet). */
   version: string;
@@ -497,6 +508,8 @@ export interface WorkspaceSnapshot {
   /** Shops only: the 15% of recent sales kept back for refunds, and when the next part is paid. */
   refundHold?: { amount: number; nextAmount: number; nextPayoutAt: string; days: number } | null;
   kycSubmission: KycSubmissionSummary | null;
+  /** An answer from the Help page that was not read yet. */
+  helpAnswered: boolean;
   transactions: LedgerTransaction[];
   totalTransactions: number;
   orders: SafeOrder[];

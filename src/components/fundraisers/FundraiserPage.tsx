@@ -82,6 +82,29 @@ export const FundraiserPage: React.FC<FundraiserPageProps> = ({
     void load();
   }, [load]);
 
+  // New gifts show by themselves while the page is open.
+  const askEvery = !detail ? 0 : detail.campaign.isOwner ? 10_000 : 30_000;
+  useEffect(() => {
+    if (!askEvery) return;
+    let gone = false;
+    const look = async () => {
+      if (document.visibilityState !== 'visible') return;
+      try {
+        const latest = await api.getFundraiser(fundraiserId);
+        if (!gone) setDetail((before) => (JSON.stringify(before) === JSON.stringify(latest) ? before : latest));
+      } catch {
+        // Mobile data drops often: what is on the page stays, and it asks again in a moment.
+      }
+    };
+    const timer = window.setInterval(() => void look(), askEvery);
+    document.addEventListener('visibilitychange', look);
+    return () => {
+      gone = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', look);
+    };
+  }, [askEvery, fundraiserId]);
+
   // The tab title follows the fundraiser while it is open.
   const title = detail?.campaign.title;
   useEffect(() => {
@@ -450,7 +473,7 @@ const GiveByPhone: React.FC<{ campaign: FundraiserCampaign; open: boolean; onClo
           <input id="give-name" maxLength={60} autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} className={inputLook} />
         </Field>
         {error && <Notice tone="bad">{error}</Notice>}
-        <MainButton type="submit" disabled={!amount || !network} busy={busy && 'One moment…'}>
+        <MainButton type="submit" missing={!amount ? 'Type how much.' : !network && 'Type your Orange Money or Afrimoney number.'} busy={busy && 'One moment…'}>
           {amount ? `Give ${formatSLE(amount)}` : 'Give'}
         </MainButton>
         {onSignIn && (
@@ -606,7 +629,7 @@ const OwnerTools: React.FC<{
               <Notice>Show your ID in My account to move more at one time.</Notice>
             )}
             {error && <Notice tone="bad">{error}</Notice>}
-            <MainButton type="submit" disabled={!amount || amount > most} busy={busy && 'Moving…'}>
+            <MainButton type="submit" missing={!amount ? 'Type how much.' : amount > most && 'Type a smaller amount.'} busy={busy && 'Moving…'}>
               Continue
             </MainButton>
           </form>
@@ -636,7 +659,7 @@ const OwnerTools: React.FC<{
               />
             </Field>
             {error && <Notice tone="bad">{error}</Notice>}
-            <MainButton type="submit" disabled={news.trim().length < 5} busy={busy && 'One moment…'}>
+            <MainButton type="submit" missing={news.trim().length < 5 && 'Write a few words first.'} busy={busy && 'One moment…'}>
               Put it on the page
             </MainButton>
           </form>
@@ -714,7 +737,7 @@ const Report: React.FC<{ campaignId: string; onClose: () => void }> = ({ campaig
           />
         </Field>
         {error && <Notice tone="bad">{error}</Notice>}
-        <MainButton type="submit" disabled={!reason} busy={busy && 'Sending…'}>
+        <MainButton type="submit" missing={!reason && 'Choose what is wrong.'} busy={busy && 'Sending…'}>
           Send
         </MainButton>
       </form>

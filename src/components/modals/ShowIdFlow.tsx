@@ -38,7 +38,7 @@ export const ShowIdFlow: React.FC<ShowIdFlowProps> = ({ user, sent, onClose, onU
         <Result
           tone="waiting"
           title="We are checking your ID"
-          detail="A person looks at it. When it is approved you can send up to SLE 250,000.00 at one time."
+          detail="A person looks at it. When it is approved you can send up to SLE 250,000 at one time."
         >
           <MainButton onClick={onClose} aria-label="Close">
             OK
@@ -52,7 +52,7 @@ export const ShowIdFlow: React.FC<ShowIdFlowProps> = ({ user, sent, onClose, onU
   if (step === 'id') {
     return (
       <Cover key={step} title="Show your ID">
-        <Page title="Which ID do you have?" hint="With an ID you can send up to SLE 250,000.00 at one time." onBack={onClose}>
+        <Page title="Which ID do you have?" hint="With an ID you can send up to SLE 250,000 at one time." onBack={onClose}>
           <form
             className="space-y-6"
             onSubmit={(e) => {
@@ -88,7 +88,7 @@ export const ShowIdFlow: React.FC<ShowIdFlowProps> = ({ user, sent, onClose, onU
                 className={`${inputLook} tabular-nums`}
               />
             </Field>
-            <MainButton type="submit" disabled={!number.trim()}>
+            <MainButton type="submit" missing={!number.trim() && 'Type the number on your ID.'}>
               Continue
             </MainButton>
           </form>
@@ -97,7 +97,16 @@ export const ShowIdFlow: React.FC<ShowIdFlowProps> = ({ user, sent, onClose, onU
     );
   }
 
-  const ready = name.trim().length > 1 && born && street.trim().length > 3 && town.trim().length > 1 && phone.trim().length > 7;
+  const missing =
+    name.trim().length < 2
+      ? 'Type your full name.'
+      : !born
+        ? 'Choose your date of birth.'
+        : street.trim().length < 4
+          ? 'Type your street.'
+          : town.trim().length < 2
+            ? 'Type your town.'
+            : phone.trim().length < 8 && 'Type your phone number.';
   return (
     <Cover key={step} title="Show your ID">
       <Page title="Who is on it?" onBack={() => setStep('id')} inner>
@@ -165,7 +174,7 @@ export const ShowIdFlow: React.FC<ShowIdFlowProps> = ({ user, sent, onClose, onU
             </Field>
           )}
           {error && <Notice tone="bad">{error}</Notice>}
-          <MainButton type="submit" disabled={!ready} busy={busy && 'Sending…'}>
+          <MainButton type="submit" missing={missing} busy={busy && 'Sending…'}>
             Send my ID
           </MainButton>
           <p className="text-[15px] text-ink-muted">By sending it you say these details are yours, and that we may check them.</p>

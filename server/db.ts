@@ -22,6 +22,7 @@ import {
   agents,
   appSettings,
   billOrders,
+  helpMessages,
   cards,
   checkoutSessions,
   closedAccounts,
@@ -253,6 +254,22 @@ export interface StoredBill {
   handledBy?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Something a person wrote on the Help page, and the answer to it. */
+export interface StoredHelpMessage {
+  id: string;
+  /** Missing when the person was not signed in. */
+  userId?: string;
+  phone: string;
+  text: string;
+  status: 'waiting' | 'answered';
+  answer?: string;
+  answeredBy?: string;
+  createdAt: string;
+  answeredAt?: string;
+  /** When the person saw the answer. */
+  readAt?: string;
 }
 
 /** Whose agent desk or bill it is, for the admin console and the list of agents. */
@@ -568,14 +585,17 @@ export interface WalletPulse {
   balance: number;
   /** Top-ups from the last day that still wait for a phone. */
   waitingTopUps: number;
+  /** Answers from the Help page that the person has not read yet. */
+  newAnswers: number;
 }
 
-export function walletPulse(input: { balanceMinor: number; waitingTopUps: number; marks: unknown[] }): WalletPulse {
-  const text = JSON.stringify([input.balanceMinor, ...input.marks.map((m) => (m === null || m === undefined ? '' : String(m)))]);
+export function walletPulse(input: { balanceMinor: number; waitingTopUps: number; newAnswers: number; marks: unknown[] }): WalletPulse {
+  const text = JSON.stringify([input.balanceMinor, input.newAnswers, ...input.marks.map((m) => (m === null || m === undefined ? '' : String(m)))]);
   return {
     version: hashSha256(text).slice(0, 16),
     balance: fromMinor(input.balanceMinor),
     waitingTopUps: input.waitingTopUps,
+    newAnswers: input.newAnswers,
   };
 }
 
@@ -831,6 +851,7 @@ export class AnbarrDatabase {
           (SELECT MAX(o.updated_at) FROM orders o WHERE o.buyer_id = u.id OR o.seller_id = u.id) AS last_order,
           (SELECT MAX(m.updated_at) FROM rail_movements m WHERE m.user_id = u.id) AS last_phone_payment,
           (SELECT a.updated_at FROM agents a WHERE a.user_id = u.id) AS agent_change,
+          (SELECT COUNT(*) FROM help_messages h WHERE h.user_id = u.id AND h.status = 'answered' AND h.read_at IS NULL) AS answers,
           (SELECT COUNT(*) FROM rail_movements m WHERE m.user_id = u.id AND m.kind = 'deposit'
              AND m.status = 'processing' AND m.provider_ref IS NOT NULL AND m.created_at >= ${since}) AS waiting
         FROM users u WHERE u.id = ${userId}`);
@@ -839,6 +860,7 @@ export class AnbarrDatabase {
       return walletPulse({
         balanceMinor: Number(row.balance ?? 0),
         waitingTopUps: Number(row.waiting ?? 0),
+        newAnswers: Number(row.answers ?? 0),
         marks: [row.reserved, row.tier, row.name, row.last_payment, row.open_payments, row.last_order, row.last_phone_payment, row.agent_change],
       });
     } catch (err) {
@@ -1598,6 +1620,7 @@ export class AnbarrDatabase {
       await this.conn.delete(cards).where(eq(cards.userId, id));
       await this.conn.delete(listings).where(eq(listings.sellerId, id));
       await this.conn.delete(agents).where(eq(agents.userId, id));
+      await this.conn.delete(helpMessages).where(eq(helpMessages.userId, id));
       await this.conn.delete(paymentRequests).where(eq(paymentRequests.creatorId, id));
       await this.conn.delete(securityEvents).where(eq(securityEvents.userId, id));
       await this.conn.delete(webhookEndpoints).where(eq(webhookEndpoints.ownerId, id));
@@ -2062,6 +2085,91 @@ export class AnbarrDatabase {
       return rows.map((r) => ({ ...this.mapBillRow(r.bill), ownerName: r.ownerName, ownerHandle: r.ownerHandle }));
     } catch (err) {
       this.wrapDbError('listBills', err);
+    }
+  }
+
+  // --- Messages from the Help page (server/help.ts) ---
+  private mapHelpRow(row: typeof helpMessages.$inferSelect): StoredHelpMessage {
+    return {
+      id: row.id,
+      userId: row.userId ?? undefined,
+      phone: row.phone,
+      text: row.message,
+      status: row.status as StoredHelpMessage['status'],
+      answer: row.answer ?? undefined,
+      answeredBy: row.answeredBy ?? undefined,
+      createdAt: row.createdAt,
+      answeredAt: row.answeredAt ?? undefined,
+      readAt: row.readAt ?? undefined,
+    };
+  }
+
+  public async insertHelpMessage({ text, ...rest }: StoredHelpMessage): Promise<void> {
+    try {
+      await this.conn.insert(helpMessages).values({ ...rest, message: text });
+    } catch (err) {
+      this.wrapDbError('insertHelpMessage', err);
+    }
+  }
+
+  public async updateHelpMessage(message: StoredHelpMessage): Promise<void> {
+    try {
+      await this.conn
+        .update(helpMessages)
+        .set({
+          status: message.status,
+          answer: message.answer ?? null,
+          answeredBy: message.answeredBy ?? null,
+          answeredAt: message.answeredAt ?? null,
+          readAt: message.readAt ?? null,
+        })
+        .where(eq(helpMessages.id, message.id));
+    } catch (err) {
+      this.wrapDbError('updateHelpMessage', err);
+    }
+  }
+
+  public async getHelpMessage(id: string, opts: { forUpdate?: boolean } = {}): Promise<StoredHelpMessage | null> {
+    try {
+      const base = this.conn.select().from(helpMessages).where(eq(helpMessages.id, id));
+      const rows = opts.forUpdate && this.txStorage.getStore() ? await base.for('update') : await base;
+      return rows[0] ? this.mapHelpRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getHelpMessage', err);
+    }
+  }
+
+  /** Oldest first for what is waiting, so nobody is served out of turn; newest first otherwise. */
+  public async listHelpMessages(
+    opts: { status?: StoredHelpMessage['status']; userId?: string; limit?: number } = {},
+  ): Promise<Array<StoredHelpMessage & { ownerName?: string; ownerHandle?: string }>> {
+    try {
+      const rows = await this.conn
+        .select({ message: helpMessages, ownerName: users.name, ownerHandle: users.handle })
+        .from(helpMessages)
+        .leftJoin(users, eq(users.id, helpMessages.userId))
+        .where(
+          and(
+            opts.status ? eq(helpMessages.status, opts.status) : undefined,
+            opts.userId ? eq(helpMessages.userId, opts.userId) : undefined,
+          ),
+        )
+        .orderBy(opts.status === 'waiting' ? asc(helpMessages.createdAt) : desc(helpMessages.createdAt))
+        .limit(opts.limit ?? 50);
+      return rows.map((r) => ({ ...this.mapHelpRow(r.message), ownerName: r.ownerName ?? undefined, ownerHandle: r.ownerHandle ?? undefined }));
+    } catch (err) {
+      this.wrapDbError('listHelpMessages', err);
+    }
+  }
+
+  public async markHelpAnswersRead(userId: string, at: string): Promise<void> {
+    try {
+      await this.conn
+        .update(helpMessages)
+        .set({ readAt: at })
+        .where(and(eq(helpMessages.userId, userId), eq(helpMessages.status, 'answered'), isNull(helpMessages.readAt)));
+    } catch (err) {
+      this.wrapDbError('markHelpAnswersRead', err);
     }
   }
 

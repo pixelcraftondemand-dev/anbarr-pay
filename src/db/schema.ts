@@ -573,6 +573,27 @@ export const billOrders = pgTable(
   ],
 );
 
+/** What people wrote on the Help page, and the answers (server/help.ts). */
+export const helpMessages = pgTable(
+  'help_messages',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id'),
+    phone: text('phone').notNull(),
+    message: text('message').notNull(),
+    status: text('status').notNull(),
+    answer: text('answer'),
+    answeredBy: text('answered_by'),
+    createdAt: text('created_at').notNull(),
+    answeredAt: text('answered_at'),
+    readAt: text('read_at'),
+  },
+  (table) => [
+    index('idx_help_messages_status').on(table.status, table.createdAt),
+    index('idx_help_messages_user').on(table.userId, table.createdAt),
+  ],
+);
+
 /** What the owner switches on and off in the admin console. */
 export const appSettings = pgTable('app_settings', {
   name: text('name').primaryKey(),

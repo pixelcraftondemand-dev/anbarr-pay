@@ -6,7 +6,7 @@ import { savedFingerprint } from '../../lib/deviceFingerprint';
 import { payMeLink } from '../../lib/payLink';
 import { firstName, orderStanding } from '../../lib/safePay';
 import { phoneHasFingerprint } from '../../lib/webauthn';
-import type { OpenScreen, WorkspaceSnapshot } from '../../types';
+import type { OpenScreen, ShopApproval, WorkspaceSnapshot } from '../../types';
 import { PaymentRow } from '../PaymentRow';
 import { QrCode } from '../QrCode';
 import { Empty, Face, Icon, List, Row, TextButton } from '../ui';
@@ -19,7 +19,11 @@ interface HomeScreenProps {
   /** The phone is showing its list of open apps: keep the money out of the picture. */
   covered: boolean;
   topUpsOnTheWay: number;
+  /** Shops waiting for a payment, whose question was closed without an answer. */
+  shopsAsking: ShopApproval[];
+  onOpenShop: (shop: ShopApproval) => void;
   onOpen: OpenScreen;
+  onOpenHelp: () => void;
   onSnapshotUpdate: (snapshot: WorkspaceSnapshot, message?: string) => void;
 }
 
@@ -67,7 +71,7 @@ const PlateLine: React.FC<{ label: string; shown: string; text: string }> = ({ l
       </span>
       <span className="flex items-center gap-2 text-[17px] leading-tight font-semibold tabular-nums">
         <span className="break-all">{shown}</span>
-        <Icon name={copied ? 'check' : 'content_copy'} className="text-[18px] shrink-0 text-white/80" />
+        <Icon name={copied ? 'check' : 'content_copy'} className="text-[22px] shrink-0 text-white/80" />
       </span>
     </button>
   );
@@ -84,7 +88,16 @@ const Action: React.FC<{ icon: string; label: string; main?: boolean; onClick: (
   </button>
 );
 
-export const HomeScreen: React.FC<HomeScreenProps> = ({ snapshot, covered, topUpsOnTheWay, onOpen, onSnapshotUpdate }) => {
+export const HomeScreen: React.FC<HomeScreenProps> = ({
+  snapshot,
+  covered,
+  topUpsOnTheWay,
+  shopsAsking,
+  onOpenShop,
+  onOpen,
+  onOpenHelp,
+  onSnapshotUpdate,
+}) => {
   const { user } = snapshot;
   const [hideMoney, setHideMoney] = useState(() => remembered('anbarr.hideBalance'));
   const [adding, setAdding] = useState(false);
@@ -107,7 +120,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ snapshot, covered, topUp
     .map((order) => ({ order, standing: orderStanding(order, user.id) }))
     .filter(({ standing }) => standing.mine);
   const idRefused = user.kycTier === 'standard' && snapshot.kycSubmission?.status === 'rejected';
-  const somethingWaits = topUpsOnTheWay > 0 || waitingOrders.length > 0 || idRefused || offerFingerprint;
+  const somethingWaits =
+    shopsAsking.length > 0 || snapshot.helpAnswered || topUpsOnTheWay > 0 || waitingOrders.length > 0 || idRefused || offerFingerprint;
   const last = snapshot.transactions.slice(0, 4);
   const refundHold = snapshot.refundHold;
 
@@ -175,6 +189,16 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ snapshot, covered, topUp
 
       {somethingWaits && (
         <List title="Waiting for you" className="mt-6">
+          {shopsAsking.map((shop) => (
+            <Row
+              key={shop.sessionId}
+              icon="storefront"
+              title={`Pay ${shop.merchantName}?`}
+              detail={`${shop.title} · ${formatSLE(shop.amount)}`}
+              onClick={() => onOpenShop(shop)}
+            />
+          ))}
+          {snapshot.helpAnswered && <Row icon="chat" title="We answered your message" onClick={onOpenHelp} />}
           {topUpsOnTheWay > 0 && (
             <Row icon="schedule" title="Finish adding money" detail="Dial the code and approve it on your phone. Your balance changes by itself." />
           )}

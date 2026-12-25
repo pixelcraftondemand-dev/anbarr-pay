@@ -75,9 +75,7 @@ export function useLiveWallet({ snapshot, active, onChange, onSignedOut }: LiveW
         const pulse = await api.pulse();
         if (stopped) return;
         setTopUpsOnTheWay(pulse.waitingTopUps);
-        setApprovals((prev) =>
-          prev.map((r) => r.sessionId).join() === pulse.approvals.map((r) => r.sessionId).join() ? prev : pulse.approvals,
-        );
+        setApprovals((prev) => (JSON.stringify(prev) === JSON.stringify(pulse.approvals) ? prev : pulse.approvals));
         if (before && before === latest.current.snapshot && pulse.version !== before.version) {
           const after = await api.me();
           if (stopped) return;

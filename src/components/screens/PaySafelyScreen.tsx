@@ -218,12 +218,12 @@ const OrderPage: React.FC<OrderPageProps> = ({ order, inner, snapshot, onBack, o
         {running && !buying && (
           <div className="space-y-3">
             {stage === 'asked' && (
-              <MainButton busy={busy && 'One moment…'} onClick={() => void act(() => api.moveOrder(order.id, 'accept'), `We told ${first}`)}>
+              <MainButton busy={busy && 'One moment…'} onClick={() => void act(() => api.moveOrder(order.id, 'accept'), `${first} can see this now`)}>
                 Yes, I agree
               </MainButton>
             )}
             {stage === 'agreed' && (
-              <MainButton busy={busy && 'One moment…'} onClick={() => void act(() => api.moveOrder(order.id, 'delivered'), `We told ${first}`)}>
+              <MainButton busy={busy && 'One moment…'} onClick={() => void act(() => api.moveOrder(order.id, 'delivered'), `${first} can see this now`)}>
                 I have delivered it
               </MainButton>
             )}
@@ -264,7 +264,7 @@ const OrderPage: React.FC<OrderPageProps> = ({ order, inner, snapshot, onBack, o
             className="space-y-5"
             onSubmit={(e) => {
               e.preventDefault();
-              if (problem.trim().length >= 5) void act(() => api.reportOrder(order.id, problem.trim()), 'We have your message');
+              void act(() => api.reportOrder(order.id, problem.trim()), 'We have your message');
             }}
           >
             <Field id="problem" label="Tell us in a few words" hint={`We read this and speak with you and ${first}. The money stays held until then.`}>
@@ -277,7 +277,7 @@ const OrderPage: React.FC<OrderPageProps> = ({ order, inner, snapshot, onBack, o
                 className={`${inputLook} h-auto py-3`}
               />
             </Field>
-            <MainButton type="submit" disabled={problem.trim().length < 5} busy={busy && 'Sending…'}>
+            <MainButton type="submit" missing={problem.trim().length < 5 && 'Write a few words first.'} busy={busy && 'Sending…'}>
               Send
             </MainButton>
           </form>

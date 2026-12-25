@@ -270,7 +270,7 @@ export function useAppLock({
       if (document.visibilityState !== 'visible') return;
       looks += 1;
       // Some phones never report the focus, so after a moment the screen being visible is enough.
-      if (!document.hasFocus() && looks < 8) return;
+      if (!document.hasFocus() && looks < 5) return;
       window.clearInterval(timer);
       if (digitsRef.current) return; // already typing the PIN
       askedByItself.current = true;
@@ -301,7 +301,7 @@ export function useAppLock({
       next.lockoutTier += 1;
       next.lockoutUntil = Date.now() + seconds * 1000;
       setNowMs(Date.now());
-      message = `Too many incorrect attempts. Try again in ${formatLockoutCountdown(seconds)}.`;
+      message = `Too many wrong PINs. Try again in ${formatLockoutCountdown(seconds)}.`;
     } else {
       const left = APP_LOCK_CONFIG.attemptsPerLockout - failedAttempts;
       message = `That PIN is wrong. You have ${left} ${left === 1 ? 'try' : 'tries'} left.`;
@@ -393,7 +393,7 @@ export function useAppLock({
         }
 
         if (pin !== firstPinDraft) {
-          showProblem('PINs do not match. Try again.');
+          showProblem('That is not the same PIN. Try again.');
           return;
         }
         try {

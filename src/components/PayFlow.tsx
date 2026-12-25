@@ -1,5 +1,5 @@
 import React, { lazy, Suspense, useEffect, useRef, useState } from 'react';
-import { api, ApiError, formatSLE, NoConnectionError, type MobileMoneyMovement } from '../lib/api';
+import { api, ApiError, formatSLE, NoConnectionError, roundSLE, type MobileMoneyMovement } from '../lib/api';
 import type { LedgerTransaction, OpenScreen, WorkspaceSnapshot } from '../types';
 import { SecurityChallengeModal, type SecurityChallengeContext } from './SecurityChallengeModal';
 import {
@@ -51,8 +51,8 @@ export interface PayPlan<R extends PaymentOutcome = PaymentOutcome> {
   to?: { name: string; detail: string; icon?: string };
   /** The screen's own questions, above the amount. */
   top?: React.ReactNode;
-  /** False until those questions are answered. */
-  ready?: boolean;
+  /** What is still to be answered there. */
+  missing?: string | false | null;
   /** Under the button. */
   bottom?: React.ReactNode;
   /** The heading over the PIN: "Send to Aminata Sesay". */
@@ -279,9 +279,9 @@ export function PayFlow<R extends PaymentOutcome>({ plan, snapshot, onSnapshotUp
           label="How much?"
           error={
             tooLittle
-              ? `The least you can pay here is ${formatSLE(plan.min!)}.`
+              ? `The least you can pay here is ${roundSLE(plan.min!)}.`
               : tooMuch
-                ? `The most you can pay here is ${formatSLE(plan.max!)}.`
+                ? `The most you can pay here is ${roundSLE(plan.max!)}.`
                 : null
           }
           hint={
@@ -334,7 +334,7 @@ export function PayFlow<R extends PaymentOutcome>({ plan, snapshot, onSnapshotUp
           <Notice tone="careful">
             {leftToday < user.limits.perTransactionMax
               ? `You can send ${formatSLE(leftToday)} more today.`
-              : `The most you can send at one time is ${formatSLE(user.limits.perTransactionMax)}.`}
+              : `The most you can send at one time is ${roundSLE(user.limits.perTransactionMax)}.`}
             {user.kycTier === 'standard' && (
               <TextButton className="-ml-2 block" onClick={() => onOpen('account')}>
                 Show my ID to send more
@@ -344,7 +344,10 @@ export function PayFlow<R extends PaymentOutcome>({ plan, snapshot, onSnapshotUp
         )}
         {error && <Notice tone="bad">{error}</Notice>}
 
-        <MainButton type="submit" disabled={!amount || plan.ready === false || tooLittle || tooMuch || overLimit}>
+        <MainButton
+          type="submit"
+          missing={plan.missing || (!amount ? 'Type how much.' : tooLittle ? 'Type a bigger amount.' : (tooMuch || overLimit) && 'Type a smaller amount.')}
+        >
           {wallet === 'anbarr' && short > 0 ? `Add ${formatSLE(short)} first` : 'Continue'}
         </MainButton>
       </form>

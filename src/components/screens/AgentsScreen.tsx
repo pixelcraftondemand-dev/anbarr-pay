@@ -86,7 +86,7 @@ const FindAgent: React.FC<ScreenProps & { inner: boolean; onApply: () => void }>
       <Page title={agent.shopName} hint={`${agent.address}, ${agent.area}`} onBack={() => setAgent(null)} inner>
         <div className="space-y-6">
           {!agent.isOpen && <Notice tone="careful">This agent is closed now. Call them before you go.</Notice>}
-          <MainButton disabled={!agent.isOpen} onClick={() => setCashOut(true)}>
+          <MainButton missing={!agent.isOpen && 'This agent is closed now.'} onClick={() => setCashOut(true)}>
             Take out cash here
           </MainButton>
           <QuietButton onClick={() => onOpen('receive')}>Put cash in: show them my code</QuietButton>
@@ -342,7 +342,8 @@ const DetailsForm: React.FC<{
   });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const ready = FIELDS.every(({ name, least }) => form[name].trim().length >= least) && isCompleteNumber(form.phone);
+  const empty = FIELDS.find(({ name, least }) => form[name].trim().length < least);
+  const missing = empty ? `Fill in “${empty.label}”.` : !isCompleteNumber(form.phone) && 'Type the whole phone number.';
 
   if (!changing && snapshot.user.kycTier !== 'verified') {
     const waiting = snapshot.kycSubmission?.status === 'pending';
@@ -371,7 +372,6 @@ const DetailsForm: React.FC<{
         className="space-y-6"
         onSubmit={async (e) => {
           e.preventDefault();
-          if (!ready) return;
           setBusy(true);
           setError(null);
           try {
@@ -398,7 +398,7 @@ const DetailsForm: React.FC<{
           </Field>
         ))}
         {error && <Notice tone="bad">{error}</Notice>}
-        <MainButton type="submit" disabled={!ready} busy={busy && 'Sending…'}>
+        <MainButton type="submit" missing={missing} busy={busy && 'Sending…'}>
           {changing ? 'Save' : 'Send'}
         </MainButton>
       </form>

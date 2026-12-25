@@ -5,7 +5,7 @@ import { Footer } from './components/Footer';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ScreenErrorBoundary } from './components/ScreenErrorBoundary';
 import { LockScreen } from './components/lock/LockScreen';
-import { ShopApprovalSheet } from './components/ShopApprovalSheet';
+import { ShopApprovalSheet, shopRequestId } from './components/ShopApprovalSheet';
 import { AuthEntryScreen } from './components/screens/AuthEntryScreen';
 import {
   APP_LOCK_CONFIG,
@@ -104,6 +104,8 @@ export default function App() {
   const [infoPage, setInfoPage] = useState<InfoPageId | null>(() => infoPageFor(window.location.pathname));
   /** Help, Terms or Privacy was opened from inside the app, so Back returns to it. */
   const [infoFromApp, setInfoFromApp] = useState(false);
+  /** What somebody wants help with, filled in for them on the Help page. */
+  const [helpAbout, setHelpAbout] = useState('');
   const [toast, setToast] = useState<ToastState | null>(null);
   const hiddenAtRef = useRef<number | null>(null);
   const here = trail[trail.length - 1];
@@ -259,7 +261,6 @@ export default function App() {
     } else {
       syncRememberedUser(nextSnapshot);
       setSecurityOnboardingActive(false);
-      showToast(`Signed in as ${nextSnapshot.user.handle}`);
     }
   };
 
@@ -310,12 +311,17 @@ export default function App() {
     setIsLocked(true);
   };
 
+  /** Shops asking for a payment that were answered, or closed to answer later. */
+  const [shopsClosed, setShopsClosed] = useState<Record<string, 'later' | 'answered'>>({});
   const live = useLiveWallet({
     snapshot,
     active: !isLocked && !securityOnboardingActive && hasPin,
     onChange: handleSnapshotUpdate,
     onSignedOut: handleLockWallet,
   });
+
+  const shopAsking = live.approvals.find((shop) => !shopsClosed[shopRequestId(shop)]);
+  const shopsForLater = live.approvals.filter((shop) => shopsClosed[shopRequestId(shop)] === 'later');
 
   const handleLogout = async () => {
     try {
@@ -334,7 +340,7 @@ export default function App() {
   };
 
   // Help, Terms and Privacy have their own address, signed in or not.
-  const openInfoPage = (page: InfoPageId) => {
+  const openInfoPage = (page: InfoPageId, about = '') => {
     const steps = Number((window.history.state as { steps?: number } | null)?.steps ?? 0);
     if (infoPage) {
       window.history.replaceState(window.history.state, '', infoPagePath(page));
@@ -344,6 +350,9 @@ export default function App() {
     }
     window.scrollTo({ top: 0, behavior: 'instant' });
     setInfoPage(page);
+    setHelpAbout(about);
+    // The answers are on that page, so the reminder has done its work.
+    if (page === 'help') setSnapshot((now) => now?.helpAnswered ? { ...now, helpAnswered: false } : now);
   };
   const closeInfoPage = () => {
     if (window.location.pathname !== '/') window.history.replaceState(window.history.state, '', '/');
@@ -380,7 +389,8 @@ export default function App() {
   const latestGoBack = useRef(goBack);
   latestGoBack.current = goBack;
 
-  useBackSteps((isOpen && !infoPage ? trail.length - 1 : 0) + (infoFromApp ? 1 : 0));
+  // The screens under a Help page still count: Back returns to the one it was opened from.
+  useBackSteps((isOpen ? trail.length - 1 : 0) + (infoFromApp ? 1 : 0));
   // The Back button of the browser, and the one of the phone app.
   useEffect(() => {
     if (!isNativeApp()) return onBackButton(() => void latestGoBack.current());
@@ -393,7 +403,7 @@ export default function App() {
   if (infoPage) {
     return (
       <Suspense fallback={<ScreenFallback />}>
-        <InfoPage page={infoPage} onClose={() => (infoFromApp ? window.history.back() : closeInfoPage())} onOpen={openInfoPage} />
+        <InfoPage page={infoPage} helpAbout={helpAbout} onClose={() => (infoFromApp ? window.history.back() : closeInfoPage())} onOpen={openInfoPage} />
       </Suspense>
     );
   }
@@ -477,6 +487,7 @@ export default function App() {
     onOpen: openScreen,
     onBack: stepBack,
     onDone: goHome,
+    onAskForHelp: (about) => openInfoPage('help', about),
     onSnapshotUpdate: handleSnapshotUpdate,
   };
   const tabs = tabsFor(snapshot);
@@ -510,7 +521,10 @@ export default function App() {
                   snapshot={snapshot}
                   covered={isBackgroundHidden}
                   topUpsOnTheWay={live.topUpsOnTheWay}
+                  shopsAsking={shopsForLater}
+                  onOpenShop={(shop) => setShopsClosed(({ [shopRequestId(shop)]: _, ...others }) => others)}
                   onOpen={openScreen}
+                  onOpenHelp={() => openInfoPage('help')}
                   onSnapshotUpdate={handleSnapshotUpdate}
                 />
               )}
@@ -559,7 +573,15 @@ export default function App() {
         </Suspense>
       )}
 
-      <ShopApprovalSheet requests={live.approvals} snapshot={snapshot} onSnapshotUpdate={handleSnapshotUpdate} />
+      {shopAsking && (
+        <ShopApprovalSheet
+          key={shopRequestId(shopAsking)}
+          shop={shopAsking}
+          snapshot={snapshot}
+          onClose={(answered) => setShopsClosed((all) => ({ ...all, [shopRequestId(shopAsking)]: answered ? 'answered' : 'later' }))}
+          onSnapshotUpdate={handleSnapshotUpdate}
+        />
+      )}
 
       {toast && (
         <div

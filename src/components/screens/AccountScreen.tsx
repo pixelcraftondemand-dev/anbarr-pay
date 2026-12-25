@@ -3,7 +3,7 @@ import { BACKGROUND_LOCK_LABELS, type BackgroundLockOption } from '../../config/
 import { usePWAInstall } from '../../hooks/usePWAInstall';
 import { showAccountNumber } from '../../lib/accountNumber';
 import { formatWhen } from '../../lib/activity';
-import { api, formatSLE } from '../../lib/api';
+import { api, roundSLE } from '../../lib/api';
 import { forgetFingerprint, savedFingerprint } from '../../lib/deviceFingerprint';
 import type { InfoPageId } from '../../lib/infoPages';
 import { isNativeApp } from '../../lib/nativeApp';
@@ -103,8 +103,8 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
 
         <List title="How much you can send">
           <Row
-            title={`${formatSLE(limits.perTransactionMax)} at one time`}
-            detail={`${formatSLE(limits.dailyOutflowMax)} in one day. You have sent ${formatSLE(limits.dailyOutflowUsed)} today.`}
+            title={`${roundSLE(limits.perTransactionMax)} at one time`}
+            detail={`${roundSLE(limits.dailyOutflowMax)} in one day. You have sent ${roundSLE(limits.dailyOutflowUsed)} today.`}
           />
           {user.kycTier === 'verified' ? (
             <Row icon="verified" title="Your ID is approved" />
@@ -117,7 +117,7 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
                   ? 'You can send more when it is approved.'
                   : kycSubmission?.status === 'rejected'
                     ? kycSubmission.reviewNotes || 'We could not accept the last one.'
-                    : 'Up to SLE 250,000.00 at one time'
+                    : 'Up to SLE 250,000 at one time'
               }
               onClick={() => setOpen('id')}
             />
@@ -159,7 +159,12 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
         {error && <Notice tone="bad">{error}</Notice>}
 
         <List title="More">
-          <Row icon="help" title="Help" onClick={() => onOpenPage('help')} />
+          <Row
+            icon="help"
+            title="Help"
+            detail={snapshot.helpAnswered ? 'We answered your message' : undefined}
+            onClick={() => onOpenPage('help')}
+          />
           <Row icon="history" title="Sign-ins and changes" onClick={() => setOpen('history')} />
           <Row icon="dark_mode" title="Dark look" end={<Switch on={theme === 'dark'} label="Dark look" onChange={onToggleTheme} />} />
           {!isNativeApp() && !pwa.isInstalled && (pwa.isInstallable || pwa.isIOS) && (

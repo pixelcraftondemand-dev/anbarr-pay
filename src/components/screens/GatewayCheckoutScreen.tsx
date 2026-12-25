@@ -425,7 +425,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
       return (
         <div className="space-y-5 text-center">
           <div>
-            <h2 className="font-display text-xl font-bold text-ink">Now open Anbarr Pay on your phone</h2>
+            <h2 className="font-display text-xl font-bold text-ink">Now open Anbarr Pay on your phone</h2>
             <p className="mt-2 text-base text-ink-muted">Say yes to {order.merchantName} there with your PIN.</p>
           </div>
           <Waiting>This page goes on by itself</Waiting>
@@ -468,7 +468,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
             />
           </Field>
           {bad}
-          <MainButton type="submit" disabled={number.replace(/\D/g, '').length < 8} busy={busy && 'One moment…'}>
+          <MainButton type="submit" missing={number.replace(/\D/g, '').length < 8 && 'Type your whole phone number.'} busy={busy && 'One moment…'}>
             Continue
           </MainButton>
         </form>
@@ -526,7 +526,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
             onUpdated={setWallet}
             onAdded={() => {
               setAdding(false);
-              setNote('The money is in your wallet. Enter your PIN to pay.');
+              setNote('The money is in your wallet.');
             }}
           />
         </Suspense>

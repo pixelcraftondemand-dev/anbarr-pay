@@ -412,7 +412,7 @@ const NewKey: React.FC<{
           />
         </Field>
         {problem}
-        <MainButton type="submit" disabled={label.trim().length < 2} busy={busy && 'One moment…'}>
+        <MainButton type="submit" missing={label.trim().length < 2 && 'Type the name of your shop.'} busy={busy && 'One moment…'}>
           Make the key
         </MainButton>
       </form>
@@ -585,7 +585,7 @@ const NewWebhook: React.FC<{
         className="space-y-6"
         onSubmit={(e) => {
           e.preventDefault();
-          if (good && events.length) onAdd(url.trim(), events);
+          onAdd(url.trim(), events);
         }}
       >
         <Field id="hook-url" label="Address on your server" hint="It must start with https://">
@@ -616,7 +616,7 @@ const NewWebhook: React.FC<{
           ))}
         </List>
         {problem}
-        <MainButton type="submit" disabled={!good || events.length === 0} busy={busy && 'One moment…'}>
+        <MainButton type="submit" missing={!good ? 'Type an address that starts with https://' : events.length === 0 && 'Switch on at least one.'} busy={busy && 'One moment…'}>
           Add it
         </MainButton>
       </form>

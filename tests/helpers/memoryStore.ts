@@ -4,6 +4,7 @@ import type {
   ScaAuthRecord,
   StoredAgent,
   StoredBill,
+  StoredHelpMessage,
   StoredCard,
   StoredCheckoutSession,
   StoredFundraiser,
@@ -98,6 +99,7 @@ export class MemoryAnbarrDatabase {
   private closedAccounts = new Map<string, ClosedAccount>();
   private agents = new Map<string, StoredAgent>();
   private bills = new Map<string, StoredBill>();
+  private helpMessages = new Map<string, StoredHelpMessage>();
   private settings = new Map<string, string>();
 
   private txQueue: Promise<void> = Promise.resolve();
@@ -125,6 +127,7 @@ export class MemoryAnbarrDatabase {
       securityEvents: clone(this.securityEvents),
       agents: clone(Array.from(this.agents.entries())),
       bills: clone(Array.from(this.bills.entries())),
+      helpMessages: clone(Array.from(this.helpMessages.entries())),
       settings: clone(Array.from(this.settings.entries())),
     };
   }
@@ -146,6 +149,7 @@ export class MemoryAnbarrDatabase {
     this.securityEvents = snap.securityEvents;
     this.agents = new Map(snap.agents);
     this.bills = new Map(snap.bills);
+    this.helpMessages = new Map(snap.helpMessages);
     this.settings = new Map(snap.settings);
   }
 
@@ -250,6 +254,7 @@ export class MemoryAnbarrDatabase {
     return walletPulse({
       balanceMinor: toMinor(u.balance),
       waitingTopUps: waiting.length,
+      newAnswers: Array.from(this.helpMessages.values()).filter((m) => m.userId === userId && m.status === 'answered' && !m.readAt).length,
       marks: [
         toMinor(u.reservedBalance), u.kycTier, u.name, newest?.id,
         payments.filter((t) => t.status === 'pending' || t.status === 'in_escrow').length,
@@ -555,6 +560,7 @@ export class MemoryAnbarrDatabase {
     drop(this.cards, (c) => c.userId === id);
     drop(this.listings, (l) => l.sellerId === id);
     drop(this.agents, (a) => a.userId === id);
+    drop(this.helpMessages, (m) => m.userId === id);
     drop(this.paymentRequests, (p) => p.creatorId === id);
     drop(this.webhookEndpoints, (w) => w.ownerId === id);
     drop(this.webhookDeliveries, (d) => d.ownerId === id);
@@ -759,6 +765,39 @@ export class MemoryAnbarrDatabase {
       .sort((a, b) => oldestFirst * a.createdAt.localeCompare(b.createdAt))
       .slice(0, opts.limit ?? 50)
       .map((b) => this.withOwner(b));
+  }
+
+  public async insertHelpMessage(message: StoredHelpMessage): Promise<void> {
+    this.helpMessages.set(message.id, clone(message));
+  }
+
+  public async updateHelpMessage(message: StoredHelpMessage): Promise<void> {
+    this.helpMessages.set(message.id, clone(message));
+  }
+
+  public async getHelpMessage(id: string): Promise<StoredHelpMessage | null> {
+    const message = this.helpMessages.get(id);
+    return message ? clone(message) : null;
+  }
+
+  public async listHelpMessages(
+    opts: { status?: StoredHelpMessage['status']; userId?: string; limit?: number } = {},
+  ): Promise<Array<StoredHelpMessage & { ownerName?: string; ownerHandle?: string }>> {
+    const oldestFirst = opts.status === 'waiting' ? 1 : -1;
+    return Array.from(this.helpMessages.values())
+      .filter((m) => (!opts.status || m.status === opts.status) && (!opts.userId || m.userId === opts.userId))
+      .sort((a, b) => oldestFirst * a.createdAt.localeCompare(b.createdAt))
+      .slice(0, opts.limit ?? 50)
+      .map((m) => {
+        const owner = m.userId ? this.users.get(m.userId) : undefined;
+        return { ...clone(m), ownerName: owner?.name, ownerHandle: owner?.handle };
+      });
+  }
+
+  public async markHelpAnswersRead(userId: string, at: string): Promise<void> {
+    for (const m of this.helpMessages.values()) {
+      if (m.userId === userId && m.status === 'answered' && !m.readAt) m.readAt = at;
+    }
   }
 
   public async getSettings(): Promise<Record<string, string>> {

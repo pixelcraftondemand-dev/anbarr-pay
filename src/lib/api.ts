@@ -13,7 +13,7 @@ import type {
   FundraiserStatus,
   FundraiserUpdate,
   GatewayCheckoutSession,
-  ShopApproval,
+  HelpMessage,
   IntegrationOverview,
   KycDocumentType,
   KycSubmissionSummary,
@@ -25,6 +25,7 @@ import type {
   SafeOrder,
   SavedMeter,
   SecurityAuditEvent,
+  ShopApproval,
   VirtualCard,
   WebhookDelivery,
   WebhookEndpoint,
@@ -532,6 +533,15 @@ export const api = {
     return post<Moved>('/api/agents/cash-out', body, idempotencyKey);
   },
 
+  /** Writes to Anbarr Pay. Somebody who is not signed in leaves a phone number to be called on. */
+  askForHelp(body: { text: string; phone?: string }) {
+    return post<{ message: HelpMessage }>('/api/help', body);
+  },
+
+  helpMessages() {
+    return request<{ messages: HelpMessage[] }>('/api/help');
+  },
+
   getBillOptions() {
     return request<BillOptions>('/api/bills/options');
   },
@@ -956,6 +966,9 @@ export function formatSLE(amount: number): string {
     maximumFractionDigits: 2,
   })}`;
 }
+
+/** For limits, which are round: SLE 2,500. */
+export const roundSLE = (amount: number): string => formatSLE(amount).replace(/\.00$/, '');
 
 export function formatCardMoney(amount: number, currency: CardCurrency): string {
   if (currency === 'USD') {

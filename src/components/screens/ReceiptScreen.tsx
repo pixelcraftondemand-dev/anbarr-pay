@@ -3,7 +3,7 @@ import { describePayment, formatWhen, paymentState } from '../../lib/activity';
 import { formatSLE } from '../../lib/api';
 import { isNativeApp, shareSheet } from '../../lib/nativeApp';
 import type { LedgerTransaction, ScreenProps } from '../../types';
-import { BigCode, CopyButton, Empty, Icon, Page, QuietButton } from '../ui';
+import { BigCode, CopyButton, Empty, Icon, Page, QuietButton, TextButton } from '../ui';
 
 const RESULT = {
   waiting: ['schedule', 'text-warning'],
@@ -25,7 +25,7 @@ const CODE_FOR: Partial<Record<LedgerTransaction['type'], string>> = {
   agent_cash_out: 'The agent and the customer both see this code',
 };
 
-export const ReceiptScreen: React.FC<ScreenProps> = ({ snapshot, openWith, onOpen, onBack }) => {
+export const ReceiptScreen: React.FC<ScreenProps> = ({ snapshot, openWith, onOpen, onAskForHelp, onBack }) => {
   const picked = openWith.transaction;
   // The wallet refreshes by itself, so a payment on its way changes here too.
   const tx = picked && (snapshot.transactions.find((one) => one.id === picked.id) ?? picked);
@@ -116,6 +116,9 @@ export const ReceiptScreen: React.FC<ScreenProps> = ({ snapshot, openWith, onOpe
               </QuietButton>
             )
           )}
+          <p className="pt-2 text-center">
+            <TextButton onClick={() => onAskForHelp(`Payment number ${tx.id}\n`)}>Something wrong? Write to us</TextButton>
+          </p>
         </div>
       </div>
     </Page>

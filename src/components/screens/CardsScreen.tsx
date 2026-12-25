@@ -155,7 +155,7 @@ const CardPage: React.FC<ScreenProps & { card: VirtualCard }> = ({ card, snapsho
         {error && <Notice tone="bad">{error}</Notice>}
         <div className="space-y-3">
           {open.cards && (
-            <MainButton disabled={card.frozen} onClick={() => setStep('load')}>
+            <MainButton missing={card.frozen && 'This card is paused. Switch it on first.'} onClick={() => setStep('load')}>
               Put money in
             </MainButton>
           )}
@@ -304,7 +304,7 @@ const TakeOff: React.FC<{
           />
         </Field>
         {error && <Notice tone="bad">{error}</Notice>}
-        <MainButton type="submit" disabled={!amount || tooMuch} busy={busy && 'One moment…'}>
+        <MainButton type="submit" missing={!amount ? 'Type how much.' : tooMuch && 'Type a smaller amount.'} busy={busy && 'One moment…'}>
           Take it out
         </MainButton>
       </form>

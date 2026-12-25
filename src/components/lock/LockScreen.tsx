@@ -7,9 +7,9 @@ import {
 } from '../../hooks/useAppLock';
 import { api, setAuthToken } from '../../lib/api';
 import { useBackSteps } from '../../lib/backButton';
-import { RememberedUserProfile } from '../../lib/pinCrypto';
+import { forgetLastSignIn, RememberedUserProfile } from '../../lib/pinCrypto';
 import { UserProfile, WorkspaceSnapshot } from '../../types';
-import { Choices, Field, inputLook, MainButton, Notice, Sheet, TextButton } from '../ui';
+import { Choices, Field, inputLook, MainButton, Notice, QuietButton, Sheet, TextButton } from '../ui';
 import { Keypad } from './Keypad';
 import { PinDots } from './PinDots';
 
@@ -47,6 +47,8 @@ export const LockScreen: React.FC<LockScreenProps> = ({
 
   // Forgot PIN identity re-verification state
   const [forgotOpen, setForgotOpen] = useState(false);
+  /** Families share phones: somebody else wants to use this one. */
+  const [notMe, setNotMe] = useState(false);
   const [otpChannel, setOtpChannel] = useState<'email' | 'phone'>('email');
   const [otpSent, setOtpSent] = useState(false);
   const [otpDestination, setOtpDestination] = useState('');
@@ -90,10 +92,11 @@ export const LockScreen: React.FC<LockScreenProps> = ({
       });
   }, [forgotOpen]);
 
-  // Physical keyboard support (not while the Forgot PIN sheet is open)
+  // Physical keyboard support (not while a sheet is open)
+  const sheetOpen = forgotOpen || notMe;
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (forgotOpen) return;
+      if (sheetOpen) return;
       const activeTag = document.activeElement?.tagName;
       if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') {
         return;
@@ -111,7 +114,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [forgotOpen, lock]);
+  }, [sheetOpen, lock]);
 
   const firstName = user.name.trim().split(/\s+/)[0] || user.name;
 
@@ -270,17 +273,21 @@ export const LockScreen: React.FC<LockScreenProps> = ({
 
               <div className="mt-5 min-h-[48px] flex items-center justify-center gap-4">
                 {lock.mode === 'unlock' ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setForgotError(null);
-                      setOtpSent(false);
-                      setForgotOpen(true);
-                    }}
-                    className="min-h-[48px] px-4 text-base font-semibold text-primary hover:underline cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-                  >
-                    Forgot PIN?
-                  </button>
+                  <>
+                    <TextButton
+                      className="!min-h-12 px-4"
+                      onClick={() => {
+                        setForgotError(null);
+                        setOtpSent(false);
+                        setForgotOpen(true);
+                      }}
+                    >
+                      Forgot PIN?
+                    </TextButton>
+                    <TextButton className="!min-h-12 px-4" onClick={() => setNotMe(true)}>
+                      Not you?
+                    </TextButton>
+                  </>
                 ) : lock.mode === 'setup-confirm' || lock.mode === 'change-confirm' ? (
                   <button
                     type="button"
@@ -295,6 +302,25 @@ export const LockScreen: React.FC<LockScreenProps> = ({
           )}
         </div>
       </div>
+
+      {notMe && (
+        <Sheet title={`Not ${firstName}?`} onClose={() => setNotMe(false)}>
+          <p className="text-base text-ink-muted">
+            Sign in with your own phone number or email. {firstName} will need their password to come back on this phone.
+          </p>
+          <div className="mt-6 space-y-3">
+            <MainButton
+              onClick={() => {
+                forgetLastSignIn();
+                onRequireFullLogin();
+              }}
+            >
+              Use another account
+            </MainButton>
+            <QuietButton onClick={() => setNotMe(false)}>Stay</QuietButton>
+          </div>
+        </Sheet>
+      )}
 
       {forgotOpen && (
         <Sheet title="Make a new PIN" onClose={() => setForgotOpen(false)}>
@@ -325,7 +351,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 />
               </Field>
               {forgotError && <Notice tone="bad">{forgotError}</Notice>}
-              <MainButton type="submit" disabled={otpInput.length < 6 || !passwordInput} busy={forgotBusy && 'Checking…'}>
+              <MainButton type="submit" missing={otpInput.length < 6 ? 'Type all 6 digits of the code.' : !passwordInput && 'Type your password.'} busy={forgotBusy && 'Checking…'}>
                 Continue
               </MainButton>
             </form>
@@ -349,7 +375,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 Send me a code
               </MainButton>
               <TextButton className="block w-full" onClick={onRequireFullLogin}>
-                Use another account
+                I forgot my password too
               </TextButton>
             </div>
           ) : (
@@ -366,11 +392,11 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 />
               </Field>
               {forgotError && <Notice tone="bad">{forgotError}</Notice>}
-              <MainButton type="submit" disabled={!passwordInput} busy={forgotBusy && 'Checking…'}>
+              <MainButton type="submit" missing={!passwordInput && 'Type your password.'} busy={forgotBusy && 'Checking…'}>
                 Continue
               </MainButton>
               <TextButton className="block w-full" onClick={onRequireFullLogin}>
-                Use another account
+                I forgot my password too
               </TextButton>
             </form>
           )}

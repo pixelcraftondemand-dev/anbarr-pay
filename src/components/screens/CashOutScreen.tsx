@@ -167,14 +167,18 @@ const PhonePage: React.FC<{
   const [phone, setPhone] = useState(first ?? '');
   const [picked, setPicked] = useState<MobileNetwork | null>(null);
   const network = networkFromStart(phone) ?? picked;
-  const ready = isCompleteNumber(phone) && network !== null && PAYABLE.includes(network);
+  const missing = !isCompleteNumber(phone)
+    ? 'Type the whole phone number.'
+    : !network
+      ? 'Choose the network.'
+      : !PAYABLE.includes(network) && 'Use an Orange Money or Afrimoney number.';
   return (
     <Page title="Send to mobile money" onBack={onBack} inner>
       <form
         className="space-y-6"
         onSubmit={(e) => {
           e.preventDefault();
-          if (ready) onFound(phone, picked);
+          onFound(phone, picked);
         }}
       >
         <Field id="cash-phone" label="Phone number">
@@ -195,7 +199,7 @@ const PhonePage: React.FC<{
           <NetworkFromNumber phone={phone} networks={PAYABLE} picked={picked} onPick={setPicked} />
         </Field>
         {error && <Notice tone="bad">{error}</Notice>}
-        <MainButton type="submit" disabled={!ready}>
+        <MainButton type="submit" missing={missing}>
           Continue
         </MainButton>
         {mine && !phone && (
@@ -249,7 +253,7 @@ const BankPage: React.FC<{ error: string | null; onBack: () => void; onFound: (b
           className="space-y-6"
           onSubmit={(e) => {
             e.preventDefault();
-            if (bank && digits.length >= 6) onFound(bank, digits);
+            if (bank) onFound(bank, digits);
           }}
         >
           <Choices label="Which bank?" options={banks.map((b) => ({ value: b.id, title: b.name }))} value={bankId} onChange={setBankId} />
@@ -269,7 +273,7 @@ const BankPage: React.FC<{ error: string | null; onBack: () => void; onFound: (b
             </Field>
           )}
           {error && <Notice tone="bad">{error}</Notice>}
-          <MainButton type="submit" disabled={!bank || !/^\d{6,24}$/.test(digits)}>
+          <MainButton type="submit" missing={!bank ? 'Choose the bank.' : !/^\d{6,24}$/.test(digits) && 'Type the whole account number.'}>
             Continue
           </MainButton>
         </form>

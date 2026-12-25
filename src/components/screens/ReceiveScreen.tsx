@@ -204,7 +204,7 @@ const AskForAmount: React.FC<{ onBack: () => void; onMade: (request: PaymentRequ
           />
         </Field>
         {error && <Notice tone="bad">{error}</Notice>}
-        <MainButton type="submit" disabled={!amount} busy={busy && 'One moment…'}>
+        <MainButton type="submit" missing={!amount && 'Type how much.'} busy={busy && 'One moment…'}>
           Make the QR code
         </MainButton>
       </form>

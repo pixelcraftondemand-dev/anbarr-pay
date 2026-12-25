@@ -2,8 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import { loadAuthOptions, useAuthOptions } from '../hooks/useAuthOptions';
 import { api, setAuthToken } from '../lib/api';
 import { useBackSteps } from '../lib/backButton';
+import { infoPagePath } from '../lib/infoPages';
 import type { WorkspaceSnapshot } from '../types';
-import { Field, Icon, inputLook, List, MainButton, Notice, QuietButton, Row, Switch, TextButton } from './ui';
+import { Field, Icon, inputLook, List, MainButton, MainLink, Notice, QuietButton, Row, Switch, TextButton } from './ui';
 
 /** Opening an account is three short pages: name, how to reach you, password. Then the PIN. */
 type Step = 'start' | 'signin' | 'name' | 'reach' | 'password' | 'code' | 'forgot' | 'new-password';
@@ -215,10 +216,9 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
     });
   };
 
-  const submitCode = (e: React.FormEvent) => {
-    e.preventDefault();
+  const tryCode = (typed: string) =>
     void run(async () => {
-      const res = await api.verifyAuthOtp({ contact: codeTo, code });
+      const res = await api.verifyAuthOtp({ contact: codeTo, code: typed });
       if (res.status === 'existing_user') {
         // This email already has a wallet, and the code proved it is theirs.
         finish(res);
@@ -231,6 +231,10 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
         backTo(err);
       }
     });
+
+  const submitCode = (e: React.FormEvent) => {
+    e.preventDefault();
+    tryCode(code);
   };
 
   // ---------------- signing in ----------------
@@ -302,7 +306,12 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
           autoFocus
           maxLength={6}
           value={code}
-          onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
+          onChange={(e) => {
+            const typed = e.target.value.replace(/\D/g, '').slice(0, 6);
+            setCode(typed);
+            // The last digit is enough. A new password still has to be typed below its code.
+            if (step === 'code' && typed.length === 6 && typed !== code) tryCode(typed);
+          }}
           className={`${inputLook} tabular-nums`}
         />
       </Field>
@@ -448,7 +457,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
                 placeholder="076 123456"
               />
             </Field>
-            <Field id="auth-email" label="Email" error={problem('email')}>
+            <Field id="auth-email" label="Email" hint="It gets you back in if you forget your password." error={problem('email')}>
               <input {...input('email')} type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} />
             </Field>
             {notice}
@@ -476,7 +485,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
               </p>
             </div>
             {notice}
-            <MainButton type="submit" disabled={!agreed} busy={busy && 'One moment…'}>
+            <MainButton type="submit" missing={!agreed && 'Press the switch to agree first.'} busy={busy && 'One moment…'}>
               Open my account
             </MainButton>
           </div>
@@ -489,7 +498,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
           <div className="space-y-6">
             {codeField}
             {notice}
-            <MainButton type="submit" disabled={code.length < 6} busy={busy && 'Checking…'}>
+            <MainButton type="submit" missing={code.length < 6 && 'Type all 6 digits.'} busy={busy && 'Checking…'}>
               Continue
             </MainButton>
           </div>
@@ -499,11 +508,11 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
       {step === 'forgot' &&
         (options && !options.codes.email && !options.codes.phone ? (
           <>
-            {head(
-              'We cannot do this yet',
-              'A new password needs a code sent to your email, and those emails are not switched on. Your account and your money are not affected.',
-            )}
-            <MainButton onClick={() => go('signin')}>OK</MainButton>
+            {head('Write to us', 'Tell us you forgot your password and leave your phone number. A person will help you. Your money stays where it is.')}
+            {/* In a shop's checkout the order stays open behind it. */}
+            <MainLink href={infoPagePath('help')} target={window.location.search.includes('mode=gateway') ? '_blank' : undefined} rel="noreferrer">
+              Write to us
+            </MainLink>
           </>
         ) : (
           <form onSubmit={submitForgot} noValidate>
@@ -535,7 +544,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
             {codeField}
             {passwordField('New password', 'new-password', 'At least 8 letters or numbers. You choose a new PIN next.')}
             {notice}
-            <MainButton type="submit" disabled={code.length < 6} busy={busy && 'Saving…'}>
+            <MainButton type="submit" missing={code.length < 6 && 'Type all 6 digits of the code.'} busy={busy && 'Saving…'}>
               Save and sign in
             </MainButton>
           </div>

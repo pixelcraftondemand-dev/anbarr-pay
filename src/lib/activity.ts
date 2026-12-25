@@ -44,7 +44,9 @@ export function describePayment(tx: LedgerTransaction): Described {
     case 'transfer_in':
       return { icon: 'south_west', title: tx.counterpartyName, what: 'Received' };
     case 'escrow_hold':
-      return { icon: 'hourglass_top', title: tx.counterpartyName, what: tx.status === 'in_escrow' ? 'Held until you get it' : 'Paid safely' };
+      return tx.status === 'in_escrow'
+        ? { icon: 'hourglass_top', title: tx.counterpartyName, what: 'Held until you get it' }
+        : { icon: 'handshake', title: tx.counterpartyName, what: 'Paid safely' };
     case 'escrow_release':
       return { icon: 'handshake', title: tx.counterpartyName, what: tx.direction === 'credit' ? 'Order paid' : 'Paid safely' };
     case 'escrow_refund':

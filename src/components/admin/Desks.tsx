@@ -286,6 +286,109 @@ export const AgentsTab: React.FC<TabProps> = ({ call, onOpenAccount }) => {
   );
 };
 
+// ---------------- what people wrote on the Help page ----------------
+
+interface HelpNote {
+  id: string;
+  userId?: string;
+  ownerName?: string;
+  phone: string;
+  text: string;
+  status: 'waiting' | 'answered';
+  answer?: string;
+  answeredBy?: string;
+  createdAt: string;
+  answeredAt?: string;
+}
+
+const MessageItem: React.FC<{ note: HelpNote; act: Act; busy: boolean; onOpenAccount: (id: string) => void }> = ({ note, act, busy, onOpenAccount }) => {
+  const [answer, setAnswer] = useState('');
+  return (
+    <>
+      <p className="text-sm text-ink-muted">
+        {note.userId ? (
+          <button type="button" className="font-semibold text-primary hover:underline cursor-pointer" onClick={() => onOpenAccount(note.userId!)}>
+            {note.ownerName ?? 'Open account'}
+          </button>
+        ) : (
+          <span className="font-semibold text-ink">Not signed in</span>
+        )}
+        {note.phone && ` · ${showPhone(note.phone)}`} · {when(note.createdAt)}
+      </p>
+      <p className="max-w-[70ch] text-base whitespace-pre-line break-words text-ink">{note.text}</p>
+      {note.status === 'answered' ? (
+        <p className="max-w-[70ch] rounded-xl bg-surface-muted px-4 py-3 text-sm whitespace-pre-line break-words text-ink">
+          <strong>
+            {note.answeredBy} {note.answer ? 'answered' : 'called them'}
+            {note.answeredAt && `, ${when(note.answeredAt)}`}
+          </strong>
+          {note.answer && `\n${note.answer}`}
+        </p>
+      ) : note.userId ? (
+        <form
+          className="max-w-[70ch] space-y-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void act(`/messages/${note.id}/answer`, { answer: answer.trim() });
+          }}
+        >
+          <textarea
+            aria-label="Your answer"
+            placeholder="Your answer. They read it in the app."
+            rows={3}
+            maxLength={1000}
+            value={answer}
+            onChange={(e) => setAnswer(e.target.value)}
+            className={`${field} h-auto py-2.5`}
+          />
+          <button type="submit" className={primaryButton} disabled={busy || answer.trim().length < 2}>
+            Send answer
+          </button>
+        </form>
+      ) : (
+        <>
+          <p className="max-w-[70ch] text-sm text-ink-muted">
+            Call or text them. Anybody can write here, so ask things only the owner knows, like their last payments, before you change an account.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className={primaryButton} disabled={busy} onClick={() => void act(`/messages/${note.id}/answer`)}>
+              I have called them
+            </button>
+            <Copy text={note.phone} />
+          </div>
+        </>
+      )}
+    </>
+  );
+};
+
+export const MessagesTab: React.FC<TabProps> = ({ call, onOpenAccount }) => {
+  const [view, setView] = useState('waiting');
+  const { data, error, reload } = useLoaded<{ messages: HelpNote[] }>(call, `/messages?view=${view}`);
+  return (
+    <Panel
+      title="Messages"
+      note="People write these on the Help page."
+      views={[
+        ['waiting', 'To answer'],
+        ['answered', 'Answered'],
+      ]}
+      view={view}
+      onView={setView}
+    >
+      {error && <Empty>{error}</Empty>}
+      {data?.messages.length === 0 && <Empty>{view === 'waiting' ? 'Nobody is waiting for an answer.' : 'Nothing answered yet.'}</Empty>}
+      <ul className="divide-y divide-border">
+        {data?.messages.map((note) => (
+          <Item key={note.id} call={call} onChanged={reload}>
+            {(act, busy) => <MessageItem note={note} act={act} busy={busy} onOpenAccount={onOpenAccount} />}
+          </Item>
+        ))}
+      </ul>
+    </Panel>
+  );
+};
+
 // ---------------- money held between two people ----------------
 
 interface HeldPayment {

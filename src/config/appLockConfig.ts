@@ -24,7 +24,7 @@ export const APP_LOCK_CONFIG = {
   lockoutDurationsSeconds: [30, 300, 1800] as const,
   inactivityTimeoutMs: 5 * 60 * 1000,
   defaultBackgroundLock: '30s' as BackgroundLockOption,
-  biometricAutoPromptDelayMs: 400,
+  biometricAutoPromptDelayMs: 200,
   pbkdf2Iterations: 120_000,
   keyPressFeedbackMs: 80,
   wrongPinShakeMs: 400,

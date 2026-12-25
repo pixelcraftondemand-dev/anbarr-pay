@@ -1,9 +1,8 @@
 import React, { useState } from 'react';
+import { LAST_SIGN_IN_KEY } from '../../lib/pinCrypto';
 import type { WorkspaceSnapshot } from '../../types';
 import { FintechAuthFlow } from '../FintechAuthFlow';
 import { Notice } from '../ui';
-
-const LAST_HANDLE_STORAGE_KEY = 'anbarr_last_identifier';
 
 interface AuthEntryScreenProps {
   /** Why somebody is here, when they followed a link to pay. */
@@ -22,7 +21,7 @@ const Brand: React.FC<{ light?: boolean }> = ({ light }) => (
 export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ reason, onAuthSuccess }) => {
   const [lastHandle] = useState(() => {
     try {
-      return localStorage.getItem(LAST_HANDLE_STORAGE_KEY) || '';
+      return localStorage.getItem(LAST_SIGN_IN_KEY) || '';
     } catch {
       return '';
     }
@@ -30,7 +29,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ reason, onAuth
 
   const rememberHandle = (handle: string) => {
     try {
-      localStorage.setItem(LAST_HANDLE_STORAGE_KEY, handle);
+      localStorage.setItem(LAST_SIGN_IN_KEY, handle);
     } catch {
       // Private windows cannot store it.
     }

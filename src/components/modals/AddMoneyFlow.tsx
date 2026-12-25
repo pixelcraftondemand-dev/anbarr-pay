@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { api, formatSLE, ussdCodeIn, type MobileMoneyMovement } from '../../lib/api';
 import { cannotDialCodes, dialHref, isNativeApp } from '../../lib/nativeApp';
 import { NETWORK_NAMES } from '../../lib/networks';
@@ -21,6 +21,8 @@ import {
   TextButton,
   Waiting,
 } from '../ui';
+
+const ShowIdFlow = lazy(() => import('./ShowIdFlow').then((m) => ({ default: m.ShowIdFlow })));
 
 type Way = 'mobile_money' | 'card' | 'bank';
 
@@ -51,12 +53,16 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({
   onUpdated,
   onAdded,
 }) => {
-  const { user, open } = snapshot;
-  const oneWay = Boolean(from) || (!open.fromCard && !open.fromBank);
+  const { user, open, kycSubmission } = snapshot;
+  const needsId = user.kycTier !== 'verified';
+  // Checking an ID takes longer than a payment can wait, so a payment only offers what works now.
+  const card = open.fromCard && !(needsId && needed);
+  const oneWay = Boolean(from) || (!card && !open.fromBank);
   const [way, setWay] = useState<Way | null>(oneWay ? 'mobile_money' : null);
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(Boolean(movementId) || Boolean(needed && oneWay));
   const [error, setError] = useState<string | null>(null);
+  const [showingId, setShowingId] = useState(false);
   const [movement, setMovement] = useState<MobileMoneyMovement | null>(null);
   const [added, setAdded] = useState<{ amount: number; balance: number } | null>(null);
   /** One key for each try, so a double tap or a weak connection gets the same code again. */
@@ -183,17 +189,18 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({
     }
     if (!way) {
       const pick = (chosen: Way) => (needed ? void start(chosen, needed) : setWay(chosen));
-      const needsId = user.kycTier !== 'verified';
       return (
         <Page title={title} hint="Where is the money now?" onBack={onClose}>
           <List>
             <Row icon="smartphone" title="Orange Money or Afrimoney" detail="Approve it on your phone" onClick={() => pick('mobile_money')} />
-            {open.fromCard &&
-              (needsId ? (
-                <Row icon="credit_card" title="Bank card" detail="Show us your ID first, on your Account page" later="Needs ID" />
-              ) : (
-                <Row icon="credit_card" title="Bank card" detail="Visa or Mastercard" onClick={() => pick('card')} />
-              ))}
+            {card && (
+              <Row
+                icon="credit_card"
+                title="Bank card"
+                detail={!needsId ? 'Visa or Mastercard' : kycSubmission?.status === 'pending' ? 'We are checking your ID' : 'Show us your ID first'}
+                onClick={() => (needsId ? setShowingId(true) : pick('card'))}
+              />
+            )}
             {open.fromBank && <Row icon="account_balance" title="Bank account" detail="At a bank in Sierra Leone" onClick={() => pick('bank')} />}
           </List>
         </Page>
@@ -249,7 +256,7 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({
             </>
           )}
           {error && <Notice tone="bad">{error}</Notice>}
-          <MainButton type="submit" disabled={!amount}>
+          <MainButton type="submit" missing={!amount && 'Type how much.'}>
             {error ? 'Try again' : 'Continue'}
           </MainButton>
         </form>
@@ -257,7 +264,16 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({
     );
   };
 
-  return <Cover title="Add money">{page()}</Cover>;
+  return (
+    <>
+      <Cover title="Add money">{page()}</Cover>
+      {showingId && (
+        <Suspense fallback={null}>
+          <ShowIdFlow user={user} sent={kycSubmission} onClose={() => setShowingId(false)} onUpdated={onUpdated} />
+        </Suspense>
+      )}
+    </>
+  );
 };
 
 const NotAdded: React.FC<{ title: string; detail?: string; onAgain: () => void; onClose: () => void }> = ({

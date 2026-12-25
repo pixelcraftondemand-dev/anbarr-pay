@@ -6,6 +6,7 @@ export const DELETION_REMOVES = [
   'Saved people, meters, cards and payment links',
   'Your shop listings and shop connections',
   'Your fundraiser pages, with their stories and photos',
+  'Your messages to us and the answers',
 ];
 
 export const DELETION_KEEPS = [

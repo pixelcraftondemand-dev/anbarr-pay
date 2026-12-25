@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { formatWhen } from '../../lib/activity';
 import { api, formatSLE } from '../../lib/api';
 import { isCompleteNumber, localDigits, networkFromStart, PHONE_COMPANIES, type MobileNetwork } from '../../lib/networks';
@@ -99,7 +99,12 @@ export const BillScreen: React.FC<ScreenProps & { kind: BillKind }> = ({ kind, s
   const account = choice === OTHER || !choice ? typed : choice;
   const digits = kind === 'airtime' ? localDigits(account) : account.replace(/\D/g, '');
   const network = kind === 'airtime' ? (networkFromStart(account) ?? picked) : null;
-  const ready = kind === 'airtime' ? isCompleteNumber(account) && network !== null : digits.length >= 6 && digits.length <= 20;
+  const missing =
+    kind === 'airtime'
+      ? !isCompleteNumber(account)
+        ? 'Type the whole phone number.'
+        : !network && 'Choose the network.'
+      : (digits.length < 6 || digits.length > 20) && 'Type the meter number.';
   const whose = kind === 'airtime' ? showPhone(account) : `meter ${digits}`;
 
   return (
@@ -142,7 +147,7 @@ export const BillScreen: React.FC<ScreenProps & { kind: BillKind }> = ({ kind, s
             )}
           </div>
         ),
-        ready,
+        missing,
         confirm: kind === 'airtime' ? `Airtime for ${whose}` : `Electricity for ${whose}`,
         detail: network ? PHONE_COMPANIES[network] : 'EDSA',
         action: 'transfer',
@@ -186,6 +191,9 @@ const BillPage: React.FC<BillPageProps> = ({ bill, snapshot, onChange, onDone, o
   const [naming, setNaming] = useState(false);
   const amount = formatSLE(bill.amount);
   const waiting = bill.status === 'waiting';
+  // The wallet around this page changes every few seconds; that must not start the wait again.
+  const change = useRef(onChange);
+  change.current = onChange;
 
   useEffect(() => {
     if (!waiting) return;
@@ -195,7 +203,7 @@ const BillPage: React.FC<BillPageProps> = ({ bill, snapshot, onChange, onDone, o
         const { bill: latest } = await api.getBill(bill.id);
         if (gone || (latest.status === bill.status && latest.canCancel === bill.canCancel)) return;
         const next = latest.status === 'waiting' ? undefined : await api.me();
-        if (!gone) onChange(latest, next);
+        if (!gone) change.current(latest, next);
       } catch {
         // Mobile data drops often: ask again in a moment.
       }
@@ -204,7 +212,7 @@ const BillPage: React.FC<BillPageProps> = ({ bill, snapshot, onChange, onDone, o
       gone = true;
       window.clearInterval(timer);
     };
-  }, [waiting, bill.id, bill.status, bill.canCancel, onChange]);
+  }, [waiting, bill.id, bill.status, bill.canCancel]);
 
   if (waiting) {
     return (
@@ -293,7 +301,7 @@ const NameMeter: React.FC<{ onClose: () => void; onName: (label: string) => Prom
         <Field id="meter-name" label="What do you call it?" error={error}>
           <input id="meter-name" type="text" maxLength={40} value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Home, shop, Mama’s house" className={inputLook} />
         </Field>
-        <MainButton type="submit" disabled={label.trim().length < 2} busy={busy && 'Saving…'}>
+        <MainButton type="submit" missing={label.trim().length < 2 && 'Give it a name first.'} busy={busy && 'Saving…'}>
           Save
         </MainButton>
       </form>

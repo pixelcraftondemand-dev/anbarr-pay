@@ -1,5 +1,10 @@
-import React, { useEffect } from 'react';
-import { COMPANY, hasSupportContact } from '../../config/company';
+import React, { useEffect, useState } from 'react';
+import { COMPANY } from '../../config/company';
+import { formatWhen } from '../../lib/activity';
+import { api, getAuthToken } from '../../lib/api';
+import type { HelpMessage } from '../../types';
+import { showPhone } from '../FindPerson';
+import { Field, inputLook, MainButton, Notice, QuietButton, Waiting } from '../ui';
 import { REFUND_HOLD_DAYS } from '../../lib/refundHold';
 import { DELETION_KEEPS, DELETION_REMOVES, KEPT_FOR } from '../../lib/accountDeletion';
 import {
@@ -59,7 +64,13 @@ const contactMethods = () =>
 
 const ContactLine: React.FC = () => {
   const ways = contactMethods();
-  if (ways.length === 0) return <>through the Help page in the app</>;
+  if (ways.length === 0) {
+    return (
+      <>
+        on the <a className="font-semibold text-primary hover:underline" href={infoPagePath('help')}>Help page</a>
+      </>
+    );
+  }
   return (
     <>
       {ways.map((w, i) => (
@@ -145,8 +156,8 @@ const QUESTIONS: Array<{ q: string; a: React.ReactNode }> = [
     q: 'I sent money to the wrong person.',
     a: (
       <>
-        Contact us at once and send us the receipt. We will ask them to send it back. If they already spent it, it may
-        not come back, so always check the name first.
+        Write to us at the top of this page at once, with the payment number from your receipt. We will ask them to send
+        it back. If they already spent it, it may not come back, so always check the name first.
       </>
     ),
   },
@@ -154,8 +165,8 @@ const QUESTIONS: Array<{ q: string; a: React.ReactNode }> = [
     q: 'My phone is lost or stolen.',
     a: (
       <>
-        Contact us at once and we will stop your account. Nobody can open it without your PIN. On a new phone, sign in
-        with your phone number and password.
+        Write to us at the top of this page at once, from any phone, and we will stop your account. Nobody can open it
+        without your PIN. On a new phone, sign in with your phone number and password.
       </>
     ),
   },
@@ -170,19 +181,138 @@ const QUESTIONS: Array<{ q: string; a: React.ReactNode }> = [
   },
 ];
 
-const HelpPage: React.FC = () => {
+/** Write to a person, and read what they answered. Works without signing in, for a lost phone or a forgotten password. */
+const WriteToUs: React.FC<{ about: string }> = ({ about }) => {
+  const [signedIn, setSignedIn] = useState(() => Boolean(getAuthToken()));
+  /** What this person wrote before; null while it loads. */
+  const [mine, setMine] = useState<HelpMessage[] | null>(null);
+  const [writing, setWriting] = useState(Boolean(about));
+  const [text, setText] = useState(about);
+  const [phone, setPhone] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [sent, setSent] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!signedIn) return;
+    let gone = false;
+    api
+      .helpMessages()
+      .then(({ messages }) => !gone && setMine(messages))
+      // The sign-in ended meanwhile: they can still write, and leave their number.
+      .catch(() => !gone && setSignedIn(false));
+    return () => {
+      gone = true;
+    };
+  }, [signedIn]);
+
+  const digits = phone.replace(/\D/g, '');
+  const send = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setProblem(null);
+    try {
+      const { message } = await api.askForHelp({ text: text.trim(), ...(signedIn ? {} : { phone }) });
+      if (signedIn) setMine((before) => [message, ...(before ?? [])]);
+      setSent(signedIn ? 'We have your message. The answer will show here.' : `We have your message. We will call or text you on ${showPhone(phone)}.`);
+      setText('');
+      setWriting(false);
+    } catch (err) {
+      setProblem(err instanceof Error ? err.message : 'Your message was not sent. Please try again.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (signedIn && !mine) return <Waiting>One moment…</Waiting>;
+  const wrote = signedIn && mine ? mine : [];
+  const form = (
+    <form onSubmit={(e) => void send(e)} className="space-y-4">
+      <Field id="help-text" label="What happened?" hint="Never write your PIN or password, not even to us.">
+        <textarea
+          id="help-text"
+          rows={4}
+          maxLength={1000}
+          autoFocus={writing}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          className={`${inputLook} h-auto resize-none py-3 leading-snug`}
+        />
+      </Field>
+      {!signedIn && (
+        <Field id="help-phone" label="Your phone number" hint="We will call or text you.">
+          <input
+            id="help-phone"
+            type="tel"
+            autoComplete="tel"
+            placeholder="076 123456"
+            value={phone}
+            onChange={(e) => setPhone(e.target.value)}
+            className={inputLook}
+          />
+        </Field>
+      )}
+      {problem && <Notice tone="bad">{problem}</Notice>}
+      <MainButton
+        type="submit"
+        busy={busy && 'Sending…'}
+        missing={text.replace(about, '').trim().length < 5 ? 'Write what happened first.' : !signedIn && digits.length < 8 ? 'Type your whole phone number.' : null}
+      >
+        Send
+      </MainButton>
+    </form>
+  );
+  return (
+    <>
+      {sent && <Notice tone="good">{sent}</Notice>}
+      {!sent && (writing || wrote.length === 0) && form}
+
+      {wrote.length > 0 && (
+        <ul aria-label="Your messages" className={`divide-y divide-border ${writing ? 'border-t border-border pt-4' : ''}`}>
+          {wrote.map((message) => (
+            <li key={message.id} className="space-y-2 py-4 first:pt-0">
+              <p className="text-[15px] text-ink-muted">Your message · {formatWhen(message.createdAt)}</p>
+              <p className="text-base whitespace-pre-line break-words text-ink">{message.text}</p>
+              {message.answer ? (
+                <p className="rounded-2xl bg-primary-soft px-4 py-3 text-base whitespace-pre-line break-words text-ink">
+                  <strong className="block text-[15px]">Anbarr Pay answered</strong>
+                  {message.answer}
+                </p>
+              ) : (
+                <p className="text-[15px] font-semibold text-ink-muted">No answer yet</p>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {!writing && wrote.length > 0 && (
+        <QuietButton
+          onClick={() => {
+            setSent(null);
+            setWriting(true);
+          }}
+        >
+          Write to us again
+        </QuietButton>
+      )}
+    </>
+  );
+};
+
+const HelpPage: React.FC<{ about: string }> = ({ about }) => {
   const ways = contactMethods();
   return (
     <div className="space-y-8">
       <section className="rounded-3xl border border-border bg-surface-card p-5 sm:p-6 space-y-4">
         <div>
-          <h2 className="font-display text-xl font-bold text-ink">Talk to a person</h2>
+          <h2 className="font-display text-xl font-bold text-ink">Write to us</h2>
           <p className="mt-1 text-base text-ink-muted">
-            {COMPANY.supportHours ? `We answer ${COMPANY.supportHours}. ` : ''}Tell us your Anbarr ID. Never tell anyone your
-            PIN, not even us.
+            A person reads it and answers you.{COMPANY.supportHours && ` We answer ${COMPANY.supportHours}.`}
           </p>
         </div>
-        {hasSupportContact ? (
+        <WriteToUs about={about} />
+        {ways.length > 0 && (
           <div className="grid gap-2.5 sm:grid-cols-3">
             {ways.map((w) => (
               <a
@@ -200,10 +330,6 @@ const HelpPage: React.FC = () => {
               </a>
             ))}
           </div>
-        ) : (
-          <p className="rounded-2xl bg-surface-muted px-4 py-3 text-base text-ink-muted">
-            We are setting up our support number. It will be here soon.
-          </p>
         )}
       </section>
 
@@ -346,6 +472,7 @@ const PrivacyPage: React.FC = () => (
           <><Strong>Your ID, if you send it:</Strong> document type and number, full name, date of birth, nationality and address.</>,
           <><Strong>Your payments:</Strong> amounts, dates, who you paid or were paid by, and the phone numbers used to add or cash out money.</>,
           <><Strong>Your device:</Strong> the address it connects from and basic device details, so we can keep accounts safe.</>,
+          <><Strong>Your messages:</Strong> what you write to us on the Help page, and our answers.</>,
           <>If you turn on fingerprint or face sign-in, your fingerprint or face never leaves your phone.</>,
         ]}
       />
@@ -495,8 +622,17 @@ function applyPageMeta(meta: PageMeta): () => void {
   };
 }
 
-export const InfoPage: React.FC<{ page: InfoPageId; onClose: () => void; onOpen: (page: InfoPageId) => void }> = ({
+interface InfoPageProps {
+  page: InfoPageId;
+  /** Already filled in when somebody asks for help with one payment. */
+  helpAbout?: string;
+  onClose: () => void;
+  onOpen: (page: InfoPageId) => void;
+}
+
+export const InfoPage: React.FC<InfoPageProps> = ({
   page,
+  helpAbout = '',
   onClose,
   onOpen,
 }) => {
@@ -537,7 +673,7 @@ export const InfoPage: React.FC<{ page: InfoPageId; onClose: () => void; onOpen:
           {page !== 'help' && <p className="text-sm text-ink-subtle">Last updated {COMPANY.policiesUpdated}</p>}
         </div>
 
-        {page === 'help' && <HelpPage />}
+        {page === 'help' && <HelpPage about={helpAbout} />}
         {page === 'terms' && <TermsPage />}
         {page === 'privacy' && <PrivacyPage />}
         {page === 'delete-account' && <DeleteAccountPage onOpenApp={onClose} />}

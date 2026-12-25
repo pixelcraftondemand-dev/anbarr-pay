@@ -30,6 +30,7 @@ import { cashOutFee } from './src/lib/fees.ts';
 import { REFUND_HOLD_DAYS } from './src/lib/refundHold.ts';
 import { createAgents, ownDesk } from './server/agents.ts';
 import { createBills } from './server/bills.ts';
+import { createHelp } from './server/help.ts';
 import { createCardsRouter, publicCard, SLE_PER_USD } from './server/cards.ts';
 import type { FeatureDeps } from './server/features.ts';
 import { createFundraiserRouter, fundraiserAdmin, fundraiserIdFrom } from './server/fundraisers.ts';
@@ -588,6 +589,13 @@ export async function createServerApp(options: AppServerOptions = {}) {
     keySuffix: perPhone,
     message: 'Too many tries. Wait a moment and try again.',
   });
+  const helpLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    bucket: 'help:write',
+    keySuffix: perPhone,
+    message: 'We have your messages. Please wait a few minutes before you write again.',
+  });
   const gatewaySessionCreateLimiter = createRateLimiter({
     windowMs: 5 * 60 * 1000,
     max: 60,
@@ -869,6 +877,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       user: publicUser,
       refundHold,
       kycSubmission,
+      helpAnswered: (pulse?.newAnswers ?? 0) > 0,
       agent: agent ? ownDesk(agent) : null,
       // Phones that still have the app version before 2026-12-22 open would break without this.
       linkedBankAccounts: [],
@@ -2654,7 +2663,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ...pulse, approvals: approvals.map(toShopApproval) });
+    const { version, balance, waitingTopUps } = pulse;
+    res.json({ version, balance, waitingTopUps, approvals: approvals.map(toShopApproval) });
   }));
 
   /** What still has to be finished before this account can be deleted. */
@@ -3456,6 +3466,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
   const bills = createBills(features);
   app.use('/api/bills', bills.router);
+
+  const help = createHelp({ ...features, limiter: helpLimiter, getSessionUser });
+  app.use('/api/help', help.router);
 
   app.use('/api/cards', createCardsRouter({
     ...features,
@@ -4783,6 +4796,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         safePay: safePay.admin,
         agents: agents.admin,
         bills: bills.admin,
+        help: help.admin,
         switches: {
           all: async () => {
             const settings = await db.getSettings();

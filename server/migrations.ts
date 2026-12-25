@@ -183,6 +183,22 @@ export const MOBILE_MONEY_SCHEMA = [
      updated_at TEXT NOT NULL
    )`,
   `ALTER TABLE app_settings ENABLE ROW LEVEL SECURITY`,
+  // What people write on the Help page, and the answers.
+  `CREATE TABLE IF NOT EXISTS help_messages (
+     id          TEXT PRIMARY KEY,
+     user_id     TEXT,
+     phone       TEXT NOT NULL,
+     message     TEXT NOT NULL,
+     status      TEXT NOT NULL,
+     answer      TEXT,
+     answered_by TEXT,
+     created_at  TEXT NOT NULL,
+     answered_at TEXT,
+     read_at     TEXT
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_help_messages_status ON help_messages (status, created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_help_messages_user ON help_messages (user_id, created_at)`,
+  `ALTER TABLE help_messages ENABLE ROW LEVEL SECURITY`,
 ];
 
 /**

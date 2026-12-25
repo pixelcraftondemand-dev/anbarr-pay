@@ -61,6 +61,8 @@
 }
 
 .dark {
+  /* The browser's own parts (the calendar in a date field, scroll bars) turn dark too. */
+  color-scheme: dark;
   --color-primary: #3cc1b8;
   --color-primary-hover: #5bd0c8;
   --color-primary-soft: #123a38;
@@ -190,11 +192,19 @@
    icon already takes the size Google's stylesheet gives it, and its name never shows as a word. */
 html:not(.icons-ready) .material-symbols-outlined {
   display: inline-block;
-  font-size: 24px;
   line-height: 1;
   width: 1em;
   height: 1em;
   overflow: hidden;
   white-space: nowrap;
   color: transparent;
+}
+html:not(.icons-ready) .material-symbols-outlined:not([class*='text-[']) {
+  font-size: 24px;
+}
+
+/* Google's stylesheet makes every icon 24px and is stronger than our size classes. This hands the
+   size back to them. */
+.material-symbols-outlined[class*='text-['] {
+  font-size: revert-layer;
 }

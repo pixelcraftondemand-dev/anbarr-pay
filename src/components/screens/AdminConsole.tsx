@@ -1,7 +1,7 @@
 import { ArrowLeft, ChevronRight, CircleAlert, Info, ShieldCheck, Siren, TriangleAlert, type LucideIcon } from 'lucide-react';
 import React, { useCallback, useEffect, useState } from 'react';
 import { formatSLE, getAuthToken } from '../../lib/api';
-import { AgentsTab, BillsTab, HeldTab, SwitchesTab } from '../admin/Desks';
+import { AgentsTab, BillsTab, HeldTab, MessagesTab, SwitchesTab } from '../admin/Desks';
 import { type Call, card, dangerButton, Empty, primaryButton, quietButton, useLoaded, when } from '../admin/kit';
 
 /** The owner's console. It only draws what the server sends; the server decides who may see it. */
@@ -79,6 +79,7 @@ interface Overview {
   toBuy?: number;
   agentsWaiting?: number;
   safePaymentsWaiting?: number;
+  messagesWaiting?: number;
 }
 
 interface AccountDetail {
@@ -99,7 +100,7 @@ interface LogEntry {
 }
 
 const TABS = [
-  'Overview', 'Airtime and electricity', 'Agents', 'Held money', 'On and off', 'Alerts', 'Accounts', 'Payments', 'Fundraisers', 'Log',
+  'Overview', 'Messages', 'Airtime and electricity', 'Agents', 'Held money', 'On and off', 'Alerts', 'Accounts', 'Payments', 'Fundraisers', 'Log',
 ] as const;
 type Tab = (typeof TABS)[number];
 
@@ -239,7 +240,7 @@ const Alerts: React.FC<{ call: Call; onOpenAccount: (id: string) => void }> = ({
         </button>
       </div>
       {error && <Empty>{error}</Empty>}
-      {data && data.alerts.length === 0 && <Empty>{closed ? 'Nothing has been closed yet.' : 'Nothing needs your attention.'}</Empty>}
+      {data && data.alerts.length === 0 && <Empty>{closed ? 'Nothing has been closed yet.' : 'No alerts.'}</Empty>}
       <ul className="divide-y divide-border">
         {data?.alerts.map((a) => (
           <AlertRow key={a.id} alert={a} call={call} onChanged={reload} onOpenAccount={onOpenAccount} />
@@ -693,6 +694,8 @@ const OverviewTab: React.FC<{ call: Call; onTab: (tab: Tab) => void }> = ({ call
   ];
   return (
     <div className="space-y-5">
+      <ForYou data={data} onTab={onTab} />
+
       <button
         type="button"
         onClick={() => onTab('Alerts')}
@@ -707,14 +710,12 @@ const OverviewTab: React.FC<{ call: Call; onTab: (tab: Tab) => void }> = ({ call
               ? `${serious} alert${serious === 1 ? ' needs' : 's need'} you now`
               : open
                 ? `${open} alert${open === 1 ? '' : 's'} to look at when you can`
-                : 'Nothing needs your attention'}
+                : 'No alerts'}
           </span>
           {serious > 0 && open > serious && <span className="text-sm text-ink-muted">{open - serious} less urgent</span>}
         </span>
         <ChevronRight aria-hidden size={20} className="text-ink-subtle" />
       </button>
-
-      <ForYou data={data} onTab={onTab} />
 
       <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-2xl border border-border bg-border lg:grid-cols-4">
         {tiles.map(([label, value, note]) => (
@@ -792,11 +793,13 @@ const OverviewTab: React.FC<{ call: Call; onTab: (tab: Tab) => void }> = ({ call
 
 /** Customers and shops waiting for the owner. Nothing here means nobody waits. */
 const ForYou: React.FC<{ data: Overview; onTab: (tab: Tab) => void }> = ({ data, onTab }) => {
-  const waiting: Array<[number, string, () => void]> = [
-    [data.toBuy ?? 0, 'airtime or electricity to buy', () => onTab('Airtime and electricity')],
-    [data.safePaymentsWaiting ?? 0, 'problems with held money', () => onTab('Held money')],
-    [data.idChecksWaiting ?? 0, 'IDs to check', () => document.getElementById('id-checks')?.scrollIntoView({ behavior: 'smooth' })],
-    [data.agentsWaiting ?? 0, 'shops that want to be agents', () => onTab('Agents')],
+  const some = (count = 0, one: string, more: string) => [count, count === 1 ? one : more] as const;
+  const waiting: Array<[...ReturnType<typeof some>, () => void]> = [
+    [...some(data.messagesWaiting, 'message to answer', 'messages to answer'), () => onTab('Messages')],
+    [...some(data.toBuy, 'airtime or electricity to buy', 'airtime or electricity to buy'), () => onTab('Airtime and electricity')],
+    [...some(data.safePaymentsWaiting, 'problem with held money', 'problems with held money'), () => onTab('Held money')],
+    [...some(data.idChecksWaiting, 'ID to check', 'IDs to check'), () => document.getElementById('id-checks')?.scrollIntoView({ behavior: 'smooth' })],
+    [...some(data.agentsWaiting, 'shop that wants to be an agent', 'shops that want to be agents'), () => onTab('Agents')],
   ];
   const now = waiting.filter(([count]) => count > 0);
   if (now.length === 0) return null;
@@ -1185,6 +1188,7 @@ export const AdminConsole: React.FC<{ onExit: () => void }> = ({ onExit }) => {
       </nav>
       <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6 lg:px-8">
         {tab === 'Overview' && <OverviewTab call={call} onTab={setTab} />}
+        {tab === 'Messages' && <MessagesTab call={call} onOpenAccount={openAccount} />}
         {tab === 'Airtime and electricity' && <BillsTab call={call} onOpenAccount={openAccount} />}
         {tab === 'Agents' && <AgentsTab call={call} onOpenAccount={openAccount} />}
         {tab === 'Held money' && <HeldTab call={call} onOpenAccount={openAccount} />}

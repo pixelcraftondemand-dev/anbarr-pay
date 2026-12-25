@@ -82,7 +82,7 @@ export async function findDeletionBlockers(db: AnbarrDatabase, user: StoredUser)
     blockers.push({
       code: 'ACTIVE_FUNDRAISER',
       title: 'You have a fundraiser that is not closed',
-      fix: 'Open it in Services, close it, and withdraw what was given.',
+      fix: 'Open it in Services, close it, and move the money to your wallet.',
     });
   }
   if (fundraisers.some((f) => f.status === 'completed' && toMinor(f.balance) > 0)) {

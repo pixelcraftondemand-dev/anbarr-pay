@@ -56,7 +56,7 @@ export const PayRequestScreen: React.FC<ScreenProps> = ({ snapshot, openWith, on
               className={`${inputLook} uppercase`}
             />
           </Field>
-          <MainButton type="submit" busy={busy && 'Looking…'} disabled={code.trim().length < 4}>
+          <MainButton type="submit" busy={busy && 'Looking…'} missing={code.trim().length < 4 && 'Type the code first.'}>
             Continue
           </MainButton>
         </form>

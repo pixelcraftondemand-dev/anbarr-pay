@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import type { AgentsAdmin } from './agents.ts';
 import type { BillsAdmin } from './bills.ts';
+import type { HelpAdmin } from './help.ts';
 import type { StoredAgent, StoredUser } from './db.ts';
 import { run } from './features.ts';
 import type { fundraiserAdmin } from './fundraisers.ts';
@@ -77,6 +78,8 @@ interface AdminDeps {
   agents: AgentsAdmin;
   /** Airtime and electricity to buy for customers. */
   bills: BillsAdmin;
+  /** What people wrote on the Help page. */
+  help: HelpAdmin;
   /** What customers can use, and whether it is on. */
   switches: { all(): Promise<Record<Switch, boolean> & { hours: string }>; set(name: Switch, on: boolean): Promise<void> };
 }
@@ -155,7 +158,7 @@ export function createAdminRouter(deps: AdminDeps): Router {
     const now = Date.now();
     const twoWeeks = new Date(now - 13 * DAY).toISOString().slice(0, 10);
     const dayAgo = new Date(now - DAY).toISOString();
-    const [users, signups, flows, pending, held, alerts, sweep, units, idWaiting, toBuy, newAgents, disagreements] = await Promise.all([
+    const [users, signups, flows, pending, held, alerts, sweep, units, idWaiting, toBuy, newAgents, disagreements, questions] = await Promise.all([
       rows(
         `SELECT COUNT(*) AS total, SUM(CASE WHEN created_at >= $1 THEN 1 ELSE 0 END) AS today,
                 SUM(CASE WHEN role = 'merchant' THEN 1 ELSE 0 END) AS merchants,
@@ -185,6 +188,7 @@ export function createAdminRouter(deps: AdminDeps): Router {
       deps.bills.orders('waiting'),
       deps.agents.list('waiting'),
       deps.safePay.problems(),
+      deps.help.list('waiting'),
     ]);
     const days = Array.from({ length: 14 }, (_, i) => new Date(now - (13 - i) * DAY).toISOString().slice(0, 10));
     const open = Object.fromEntries(alerts.map((a) => [a.severity, num(a.n)]));
@@ -213,6 +217,7 @@ export function createAdminRouter(deps: AdminDeps): Router {
       toBuy: toBuy.length,
       agentsWaiting: newAgents.length,
       safePaymentsWaiting: disagreements.length,
+      messagesWaiting: questions.length,
     });
   }));
 
@@ -568,6 +573,18 @@ export function createAdminRouter(deps: AdminDeps): Router {
     await log(req, res, 'safe_payment_settled', order.id,
       `SLE ${order.totalAmount.toFixed(2)} to ${to === 'buyer' ? order.buyerHandle : order.sellerHandle}: ${reason}`);
     return res.json({ ok: true });
+  }));
+
+  // ---------------- what people wrote on the Help page ----------------
+
+  router.get('/messages', run(async (req, res) => {
+    res.json({ messages: await deps.help.list(req.query.view === 'answered' ? 'answered' : 'waiting') });
+  }));
+
+  router.post('/messages/:id/answer', run(async (req, res) => {
+    const message = await deps.help.answer(text(req.params.id, 40), adminOf(res), req.body?.answer);
+    await log(req, res, 'message_answered', message.id, message.userId ? 'Answered in the app' : `Called ${message.phone}`);
+    res.json({ ok: true });
   }));
 
   router.get('/log', run(async (_req, res) => {

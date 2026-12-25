@@ -24,6 +24,7 @@ import {
   idempotencyKeys,
   listings,
   merchantKeys,
+  merchantPayouts,
   meters,
   orders,
   paymentRequests,
@@ -265,6 +266,8 @@ export type WebhookEventType =
   | 'payment.released'
   | 'refund.payout.completed'
   | 'refund.payout.failed'
+  | 'payout.completed'
+  | 'payout.failed'
   | 'webhook.test';
 
 export type WebhookEndpointMode = 'https' | 'sandbox_inbox';
@@ -381,6 +384,39 @@ export interface StoredRailMovement {
   updatedAt: string;
 }
 
+export type MerchantPayoutDestination = 'anbarr_wallet' | 'mobile_money';
+export type MerchantPayoutStatus = 'pending' | 'processing' | 'completed' | 'failed';
+/** Who pays a mobile-money payout's fee: the merchant on top, or the recipient out of the amount. */
+export type MerchantPayoutFeeBearer = 'merchant' | 'recipient';
+
+/** A merchant paying someone from its own balance (server/merchantPayouts.ts). */
+export interface StoredMerchantPayout {
+  id: string;
+  merchantId: string;
+  destination: MerchantPayoutDestination;
+  recipientUserId?: string;
+  recipientHandle?: string;
+  network?: string;
+  phone?: string;
+  /** What the recipient receives. */
+  amount: number;
+  fee: number;
+  feeBearer: MerchantPayoutFeeBearer;
+  /** What leaves the merchant's balance: amount + fee. */
+  debit: number;
+  status: MerchantPayoutStatus;
+  reference?: string;
+  description?: string;
+  metadata?: Record<string, string>;
+  idempotencyKey: string;
+  railMovementId?: string;
+  transactionId?: string;
+  failureReason?: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
 export type FundraiserStatus = 'active' | 'paused' | 'completed' | 'taken_down';
 
 /** A fundraiser. Donations are held in `balance` until the organiser withdraws them. */
@@ -468,6 +504,7 @@ export interface StoredSecurityEvent {
     | 'webhook_deleted'
     | 'mobile_money_deposit'
     | 'mobile_money_withdrawal'
+    | 'merchant_payout'
     | 'escrow_released';
   method: 'pin' | 'biometric' | 'password' | 'gateway' | 'system';
   outcome: 'success' | 'blocked' | 'failure';
@@ -693,6 +730,163 @@ export class AnbarrDatabase {
       return rows.map((r) => this.mapRailMovementRow(r));
     } catch (err) {
       this.wrapDbError('listWaitingPayouts', err);
+    }
+  }
+
+  // ---------------- merchant payouts ----------------
+
+  private mapMerchantPayoutRow(row: typeof merchantPayouts.$inferSelect): StoredMerchantPayout {
+    let metadata: Record<string, string> | undefined;
+    try {
+      metadata = row.metadataJson ? (JSON.parse(row.metadataJson) as Record<string, string>) : undefined;
+    } catch {
+      metadata = undefined;
+    }
+    return {
+      id: row.id,
+      merchantId: row.merchantId,
+      destination: row.destination as MerchantPayoutDestination,
+      recipientUserId: row.recipientUserId ?? undefined,
+      recipientHandle: row.recipientHandle ?? undefined,
+      network: row.network ?? undefined,
+      phone: row.phone ?? undefined,
+      amount: fromMinor(Number(row.amountMinor)),
+      fee: fromMinor(Number(row.feeMinor || 0)),
+      feeBearer: row.feeBearer as MerchantPayoutFeeBearer,
+      debit: fromMinor(Number(row.debitMinor)),
+      status: row.status as MerchantPayoutStatus,
+      reference: row.reference ?? undefined,
+      description: row.description ?? undefined,
+      metadata,
+      idempotencyKey: row.idempotencyKey,
+      railMovementId: row.railMovementId ?? undefined,
+      transactionId: row.transactionId ?? undefined,
+      failureReason: row.failureReason ?? undefined,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      completedAt: row.completedAt ?? undefined,
+    };
+  }
+
+  /** Inserts the payout; false when the merchant already used this idempotency key. */
+  public async insertMerchantPayout(p: StoredMerchantPayout): Promise<boolean> {
+    try {
+      const rows = await this.conn
+        .insert(merchantPayouts)
+        .values({
+          id: p.id,
+          merchantId: p.merchantId,
+          destination: p.destination,
+          recipientUserId: p.recipientUserId ?? null,
+          recipientHandle: p.recipientHandle ?? null,
+          network: p.network ?? null,
+          phone: p.phone ?? null,
+          amountMinor: toMinor(p.amount),
+          feeMinor: toMinor(p.fee),
+          feeBearer: p.feeBearer,
+          debitMinor: toMinor(p.debit),
+          status: p.status,
+          reference: p.reference ?? null,
+          description: p.description ?? null,
+          metadataJson: p.metadata ? JSON.stringify(p.metadata) : null,
+          idempotencyKey: p.idempotencyKey,
+          railMovementId: p.railMovementId ?? null,
+          transactionId: p.transactionId ?? null,
+          failureReason: p.failureReason ?? null,
+          createdAt: p.createdAt,
+          updatedAt: p.updatedAt,
+          completedAt: p.completedAt ?? null,
+        })
+        .onConflictDoNothing()
+        .returning({ id: merchantPayouts.id });
+      return rows.length === 1;
+    } catch (err) {
+      this.wrapDbError('insertMerchantPayout', err);
+    }
+  }
+
+  public async updateMerchantPayout(p: StoredMerchantPayout): Promise<void> {
+    try {
+      await this.conn
+        .update(merchantPayouts)
+        .set({
+          status: p.status,
+          recipientUserId: p.recipientUserId ?? null,
+          recipientHandle: p.recipientHandle ?? null,
+          railMovementId: p.railMovementId ?? null,
+          transactionId: p.transactionId ?? null,
+          failureReason: p.failureReason ?? null,
+          updatedAt: p.updatedAt,
+          completedAt: p.completedAt ?? null,
+        })
+        .where(eq(merchantPayouts.id, p.id));
+    } catch (err) {
+      this.wrapDbError('updateMerchantPayout', err);
+    }
+  }
+
+  public async getMerchantPayout(id: string, opts: { forUpdate?: boolean } = {}): Promise<StoredMerchantPayout | null> {
+    try {
+      const base = this.conn.select().from(merchantPayouts).where(eq(merchantPayouts.id, id));
+      const rows = opts.forUpdate && this.txStorage.getStore() ? await base.for('update') : await base;
+      return rows[0] ? this.mapMerchantPayoutRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getMerchantPayout', err);
+    }
+  }
+
+  public async getMerchantPayoutByKey(merchantId: string, idempotencyKey: string): Promise<StoredMerchantPayout | null> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(merchantPayouts)
+        .where(and(eq(merchantPayouts.merchantId, merchantId), eq(merchantPayouts.idempotencyKey, idempotencyKey)));
+      return rows[0] ? this.mapMerchantPayoutRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getMerchantPayoutByKey', err);
+    }
+  }
+
+  public async listMerchantPayouts(
+    merchantId: string,
+    opts: { reference?: string; status?: string; limit?: number; offset?: number } = {},
+  ): Promise<StoredMerchantPayout[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(merchantPayouts)
+        .where(
+          and(
+            eq(merchantPayouts.merchantId, merchantId),
+            opts.reference ? eq(merchantPayouts.reference, opts.reference) : undefined,
+            opts.status ? eq(merchantPayouts.status, opts.status) : undefined,
+          ),
+        )
+        .orderBy(desc(merchantPayouts.createdAt))
+        .limit(Math.min(100, Math.max(1, opts.limit ?? 25)))
+        .offset(Math.max(0, opts.offset ?? 0));
+      return rows.map((r) => this.mapMerchantPayoutRow(r));
+    } catch (err) {
+      this.wrapDbError('listMerchantPayouts', err);
+    }
+  }
+
+  /** What a merchant has paid out (or is paying out) since {@code sinceIso}, failed payouts excluded. */
+  public async getMerchantPayoutTotalSince(merchantId: string, sinceIso: string): Promise<number> {
+    try {
+      const rows = await this.conn
+        .select({ totalMinor: sql<number>`COALESCE(SUM(${merchantPayouts.debitMinor}), 0)` })
+        .from(merchantPayouts)
+        .where(
+          and(
+            eq(merchantPayouts.merchantId, merchantId),
+            ne(merchantPayouts.status, 'failed'),
+            gte(merchantPayouts.createdAt, sinceIso),
+          ),
+        );
+      return fromMinor(Number(rows[0]?.totalMinor || 0));
+    } catch (err) {
+      this.wrapDbError('getMerchantPayoutTotalSince', err);
     }
   }
 

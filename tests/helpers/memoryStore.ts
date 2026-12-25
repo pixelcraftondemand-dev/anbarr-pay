@@ -10,6 +10,7 @@ import type {
   StoredFundraiserUpdate,
   StoredListing,
   StoredMerchantKey,
+  StoredMerchantPayout,
   StoredMeter,
   StoredOrder,
   StoredPaymentRequest,
@@ -86,6 +87,7 @@ export class MemoryAnbarrDatabase {
   private idempotency = new Map<string, MemoryIdempotencyRow>();
   private railMovements = new Map<string, StoredRailMovement>();
   private railEvents = new Set<string>();
+  private merchantPayouts = new Map<string, StoredMerchantPayout>();
   private fundraisers = new Map<string, StoredFundraiser>();
   private fundraiserDonations = new Map<string, StoredFundraiserDonation>();
   private fundraiserUpdates: StoredFundraiserUpdate[] = [];
@@ -111,6 +113,7 @@ export class MemoryAnbarrDatabase {
       cards: clone(Array.from(this.cards.entries())),
       checkoutSessions: clone(Array.from(this.checkoutSessions.entries())),
       railMovements: clone(Array.from(this.railMovements.entries())),
+      merchantPayouts: clone(Array.from(this.merchantPayouts.entries())),
       fundraisers: clone(Array.from(this.fundraisers.entries())),
       fundraiserDonations: clone(Array.from(this.fundraiserDonations.entries())),
       scaAuths: clone(Array.from(this.scaAuths.entries())),
@@ -129,6 +132,7 @@ export class MemoryAnbarrDatabase {
     this.cards = new Map(snap.cards);
     this.checkoutSessions = new Map(snap.checkoutSessions);
     this.railMovements = new Map(snap.railMovements);
+    this.merchantPayouts = new Map(snap.merchantPayouts);
     this.fundraisers = new Map(snap.fundraisers);
     this.fundraiserDonations = new Map(snap.fundraiserDonations);
     this.scaAuths = new Map(snap.scaAuths);
@@ -222,6 +226,56 @@ export class MemoryAnbarrDatabase {
 
   public async releaseRailWebhookEvent(provider: string, eventId: string): Promise<void> {
     this.railEvents.delete(`${provider}:${eventId}`);
+  }
+
+  // ---------------- merchant payouts ----------------
+
+  public async insertMerchantPayout(p: StoredMerchantPayout): Promise<boolean> {
+    for (const existing of this.merchantPayouts.values()) {
+      if (existing.merchantId === p.merchantId && existing.idempotencyKey === p.idempotencyKey) return false;
+    }
+    this.merchantPayouts.set(p.id, clone(p));
+    return true;
+  }
+
+  public async updateMerchantPayout(p: StoredMerchantPayout): Promise<void> {
+    const existing = this.merchantPayouts.get(p.id);
+    if (existing) this.merchantPayouts.set(p.id, clone({ ...existing, ...p }));
+  }
+
+  public async getMerchantPayout(id: string): Promise<StoredMerchantPayout | null> {
+    const p = this.merchantPayouts.get(id);
+    return p ? clone(p) : null;
+  }
+
+  public async getMerchantPayoutByKey(merchantId: string, idempotencyKey: string): Promise<StoredMerchantPayout | null> {
+    for (const p of this.merchantPayouts.values()) {
+      if (p.merchantId === merchantId && p.idempotencyKey === idempotencyKey) return clone(p);
+    }
+    return null;
+  }
+
+  public async listMerchantPayouts(
+    merchantId: string,
+    opts: { reference?: string; status?: string; limit?: number; offset?: number } = {},
+  ): Promise<StoredMerchantPayout[]> {
+    const offset = Math.max(0, opts.offset ?? 0);
+    const limit = Math.min(100, Math.max(1, opts.limit ?? 25));
+    return Array.from(this.merchantPayouts.values())
+      .filter((p) => p.merchantId === merchantId)
+      .filter((p) => !opts.reference || p.reference === opts.reference)
+      .filter((p) => !opts.status || p.status === opts.status)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(offset, offset + limit)
+      .map((p) => clone(p));
+  }
+
+  public async getMerchantPayoutTotalSince(merchantId: string, sinceIso: string): Promise<number> {
+    let minor = 0;
+    for (const p of this.merchantPayouts.values()) {
+      if (p.merchantId === merchantId && p.status !== 'failed' && p.createdAt >= sinceIso) minor += Math.round(p.debit * 100);
+    }
+    return minor / 100;
   }
 
   /** Test helper: every rail movement. */

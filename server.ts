@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { MonimeRail, monimeConfigFromEnv, verifyMonimeSignature, type MobileMoneyRail } from './server/monime.ts';
 import { accountPhone, createMobileMoney, MobileMoneyError, publicMovement } from './server/mobileMoney.ts';
+import { createMerchantPayouts, PayoutError, publicPayout, type MerchantPayouts } from './server/merchantPayouts.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -93,8 +94,12 @@ const VALID_WEBHOOK_EVENTS: Set<WebhookEventType> = new Set([
   'payment.succeeded',
   'payment.refunded',
   'checkout.session.expired',
+  'payout.completed',
+  'payout.failed',
   'webhook.test',
 ]);
+/** Sent to a key's own webhook even if its endpoint was set up before these events existed. */
+const KEY_WEBHOOK_EVENTS: Set<WebhookEventType> = new Set(['payout.completed', 'payout.failed']);
 const WEBHOOK_RETRY_DELAYS_MS = [5_000, 30_000, 120_000] as const;
 
 export interface AppServerOptions {
@@ -1170,13 +1175,17 @@ export async function createServerApp(options: AppServerOptions = {}) {
     });
 
     const allEndpoints = await db.getWebhooksForUser(ownerId);
+    const activeKeys = specificEndpointId ? [] : await db.getActiveKeysForUser(ownerId);
+    const keyUrls = new Set(activeKeys.map((k) => k.webhookUrl).filter(Boolean));
     const endpoints = allEndpoints.filter(
-      (ep) => ep.active && (!specificEndpointId ? ep.events.includes(eventType) : ep.id === specificEndpointId),
+      (ep) => ep.active && (specificEndpointId
+        ? ep.id === specificEndpointId
+        : ep.events.includes(eventType) || (KEY_WEBHOOK_EVENTS.has(eventType) && keyUrls.has(ep.url))),
     );
 
     const extraUrls = new Set<string>();
     if (!specificEndpointId) {
-      for (const k of await db.getActiveKeysForUser(ownerId)) {
+      for (const k of activeKeys) {
         if (k.webhookUrl && !endpoints.some((ep) => ep.url === k.webhookUrl)) {
           extraUrls.add(k.webhookUrl);
         }
@@ -2739,7 +2748,44 @@ export async function createServerApp(options: AppServerOptions = {}) {
     checkBalanceCap,
     dispatchMerchantWebhookEvent: (merchantId, eventType, payload, sessionId) =>
       dispatchMerchantWebhookEvent(merchantId, eventType, payload, sessionId),
+    onWithdrawalSettled: (m) => merchantPayouts.onWithdrawalSettled(m),
   });
+
+  // Merchant payouts (/api/v1/payouts): a merchant such as ABU pays its sellers from its balance.
+  const merchantPayouts: MerchantPayouts = createMerchantPayouts({
+    db,
+    mobileMoney,
+    newId,
+    cashOutFee: (amount) => computeTransferFee('orange', amount),
+    checkOutflowLimits,
+    checkBalanceCap,
+    findAccountByPhone: (raw) => findAccountByPhone(raw),
+    isHeld: async (userId) => {
+      try {
+        await assertNotHeld(userId);
+        return false;
+      } catch (err) {
+        if (err instanceof AccountHeldError) return true;
+        throw err;
+      }
+    },
+    recordSecurityEvent,
+    dispatchMerchantWebhookEvent: (merchantId, eventType, payload) =>
+      dispatchMerchantWebhookEvent(merchantId, eventType, payload),
+  });
+
+  function sendPayoutError(res: Response, err: unknown) {
+    if (err instanceof PayoutError) {
+      res.status(err.status).json({ error: err.message, payout: err.payout ? publicPayout(err.payout) : undefined });
+      return;
+    }
+    if (err instanceof MobileMoneyError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    console.error('[payouts]', err);
+    res.status(503).json({ error: 'Payouts are temporarily unavailable. Retry with the same Idempotency-Key.' });
+  }
 
   function sendMobileMoneyError(res: Response, err: unknown) {
     if (err instanceof MobileMoneyError) {
@@ -4149,6 +4195,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
           events: [
             'checkout.session.created', 'payment.succeeded', 'payment.failed', 'payment.refunded',
             'payment.released', 'refund.payout.completed', 'refund.payout.failed', 'checkout.session.expired',
+            'payout.completed', 'payout.failed',
           ],
           active: true,
           createdAt,
@@ -4672,6 +4719,52 @@ export async function createServerApp(options: AppServerOptions = {}) {
       escrowHeld: profile.escrowHeldBalance,
       merchantHandle: profile.handle,
     });
+  }));
+
+  // Pays an Anbarr Pay wallet or an Orange Money / Afrimoney number from the merchant's balance.
+  app.post('/api/v1/payouts', requireSecretApiKey, asyncHandler(async (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    try {
+      const key = mobileMoney.idempotencyKeyFrom(req.headers['idempotency-key']);
+      const { payout, created } = await merchantPayouts.createPayout(merchant, req.body, key);
+      res.status(created ? 201 : 200).json({ payout: publicPayout(payout) });
+    } catch (err) {
+      sendPayoutError(res, err);
+    }
+  }));
+
+  // What a payout would cost, so the merchant can show the fee before asking.
+  app.get('/api/v1/payouts/quote', requireSecretApiKey, asyncHandler(async (req, res) => {
+    try {
+      res.json({ quote: merchantPayouts.quote({
+        amount: req.query.amount,
+        destination: req.query.destination,
+        feeBearer: req.query.feeBearer,
+      }) });
+    } catch (err) {
+      sendPayoutError(res, err);
+    }
+  }));
+
+  app.get('/api/v1/payouts', requireSecretApiKey, asyncHandler(async (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    const payouts = await merchantPayouts.listPayouts(merchant, {
+      reference: sanitizeText(req.query.reference, 64) || undefined,
+      status: sanitizeText(req.query.status, 20) || undefined,
+      limit: Number(req.query.limit) || 25,
+      offset: Number(req.query.offset) || 0,
+    });
+    res.json({ payouts: payouts.map(publicPayout) });
+  }));
+
+  app.get('/api/v1/payouts/:payoutId', requireSecretApiKey, asyncHandler(async (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    const payout = await merchantPayouts.getPayout(merchant, sanitizeText(req.params.payoutId, 48).toUpperCase());
+    if (!payout) {
+      res.status(404).json({ error: 'Payout not found.' });
+      return;
+    }
+    res.json({ payout: publicPayout(payout) });
   }));
 
   app.get('/api/v1/webhooks/deliveries', requireSecretApiKey, asyncHandler(async (req, res) => {

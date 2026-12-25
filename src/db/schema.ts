@@ -404,6 +404,44 @@ export const railMovements = pgTable(
   ],
 );
 
+/**
+ * Merchant payouts (/api/v1/payouts): a merchant, such as ABU Marketplace, pays someone out of its
+ * own Anbarr Pay balance, to an Anbarr Pay wallet or (through the rail) an Orange Money or Afrimoney
+ * number. A mobile-money payout rides on a `withdrawal` rail movement of the merchant.
+ */
+export const merchantPayouts = pgTable(
+  'merchant_payouts',
+  {
+    id: text('id').primaryKey(),
+    merchantId: text('merchant_id').notNull(),
+    destination: text('destination').notNull(),
+    recipientUserId: text('recipient_user_id'),
+    recipientHandle: text('recipient_handle'),
+    network: text('network'),
+    phone: text('phone'),
+    amountMinor: bigint('amount_minor', { mode: 'number' }).notNull(),
+    feeMinor: bigint('fee_minor', { mode: 'number' }).notNull().default(0),
+    feeBearer: text('fee_bearer').notNull(),
+    debitMinor: bigint('debit_minor', { mode: 'number' }).notNull(),
+    status: text('status').notNull(),
+    reference: text('reference'),
+    description: text('description'),
+    metadataJson: text('metadata_json'),
+    idempotencyKey: text('idempotency_key').notNull(),
+    railMovementId: text('rail_movement_id'),
+    transactionId: text('transaction_id'),
+    failureReason: text('failure_reason'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+    completedAt: text('completed_at'),
+  },
+  (table) => [
+    uniqueIndex('uq_merchant_payout_key').on(table.merchantId, table.idempotencyKey),
+    index('idx_merchant_payout_reference').on(table.merchantId, table.reference),
+    index('idx_merchant_payout_status').on(table.merchantId, table.status, table.createdAt),
+  ],
+);
+
 /** Rail webhook event ids already applied: the rail retries, so each event is applied once. */
 export const railWebhookEvents = pgTable(
   'rail_webhook_events',

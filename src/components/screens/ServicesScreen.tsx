@@ -119,6 +119,9 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
 
   const [keyLabel, setKeyLabel] = useState('');
   const [keyOrigins, setKeyOrigins] = useState('*');
+  // Editing the allowed sites of an existing key: which key, and the sites as typed.
+  const [editingSitesId, setEditingSitesId] = useState<string | null>(null);
+  const [sitesDraft, setSitesDraft] = useState('');
   const [keyWebhook, setKeyWebhook] = useState('');
   const [creatingKey, setCreatingKey] = useState(false);
 
@@ -437,6 +440,41 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
           onSnapshotUpdate(snapshot, 'API secret key rotated');
         } catch (err) {
           setGatewayError(err instanceof Error ? err.message : 'Unable to rotate API key.');
+        }
+      },
+    });
+  };
+
+  const handleSaveKeySites = (id: string) => {
+    if (!snapshot) return;
+    setGatewayError(null);
+    const targetKey = gatewayKeys.find((k) => k.id === id);
+    const allowedOrigins = sitesDraft
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (allowedOrigins.length === 0) {
+      setGatewayError('Add at least one site, like https://shop.sl.');
+      return;
+    }
+    setScaContext({
+      mode: 'action-sca',
+      identifier: snapshot.user.handle,
+      displayName: snapshot.user.name,
+      biometricsEnrolled: snapshot.user.biometricsEnabled,
+      action: 'key_manage',
+      target: id.toLowerCase(),
+      amount: 0,
+      title: 'Change allowed sites',
+      subtitle: targetKey ? `${targetKey.label} (${targetKey.publicKey})` : id,
+      onAuthorized: async (scaToken) => {
+        try {
+          const res = await api.updateGatewayKey(id, { allowedOrigins, scaToken });
+          setGatewayKeys((prev) => prev.map((k) => (k.id === id ? res.key : k)));
+          setEditingSitesId(null);
+          onSnapshotUpdate(snapshot, 'Allowed sites saved');
+        } catch (err) {
+          setGatewayError(err instanceof Error ? err.message : 'Unable to save the allowed sites.');
         }
       },
     });
@@ -1768,6 +1806,16 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
                                   </button>
                                   <button
                                     type="button"
+                                    onClick={() => {
+                                      setEditingSitesId(k.id);
+                                      setSitesDraft(k.allowedOrigins.join(', '));
+                                    }}
+                                    className="h-9 px-3 rounded-xl border border-border hover:bg-surface-muted text-xs font-semibold text-ink cursor-pointer whitespace-nowrap"
+                                  >
+                                    Edit Sites
+                                  </button>
+                                  <button
+                                    type="button"
                                     onClick={() => void handleRevokeGatewayKey(k.id)}
                                     className="h-9 px-3 rounded-xl text-xs font-semibold text-danger hover:bg-danger-soft cursor-pointer whitespace-nowrap"
                                   >
@@ -1775,6 +1823,43 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
                                   </button>
                                 </div>
                               </div>
+
+                              {editingSitesId === k.id && (
+                                <form
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    handleSaveKeySites(k.id);
+                                  }}
+                                  className="p-3 rounded-xl border border-border bg-surface-card space-y-2"
+                                >
+                                  <label htmlFor={`sites-${k.id}`} className="block text-[11px] font-semibold text-ink-muted">
+                                    Allowed sites, separated by commas. A shop that shows checkout inside its own
+                                    page must be listed by its exact address, for example https://www.shop.sl.
+                                  </label>
+                                  <input
+                                    id={`sites-${k.id}`}
+                                    value={sitesDraft}
+                                    onChange={(e) => setSitesDraft(e.target.value)}
+                                    placeholder="https://www.shop.sl, *"
+                                    className="w-full h-10 px-3 rounded-xl border border-border bg-surface text-sm text-ink font-mono"
+                                  />
+                                  <div className="flex gap-2">
+                                    <button
+                                      type="submit"
+                                      className="h-9 px-3.5 rounded-xl bg-primary hover:bg-primary-hover text-on-primary text-xs font-semibold cursor-pointer"
+                                    >
+                                      Save Sites
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingSitesId(null)}
+                                      className="h-9 px-3 rounded-xl border border-border hover:bg-surface-muted text-xs font-semibold text-ink cursor-pointer"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                </form>
+                              )}
 
                               <pre className="p-3 rounded-xl bg-surface-muted text-[11px] font-mono text-ink-muted overflow-x-auto">
                                 {activeCode}

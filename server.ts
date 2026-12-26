@@ -37,6 +37,34 @@ import { loadIndexTemplate, renderFundraiserHtml } from './server/fundraiserShar
 import { createEmbeddedCheckout, embedAncestors, embedFrameHeaders, EmbedError } from './server/embeddedCheckout.ts';
 import { decideIdCheck, getIdCheck, readIdCheckDetails, saveIdCheck, toSubmissionSummary } from './server/idChecks.ts';
 import { createGuard, looksHostile, type Observed, type Queryable } from './server/guard.ts';
+import {
+  attachStagedMedia,
+  checkImageSize,
+  checkStagedSet,
+  decodeDataUrl,
+  issueChallenge,
+  KYC_MEDIA_KINDS,
+  listStagedMedia,
+  mediaKey,
+  photoCaptureEnabled,
+  purgeKycMedia,
+  readChallenge,
+  readJpeg,
+  SELFIE_KIND,
+  stageImage,
+  type KycMediaKind,
+} from './server/kycMedia.ts';
+import {
+  createDiditSession,
+  customerDeclineReason,
+  diditConfig,
+  evaluateDecision,
+  getProviderSession,
+  latestProviderSession,
+  recordProviderResult,
+  saveProviderSession,
+  verifyDiditSignature,
+} from './server/kycProvider.ts';
 import { deleteAccount, findDeletionBlockers } from './server/accountDeletion.ts';
 import { createIdempotencyMiddleware } from './server/idempotency.ts';
 import {
@@ -411,6 +439,10 @@ export async function createServerApp(options: AppServerOptions = {}) {
   const app = express();
   // Trust loopback & private reverse-proxy hops (Cloud Run / Nginx) so req.ip uses the rightmost untrusted client IP and cannot be trivially spoofed
   app.set('trust proxy', ['loopback', 'linklocal', 'uniquelocal']);
+  // ID photos and the ID provider's results are larger than other requests; only these two paths
+  // take more than 100 KB. (A body read here is not read again by the parser below.)
+  app.use('/api/me/kyc/photos', express.json({ limit: '2mb' }));
+  app.use('/api/webhooks/kyc', express.json({ limit: '1mb' }));
   // Signed webhooks are verified over the exact bytes received, so keep them.
   app.use(express.json({
     limit: '100kb',
@@ -537,6 +569,12 @@ export async function createServerApp(options: AppServerOptions = {}) {
     max: 25,
     bucket: 'auth:pin-verify',
     message: 'Too many PIN verification attempts. Wait a few minutes and try again.',
+  });
+  const kycPhotoLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 40,
+    bucket: 'kyc:photos',
+    message: 'Too many photos sent. Wait a few minutes and try again.',
   });
   const scaLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
@@ -2688,19 +2726,26 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.status(409).json({ error: 'Your ID is already approved. To change it, contact Anbarr Pay support.' });
       return;
     }
+    const details = readIdCheckDetails(req.body, sanitizeText, {
+      name: user.name,
+      phone: validation.phone,
+      idReference: validation.idReference,
+    });
+    const setup = kycSetup();
+    if (setup.photoCapture) {
+      // In-app photos: the ID and the prompted selfie must all be here before the check is sent.
+      const ready = checkStagedSet(await listStagedMedia(monitorStore, user.id), details.documentType);
+      if (ready.ok === false) {
+        res.status(400).json({ error: ready.error });
+        return;
+      }
+    }
+    const submittedAt = Date.now();
     user.phone = validation.phone;
     user.idReference = validation.idReference;
     await db.updateUserSecurityState(user);
-    await saveIdCheck(
-      monitorStore,
-      user.id,
-      readIdCheckDetails(req.body, sanitizeText, {
-        name: user.name,
-        phone: validation.phone,
-        idReference: validation.idReference,
-      }),
-      Date.now(),
-    );
+    await saveIdCheck(monitorStore, user.id, details, submittedAt);
+    if (setup.photoCapture) await attachStagedMedia(monitorStore, user.id, submittedAt);
     await recordSecurityEvent(
       user.id,
       'kyc_submitted',
@@ -2708,8 +2753,200 @@ export async function createServerApp(options: AppServerOptions = {}) {
       'success',
       `ID sent for a check (${validation.idReference.slice(0, 4)}••••)`,
     );
+    let verificationUrl: string | undefined;
+    if (setup.provider) {
+      // A failure here leaves the details waiting; the app offers "Continue the ID check" to retry.
+      verificationUrl = await startProviderCheck(req, user.id, submittedAt).catch((err) => {
+        console.error('[kyc] provider check could not start:', err instanceof Error ? err.message : err);
+        return undefined;
+      });
+    }
     const snapshot = await buildSnapshot(user);
-    res.json({ snapshot, kycSubmission: snapshot.kycSubmission });
+    res.json({ snapshot, kycSubmission: snapshot.kycSubmission, ...(verificationUrl ? { verificationUrl } : {}) });
+  }));
+
+  // ---------------- ID photos, selfie prompts and the ID provider ----------------
+  // All of this is off by default: KYC_PROVIDER=didit (with its keys) or KYC_PHOTO_CAPTURE=on
+  // (with KYC_MEDIA_KEY). A provider, when set, does the photos itself, so in-app capture stays off.
+
+  function kycSetup() {
+    const provider = monitorStore ? diditConfig() : null;
+    return {
+      provider,
+      photoCapture: !provider && !!monitorStore && photoCaptureEnabled(),
+    };
+  }
+
+  const siteOrigin = (req: Request) =>
+    IS_PROD ? (process.env.PUBLIC_SITE_URL?.trim() || 'https://anbarrpay.com') : `${req.protocol}://${req.get('host')}`;
+
+  async function startProviderCheck(req: Request, userId: string, submittedAt: number): Promise<string> {
+    const config = diditConfig();
+    if (!config || !monitorStore) throw new Error('No ID provider is set up');
+    const session = await createDiditSession(config, userId, `${siteOrigin(req)}/?kyc=done`);
+    await saveProviderSession(monitorStore, { sessionId: session.sessionId, userId, submittedAt }, Date.now());
+    return session.url;
+  }
+
+  app.get('/api/me/kyc/setup', requireAuth, asyncHandler(async (_req, res) => {
+    const user = res.locals.user as StoredUser;
+    const setup = kycSetup();
+    let staged: KycMediaKind[] = [];
+    let providerCheckOpen = false;
+    if (monitorStore && setup.photoCapture) {
+      staged = (await listStagedMedia(monitorStore, user.id)).map((m) => m.kind);
+    }
+    if (monitorStore && setup.provider && user.kycTier !== 'verified') {
+      const check = await getIdCheck(monitorStore, user.id);
+      if (check?.status === 'pending') {
+        const session = await latestProviderSession(monitorStore, user.id, check.submittedAt);
+        providerCheckOpen = !session || !['Approved', 'Declined', 'In Review'].includes(session.status);
+      }
+    }
+    res.json({ photoCapture: setup.photoCapture, provider: setup.provider ? 'didit' : null, staged, providerCheckOpen });
+  }));
+
+  app.post('/api/me/kyc/challenge', requireAuth, kycPhotoLimiter, asyncHandler(async (_req, res) => {
+    const user = res.locals.user as StoredUser;
+    const key = mediaKey();
+    if (!kycSetup().photoCapture || !key) {
+      res.status(404).json({ error: 'Not found.' });
+      return;
+    }
+    res.json(issueChallenge(key, user.id, Date.now()));
+  }));
+
+  app.post('/api/me/kyc/photos', requireAuth, kycPhotoLimiter, asyncHandler(async (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const key = mediaKey();
+    if (!monitorStore || !kycSetup().photoCapture || !key) {
+      res.status(404).json({ error: 'Not found.' });
+      return;
+    }
+    if (user.kycTier === 'verified') {
+      res.status(409).json({ error: 'Your ID is already approved.' });
+      return;
+    }
+    const kind = String(req.body?.kind ?? '') as KycMediaKind;
+    if (!KYC_MEDIA_KINDS.includes(kind)) {
+      res.status(400).json({ error: 'Unknown photo.' });
+      return;
+    }
+    let challenge: string | null = null;
+    if (kind.startsWith('selfie')) {
+      // A selfie frame counts only inside a challenge the server issued, for a step it asked for.
+      const now = Date.now();
+      const read = readChallenge(key, req.body?.challengeToken, user.id, now);
+      if (!read || !read.steps.some((step) => SELFIE_KIND[step] === kind)) {
+        res.status(400).json({ error: 'The selfie took too long. Please start it again.' });
+        return;
+      }
+      challenge = `${read.steps.join(',')}|${read.issuedAt}`;
+    }
+    const raw = decodeDataUrl(req.body?.image);
+    if (!raw) {
+      res.status(400).json({ error: 'Send the photo as a JPEG image.' });
+      return;
+    }
+    const jpeg = readJpeg(raw);
+    if (jpeg.ok === false) {
+      res.status(400).json({ error: jpeg.error });
+      return;
+    }
+    const sizeProblem = checkImageSize(kind, jpeg.width, jpeg.height);
+    if (sizeProblem) {
+      res.status(400).json({ error: sizeProblem });
+      return;
+    }
+    await stageImage(monitorStore, key, { userId: user.id, kind, jpeg: jpeg.jpeg, width: jpeg.width, height: jpeg.height, challenge }, Date.now());
+    res.json({ staged: (await listStagedMedia(monitorStore, user.id)).map((m) => m.kind) });
+  }));
+
+  app.post('/api/me/kyc/provider-session', requireAuth, asyncHandler(async (req, res) => {
+    const user = res.locals.user as StoredUser;
+    if (!monitorStore || !kycSetup().provider) {
+      res.status(404).json({ error: 'Not found.' });
+      return;
+    }
+    const check = await getIdCheck(monitorStore, user.id);
+    if (user.kycTier === 'verified' || check?.status !== 'pending') {
+      res.status(409).json({ error: 'There is no ID check waiting to be finished.' });
+      return;
+    }
+    try {
+      res.json({ verificationUrl: await startProviderCheck(req, user.id, check.submittedAt) });
+    } catch (err) {
+      console.error('[kyc] provider check could not start:', err instanceof Error ? err.message : err);
+      res.status(503).json({ error: 'The ID check could not start. Please try again in a few minutes.' });
+    }
+  }));
+
+  // Didit results. Signed with HMAC-SHA256 over the sorted JSON body; each event applied once.
+  app.post('/api/webhooks/kyc/didit', asyncHandler(async (req, res) => {
+    const config = diditConfig();
+    if (!config || !monitorStore) {
+      res.status(404).json({ error: 'Not found.' });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const signed = verifyDiditSignature(
+      config.webhookSecret,
+      body,
+      { signature: req.get('x-signature-v2'), timestamp: req.get('x-timestamp') },
+      Math.floor(Date.now() / 1000),
+    );
+    if (!signed) {
+      res.status(401).json({ error: 'invalid_signature' });
+      return;
+    }
+    const sessionId = String(body.session_id ?? '');
+    const status = String(body.status ?? '');
+    const eventId = String(body.event_id ?? '');
+    const session = sessionId ? await getProviderSession(monitorStore, sessionId) : null;
+    // Sessions from another copy of the app (or already handled events) are acknowledged and ignored.
+    if (!session || (eventId && session.lastEventId === eventId)) {
+      res.json({ ok: true });
+      return;
+    }
+    if (body.vendor_data !== undefined && String(body.vendor_data) !== session.userId) {
+      console.error('[kyc] Didit session account does not match', sessionId);
+      res.json({ ok: true });
+      return;
+    }
+    const check = await getIdCheck(monitorStore, session.userId);
+    const current = !!check && check.status === 'pending' && check.submittedAt === session.submittedAt;
+    const { verdict, summary } = current
+      ? evaluateDecision(status, body.decision, {
+          idReference: check!.idReference,
+          fullLegalName: check!.fullLegalName,
+          dateOfBirth: check!.dateOfBirth,
+        })
+      : { verdict: null, summary: null };
+    const at = Date.now();
+    await recordProviderResult(monitorStore, sessionId, { status, verdict, summary, eventId }, at);
+    if (!current || !config.autoDecide || !summary) {
+      res.json({ ok: true });
+      return;
+    }
+    const closeIdAlert = (resolution: 'confirmed' | 'harmless') =>
+      monitorStore!.query(
+        `UPDATE guard_alerts SET status = 'closed', resolution = $1, closed_at = $2, closed_by = 'didit'
+          WHERE rule = 'id_waiting' AND subject = $3 AND status <> 'closed'`,
+        [resolution, at, session.userId],
+      );
+    if (verdict === 'approve' && (await decideIdCheck(monitorStore, session.userId, 'verified', 'didit', null, at))) {
+      const target = await db.getUserById(session.userId);
+      if (target) {
+        target.kycTier = 'verified';
+        await db.updateUserSecurityState(target);
+        await recordSecurityEvent(target.id, 'kyc_verified', 'system', 'success', 'ID and selfie checked; higher limits on');
+      }
+      await closeIdAlert('harmless');
+    } else if (verdict === 'decline' && (await decideIdCheck(monitorStore, session.userId, 'rejected', 'didit', customerDeclineReason(summary), at))) {
+      await recordSecurityEvent(session.userId, 'kyc_declined', 'system', 'failure', 'ID check declined');
+      await closeIdAlert('confirmed');
+    }
+    res.json({ ok: true });
   }));
 
   app.get('/api/transactions', requireAuth, asyncHandler(async (req, res) => {
@@ -2952,6 +3189,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
       ),
     );
     await guard?.sweep().catch((err) => console.error('[guard] daily check failed:', err));
+    if (monitorStore) {
+      await purgeKycMedia(monitorStore, Date.now()).catch((err) => console.error('[kyc] old ID photos could not be removed:', err));
+    }
     res.json({ resent, settled, refundHolds, webhooks: webhooks.length });
   }));
   // Operator check of the Monime connection. Never returns the token, Space id or secret.

@@ -34,6 +34,9 @@ import type {
   WebhookEndpointMode,
   WebhookEventType,
   WorkspaceSnapshot,
+  KycPhotoKind,
+  KycSelfieStep,
+  KycSetup,
 } from '../types';
 
 import { isCompleteNumber, networkFromStart } from './networks';
@@ -330,13 +333,35 @@ export const api = {
     city?: string;
     documentType?: KycDocumentType;
   }) {
-    return request<{ kycSubmission: KycSubmissionSummary; snapshot: WorkspaceSnapshot }>(
+    return request<{ kycSubmission: KycSubmissionSummary; snapshot: WorkspaceSnapshot; verificationUrl?: string }>(
       '/api/me/kyc',
       {
         method: 'PATCH',
         body: JSON.stringify(payload),
       },
     );
+  },
+
+  /** Which ID check this site runs: photos taken in the app, a provider's page, or typed details only. */
+  getKycSetup() {
+    return request<KycSetup>('/api/me/kyc/setup');
+  },
+
+  /** The selfie prompts, in the order the server picked. */
+  startKycSelfie() {
+    return request<{ token: string; steps: KycSelfieStep[] }>('/api/me/kyc/challenge', { method: 'POST' });
+  },
+
+  uploadKycPhoto(payload: { kind: KycPhotoKind; image: string; challengeToken?: string }) {
+    return request<{ staged: KycPhotoKind[] }>('/api/me/kyc/photos', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** Opens (or reopens) the provider's ID check for the details already sent. */
+  startKycProviderCheck() {
+    return request<{ verificationUrl: string }>('/api/me/kyc/provider-session', { method: 'POST' });
   },
 
   getLinkedBankAccounts() {

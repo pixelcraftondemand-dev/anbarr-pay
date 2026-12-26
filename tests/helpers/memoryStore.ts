@@ -22,6 +22,7 @@ import type {
   StoredTransaction,
   StoredUser,
   StoredWalletLink,
+  StoredEmbedChallenge,
   StoredWebhookDelivery,
   StoredWebhookEndpoint,
   WebAuthnChallengeRecord,
@@ -90,6 +91,7 @@ export class MemoryAnbarrDatabase {
   private railEvents = new Set<string>();
   private merchantPayouts = new Map<string, StoredMerchantPayout>();
   private walletLinks = new Map<string, StoredWalletLink>();
+  private embedChallenges = new Map<string, StoredEmbedChallenge>();
   private fundraisers = new Map<string, StoredFundraiser>();
   private fundraiserDonations = new Map<string, StoredFundraiserDonation>();
   private fundraiserUpdates: StoredFundraiserUpdate[] = [];
@@ -254,6 +256,32 @@ export class MemoryAnbarrDatabase {
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .slice(0, 5)
       .map((l) => clone(l));
+  }
+
+  // ---------------- embedded checkout codes ----------------
+
+  public async insertEmbedChallenge(c: StoredEmbedChallenge): Promise<void> {
+    this.embedChallenges.set(c.id, clone(c));
+  }
+
+  public async updateEmbedChallenge(c: StoredEmbedChallenge): Promise<void> {
+    const existing = this.embedChallenges.get(c.id);
+    if (existing) this.embedChallenges.set(c.id, clone({ ...existing, ...c }));
+  }
+
+  public async getEmbedChallenge(id: string): Promise<StoredEmbedChallenge | null> {
+    const c = this.embedChallenges.get(id);
+    return c ? clone(c) : null;
+  }
+
+  public async countEmbedChallengesForSession(sessionId: string): Promise<number> {
+    return Array.from(this.embedChallenges.values()).filter((c) => c.sessionId === sessionId).length;
+  }
+
+  public async countEmbedChallengesForIdentifier(identifierHash: string, sinceIso: string): Promise<number> {
+    return Array.from(this.embedChallenges.values()).filter(
+      (c) => c.identifierHash === identifierHash && c.createdAt >= sinceIso,
+    ).length;
   }
 
   // ---------------- merchant payouts ----------------

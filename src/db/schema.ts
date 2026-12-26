@@ -468,6 +468,37 @@ export const merchantWalletLinks = pgTable(
   ],
 );
 
+/**
+ * One-time codes for paying inside a shop's page (server/embeddedCheckout.ts). The buyer names
+ * their account by phone or email on the embedded checkout; a code goes to that account, and once
+ * it is checked the row carries a short-lived token that lets the buyer confirm this one payment
+ * with their PIN or passkey. `user_id` is empty when nothing matched: the checkout answers the
+ * same either way. Codes and tokens are stored only as hashes.
+ */
+export const embeddedCheckoutChallenges = pgTable(
+  'embedded_checkout_challenges',
+  {
+    id: text('id').primaryKey(),
+    sessionId: text('session_id').notNull(),
+    userId: text('user_id'),
+    identifierHash: text('identifier_hash').notNull(),
+    channel: text('channel').notNull(),
+    codeHash: text('code_hash').notNull(),
+    codeSalt: text('code_salt').notNull(),
+    attempts: integer('attempts').notNull().default(0),
+    payAttempts: integer('pay_attempts').notNull().default(0),
+    tokenHash: text('token_hash'),
+    createdAt: text('created_at').notNull(),
+    expiresAt: text('expires_at').notNull(),
+    verifiedAt: text('verified_at'),
+    usedAt: text('used_at'),
+  },
+  (table) => [
+    index('idx_embed_challenge_session').on(table.sessionId),
+    index('idx_embed_challenge_identifier').on(table.identifierHash, table.createdAt),
+  ],
+);
+
 /** Rail webhook event ids already applied: the rail retries, so each event is applied once. */
 export const railWebhookEvents = pgTable(
   'rail_webhook_events',

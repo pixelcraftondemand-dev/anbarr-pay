@@ -152,6 +152,26 @@ export const MOBILE_MONEY_SCHEMA = [
   `CREATE INDEX IF NOT EXISTS idx_wallet_link_candidate ON merchant_wallet_links (candidate_user_id, status)`,
   `CREATE INDEX IF NOT EXISTS idx_wallet_link_merchant ON merchant_wallet_links (merchant_id, reference)`,
   `ALTER TABLE merchant_wallet_links ENABLE ROW LEVEL SECURITY`,
+  // Paying inside a shop's page (server/embeddedCheckout.ts): one-time codes, stored as hashes.
+  `CREATE TABLE IF NOT EXISTS embedded_checkout_challenges (
+     id              TEXT PRIMARY KEY,
+     session_id      TEXT NOT NULL,
+     user_id         TEXT,
+     identifier_hash TEXT NOT NULL,
+     channel         TEXT NOT NULL,
+     code_hash       TEXT NOT NULL,
+     code_salt       TEXT NOT NULL,
+     attempts        INTEGER NOT NULL DEFAULT 0,
+     pay_attempts    INTEGER NOT NULL DEFAULT 0,
+     token_hash      TEXT,
+     created_at      TEXT NOT NULL,
+     expires_at      TEXT NOT NULL,
+     verified_at     TEXT,
+     used_at         TEXT
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_embed_challenge_session ON embedded_checkout_challenges (session_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_embed_challenge_identifier ON embedded_checkout_challenges (identifier_hash, created_at)`,
+  `ALTER TABLE embedded_checkout_challenges ENABLE ROW LEVEL SECURITY`,
   // Deleted accounts (server/accountDeletion.ts): who the kept payment records belonged to.
   `CREATE TABLE IF NOT EXISTS closed_accounts (
      user_id    TEXT PRIMARY KEY,

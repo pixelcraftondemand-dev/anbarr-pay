@@ -9,7 +9,7 @@ import {
   type StoredUser,
 } from './db.ts';
 import { KYC_TIER_LIMITS } from './kyc.ts';
-import { MobileMoneyError, networkFor, publicMovement, sierraLeonePhone, type MobileMoney } from './mobileMoney.ts';
+import { publicMovement, type MobileMoney } from './mobileMoney.ts';
 import { createRateLimiter, sanitizeText } from './security.ts';
 
 /**
@@ -18,14 +18,8 @@ import { createRateLimiter, sanitizeText } from './security.ts';
  * Money: a donation from a wallet debits the donor and adds to the fundraiser's held balance in
  * one database transaction; a donation from a phone (Orange Money / Afrimoney through the rail)
  * is added once the rail confirms it (server/mobileMoney.ts). Only the organiser can move the
- * held balance into their own wallet, within their account limits. Anbarr Pay takes no fee on
- * either side.
- *
- * Fees outside Anbarr Pay's ledger: Monime takes its collection fee for a phone donation from
- * Anbarr Pay's Monime account, not from the donor or the fundraiser, so the fundraiser is credited
- * the full amount. Cashing out from the wallet to Orange Money or Afrimoney costs the usual 1%.
- * With FUNDRAISER_FREE_CASHOUT=true the organiser can also send fundraiser money straight to a
- * phone with no fee; Anbarr Pay then pays Monime's payout fee itself.
+ * held balance into their own wallet, within their account limits. Cashing out from the wallet to
+ * Orange Money or Afrimoney then costs the normal 1% cash-out fee.
  */
 
 export const FUNDRAISER_CATEGORIES = ['Medical', 'Education', 'Emergency', 'Community', 'Business', 'Faith', 'Funeral', 'Other'] as const;
@@ -45,11 +39,6 @@ export interface FundraiserDeps {
   mobileMoney: MobileMoney;
   /** Whether phones can give to this organiser's fundraisers (the rail is on for them). */
   phoneGivingFor: (organiser: StoredUser | null) => boolean;
-  /**
-   * FUNDRAISER_FREE_CASHOUT: the organiser may send fundraiser money straight to their Orange
-   * Money or Afrimoney with no fee. Off by default because Anbarr Pay pays Monime's payout fee.
-   */
-  freeCashout?: boolean;
   requireAuth: (req: Request, res: Response, next: NextFunction) => void;
   getSessionUser: (req: Request) => Promise<StoredUser | null>;
   idemp: (scope: string, required?: boolean) => (req: Request, res: Response, next: NextFunction) => void;
@@ -206,11 +195,6 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
     return f;
   }
 
-  /** Whether this organiser can send fundraiser money straight to a phone, fee-free. */
-  function freeCashoutFor(organiser: StoredUser | null): boolean {
-    return Boolean(deps.freeCashout) && deps.phoneGivingFor(organiser);
-  }
-
   async function ownFundraiser(req: Request, res: Response) {
     const user = res.locals.user as StoredUser;
     const f = await db.getFundraiserById(fundraiserIdFrom(req.params.id));
@@ -248,7 +232,6 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
       contributions: contributions.map(toPublicContribution),
       updates: updates.map((u) => ({ id: u.id, body: u.body, createdAt: u.createdAt })),
       mobileMoney: deps.phoneGivingFor(organiser),
-      freeCashout: Boolean(viewer && viewer.id === f.organiserId && freeCashoutFor(organiser)),
     });
   }));
 
@@ -405,30 +388,13 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
     res.status(201).json({ update: { id: update.id, body: update.body, createdAt: update.createdAt } });
   }));
 
-  /**
-   * Moves held donations into the organiser's own wallet. With `to: 'phone'` (only when free
-   * cash-out is on) the same amount then goes on from the wallet to the organiser's Orange Money
-   * or Afrimoney with no fee.
-   */
+  /** Moves held donations into the organiser's own wallet. */
   router.post('/:id/withdraw', deps.walletSensitiveLimiter, requireAuth, deps.idemp('fundraiser:withdraw'), run(async (req, res) => {
     const { user, f } = await ownFundraiser(req, res);
     const amount = parseAmount(req.body?.amount, MAX_GOAL);
     if (amount === null) throw new FundraiserError('Enter an amount to withdraw.');
     if (f.status === 'taken_down') {
       throw new FundraiserError('Withdrawals are stopped while Anbarr Pay reviews this fundraiser. Contact support.', 409);
-    }
-    let cashOut: { phone: string; channel: string } | null = null;
-    if (req.body?.to === 'phone') {
-      if (!freeCashoutFor(user)) {
-        throw new FundraiserError('Sending straight to mobile money is not available. Withdraw to your wallet instead.', 409);
-      }
-      try {
-        const phone = sierraLeonePhone(req.body?.phone);
-        cashOut = { phone, channel: networkFor(req.body?.channel, phone) };
-      } catch (err) {
-        if (err instanceof MobileMoneyError) throw new FundraiserError(err.message, err.status);
-        throw err;
-      }
     }
     const sca = await deps.consumeAndVerifySca(
       user.id,
@@ -487,41 +453,10 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
       await db.insertTransaction(tx);
       return { tx, fresh, organiser };
     });
-    if (!cashOut) {
-      res.status(201).json({
-        transaction: result.tx,
-        campaign: toPublicCampaign(result.fresh, user.id),
-        snapshot: await deps.buildSnapshot(result.organiser),
-      });
-      return;
-    }
-
-    // The money is in the wallet now. Send it on to the phone with no fee: Anbarr Pay pays
-    // Monime's payout fee. If the payout cannot start, the money simply stays in the wallet.
-    let movement: ReturnType<typeof publicMovement> | null = null;
-    let cashOutError: string | null = null;
-    try {
-      const key = deps.mobileMoney.idempotencyKeyFrom(req.headers['idempotency-key']);
-      const m = await deps.mobileMoney.startWithdrawal(result.organiser, {
-        channel: cashOut.channel,
-        phone: cashOut.phone,
-        amount,
-        fee: 0,
-        idempotencyKey: `fundraiser-cashout:${f.id}:${key}`,
-      });
-      movement = publicMovement(m);
-      if (m.status === 'failed') cashOutError = m.failureReason ?? 'The mobile-money network did not accept the payout.';
-    } catch (err) {
-      if (!(err instanceof MobileMoneyError)) console.error('[fundraisers] cash-out could not start:', err);
-      cashOutError = err instanceof MobileMoneyError ? err.message : 'Mobile money is temporarily unavailable.';
-    }
-    const organiser = (await db.getUserById(user.id))!;
     res.status(201).json({
       transaction: result.tx,
-      movement,
-      cashOutError,
       campaign: toPublicCampaign(result.fresh, user.id),
-      snapshot: await deps.buildSnapshot(organiser),
+      snapshot: await deps.buildSnapshot(result.organiser),
     });
   }));
 

@@ -3685,8 +3685,6 @@ export async function createServerApp(options: AppServerOptions = {}) {
     db,
     mobileMoney,
     phoneGivingFor: (organiser) => mobileMoney.available() && mayUseMobileMoney(organiser),
-    // Off by default: when on, Anbarr Pay pays Monime's payout fee on fundraiser cash-outs.
-    freeCashout: process.env.FUNDRAISER_FREE_CASHOUT?.trim() === 'true',
     requireAuth,
     getSessionUser,
     idemp,

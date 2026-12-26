@@ -396,7 +396,7 @@ const StartFundraiserForm: React.FC<{
         </button>
       </div>
       <p className="text-xs text-ink-muted">
-        Donations are held on your fundraiser until you withdraw them. Anbarr Pay takes no fee on donations or on moving them to your wallet.
+        Donations are held on your fundraiser until you withdraw them to your wallet. Cashing out from your wallet to Orange Money or Afrimoney costs 1%.
       </p>
     </form>
   );

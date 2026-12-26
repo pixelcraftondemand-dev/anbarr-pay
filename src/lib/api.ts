@@ -636,8 +636,6 @@ export const api = {
       updates: FundraiserUpdate[];
       /** Whether visitors can give from an Orange Money or Afrimoney phone. */
       mobileMoney: boolean;
-      /** Organiser only: whether they can send the money straight to their phone with no fee. */
-      freeCashout?: boolean;
     }>(`/api/fundraisers/${encodeURIComponent(id)}`);
   },
 
@@ -687,24 +685,10 @@ export const api = {
     });
   },
 
-  /**
-   * Moves money the fundraiser holds into the organiser's own wallet, or with `to: 'phone'` on
-   * to their Orange Money or Afrimoney with no fee (only when the server offers free cash-out).
-   */
-  withdrawFromFundraiser(
-    id: string,
-    payload: { amount: number; scaToken: string; idempotencyKey: string; to?: 'wallet' | 'phone'; phone?: string },
-  ) {
+  /** Moves money the fundraiser holds into the organiser's own wallet. */
+  withdrawFromFundraiser(id: string, payload: { amount: number; scaToken: string; idempotencyKey: string }) {
     const { idempotencyKey, ...body } = payload;
-    return request<{
-      transaction: LedgerTransaction;
-      /** Set when the money went on to a phone. */
-      movement?: MobileMoneyMovement | null;
-      /** Why the phone payout did not start; the money stayed in the wallet. */
-      cashOutError?: string | null;
-      campaign: FundraiserCampaign;
-      snapshot: WorkspaceSnapshot;
-    }>(
+    return request<{ transaction: LedgerTransaction; campaign: FundraiserCampaign; snapshot: WorkspaceSnapshot }>(
       `/api/fundraisers/${encodeURIComponent(id)}/withdraw`,
       { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify(body) },
     );

@@ -6,6 +6,7 @@ import { guardId, UNITS, type Guard, type Queryable } from './guard.ts';
 import { decideIdCheck, getIdCheck, listIdChecks } from './idChecks.ts';
 import { listSubmittedMedia, mediaKey, readMedia } from './kycMedia.ts';
 import { latestProviderSession } from './kycProvider.ts';
+import { exportFileName, readExportFilter, writeTransactionsCsv } from './transactionExport.ts';
 
 /**
  * The owner's console. Who may enter is decided only here (isAdminAccount), and the person must
@@ -417,6 +418,51 @@ export function createAdminRouter(deps: AdminDeps): Router {
       [offsetOf(req)],
     );
     res.json({ payments: list.slice(0, PAGE).map(toPayment), more: list.length > PAGE });
+  }));
+
+  /**
+   * Every transaction as a CSV file that opens in Excel or Google Sheets. Only an admin with the
+   * console open (PIN entered) gets here; everyone else already got "not found" or "enter your
+   * PIN" above. Each download is written to the admin log with its filters before any row is sent.
+   */
+  router.get('/transactions/export', run(async (req, res) => {
+    const filter = readExportFilter(req.query as Record<string, unknown>);
+    if ('error' in filter) return res.status(400).json({ error: filter.error });
+    const scope = [
+      filter.type ? `type ${filter.type}` : 'all types',
+      filter.from || filter.to ? `${filter.from ?? 'start'} to ${filter.to ?? 'today'}` : 'all dates',
+    ].join(', ');
+    await log(req, res, 'transactions_exported', null, `Downloaded transactions (${scope})`);
+
+    res.status(200);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${exportFileName(filter)}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    // Waits when the connection is full, and stops reading the ledger if the admin cancels.
+    const write = (chunk: string) => {
+      if (res.destroyed) throw new Error('The download was closed.');
+      if (res.write(chunk)) return undefined;
+      return new Promise<void>((resolve, reject) => {
+        const drained = () => {
+          res.off('close', closed);
+          resolve();
+        };
+        const closed = () => {
+          res.off('drain', drained);
+          reject(new Error('The download was closed.'));
+        };
+        res.once('drain', drained);
+        res.once('close', closed);
+      });
+    };
+    try {
+      await writeTransactionsCsv(store, filter, write);
+      res.end();
+    } catch (err) {
+      // Headers are gone, so a half file must not look complete: cut the connection instead.
+      console.error('[admin] transaction export failed', err);
+      res.destroy(err as Error);
+    }
   }));
 
   // ---------------- merchant payouts: which merchants may pay out through /api/v1/payouts ----------------

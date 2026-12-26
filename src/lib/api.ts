@@ -12,6 +12,7 @@ import type {
   FundraiserUpdate,
   GatewayCheckoutSession,
   ShopApproval,
+  WalletLinkRequest,
   IntegrationOverview,
   KycDocumentType,
   KycSubmissionSummary,
@@ -974,6 +975,24 @@ export const api = {
 
   listShopApprovals() {
     return request<{ requests: ShopApproval[] }>('/api/shop-approvals');
+  },
+
+  listWalletLinks() {
+    return request<{ requests: WalletLinkRequest[] }>('/api/wallet-links');
+  },
+
+  approveWalletLink(linkId: string, pin: string) {
+    return request<{ approved: boolean }>(
+      `/api/wallet-links/${encodeURIComponent(linkId)}/approve`,
+      { method: 'POST', body: JSON.stringify({ pin }) },
+    );
+  },
+
+  declineWalletLink(linkId: string) {
+    return request<{ declined: boolean }>(
+      `/api/wallet-links/${encodeURIComponent(linkId)}/decline`,
+      { method: 'POST' },
+    );
   },
 
   declineShopApproval(sessionId: string) {

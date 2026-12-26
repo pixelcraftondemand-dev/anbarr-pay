@@ -691,7 +691,7 @@ const AccountView: React.FC<{ call: Call; id: string; onBack: () => void }> = ({
 
 // ---------------- overview ----------------
 
-const OverviewTab: React.FC<{ call: Call; onTab: (tab: Tab) => void }> = ({ call, onTab }) => {
+const OverviewTab: React.FC<{ call: Call; loadPhoto: LoadPhoto; onTab: (tab: Tab) => void }> = ({ call, loadPhoto, onTab }) => {
   const { data, error, reload } = useLoaded<Overview>(call, '/overview');
   const [checking, setChecking] = useState(false);
   const [problem, setProblem] = useState('');
@@ -810,7 +810,7 @@ const OverviewTab: React.FC<{ call: Call; onTab: (tab: Tab) => void }> = ({ call
         </ul>
       </section>
 
-      <IdChecks call={call} onChange={reload} />
+      <IdChecks call={call} loadPhoto={loadPhoto} onChange={reload} />
 
       <ShutOut call={call} />
     </div>
@@ -829,7 +829,151 @@ interface IdCheck {
   address: string;
   phone: string;
   submittedAt: number;
+  photos?: Array<{ id: string; kind: string; takenAt: number }>;
+  selfieSteps?: string[];
+  provider?: {
+    name: string;
+    status: string;
+    verdict: string | null;
+    summary: {
+      idDocument: string | null;
+      liveness: string | null;
+      faceMatch: string | null;
+      faceMatchScore: number | null;
+      idNumberMatches: boolean | null;
+      nameMatches: boolean | null;
+      birthDateMatches: boolean | null;
+      notes: string[];
+    } | null;
+  } | null;
 }
+
+/** Fetches one ID photo with the admin's sign-in and console pass, as an object URL. */
+type LoadPhoto = (path: string) => Promise<string>;
+
+const PHOTO_LABELS: Record<string, string> = {
+  id_front: 'ID front',
+  id_back: 'ID back',
+  selfie: 'Selfie, facing camera',
+  selfie_left: 'Selfie, asked to turn left',
+  selfie_right: 'Selfie, asked to turn right',
+};
+
+const PHOTO_ORDER = ['id_front', 'id_back', 'selfie', 'selfie_left', 'selfie_right'];
+
+const STEP_NAMES: Record<string, string> = { center: 'face the camera', left: 'turn left', right: 'turn right' };
+
+const yesNo = (v: boolean | null) => (v === null ? 'Not checked' : v ? 'Matches' : 'Does not match');
+
+/** One stored photo. It is only fetched when the admin opens it, and the object URL is freed on close. */
+const IdPhoto: React.FC<{ loadPhoto: LoadPhoto; userId: string; photo: { id: string; kind: string } }> = ({ loadPhoto, userId, photo }) => {
+  const [url, setUrl] = useState('');
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    let made = '';
+    loadPhoto(`/id-checks/${encodeURIComponent(userId)}/photos/${encodeURIComponent(photo.id)}`)
+      .then((u) => {
+        made = u;
+        if (alive) setUrl(u);
+        else URL.revokeObjectURL(u);
+      })
+      .catch(() => alive && setFailed(true));
+    return () => {
+      alive = false;
+      if (made) URL.revokeObjectURL(made);
+    };
+  }, [loadPhoto, userId, photo.id]);
+
+  const label = PHOTO_LABELS[photo.kind] ?? photo.kind;
+  return (
+    <figure className="space-y-1">
+      <div className="flex aspect-[4/3] items-center justify-center overflow-hidden rounded-xl border border-border bg-surface-muted">
+        {url ? (
+          <a href={url} target="_blank" rel="noreferrer" className="block h-full w-full">
+            <img src={url} alt={label} className="h-full w-full object-contain" />
+          </a>
+        ) : (
+          <span className="text-xs text-ink-muted">{failed ? 'Could not load' : 'Loading'}</span>
+        )}
+      </div>
+      <figcaption className="text-xs text-ink-muted">{label}</figcaption>
+    </figure>
+  );
+};
+
+/** Photos and any provider result for one check, shown on request so images are not fetched for every row. */
+const IdEvidence: React.FC<{ check: IdCheck; loadPhoto: LoadPhoto }> = ({ check, loadPhoto }) => {
+  const [open, setOpen] = useState(false);
+  const photos = [...(check.photos ?? [])].sort((a, b) => PHOTO_ORDER.indexOf(a.kind) - PHOTO_ORDER.indexOf(b.kind));
+  const provider = check.provider;
+  const summary = provider?.summary;
+
+  if (!photos.length && !provider) {
+    return <p className="text-sm text-ink-muted">No photos sent with this check. Judge it from the details above.</p>;
+  }
+
+  return (
+    <div className="space-y-3">
+      {provider && (
+        <div className="rounded-xl border border-border px-4 py-3 text-sm">
+          <p className="font-semibold text-ink">
+            {provider.name}: {provider.status}
+            {provider.verdict === 'review' ? ', needs your review' : ''}
+          </p>
+          {summary && (
+            <dl className="mt-2 grid grid-cols-1 gap-x-6 gap-y-1 sm:grid-cols-2">
+              {([
+                ['ID document', summary.idDocument ?? 'Not checked'],
+                ['Liveness', summary.liveness ?? 'Not checked'],
+                ['Face match', summary.faceMatch ? `${summary.faceMatch}${summary.faceMatchScore !== null ? ` (${summary.faceMatchScore})` : ''}` : 'Not checked'],
+                ['ID number', yesNo(summary.idNumberMatches)],
+                ['Name', yesNo(summary.nameMatches)],
+                ['Date of birth', yesNo(summary.birthDateMatches)],
+              ] as Array<[string, string]>).map(([label, value]) => (
+                <div key={label} className="flex justify-between gap-3 sm:block">
+                  <dt className="text-ink-muted">{label}</dt>
+                  <dd className="font-medium text-ink sm:mt-0.5">{value}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          {summary?.notes.length ? (
+            <ul className="mt-2 list-disc space-y-0.5 pl-5 text-ink-muted">
+              {summary.notes.map((n) => (
+                <li key={n}>{n}</li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
+      )}
+      {photos.length > 0 &&
+        (open ? (
+          <div className="space-y-2">
+            {check.selfieSteps?.length ? (
+              <p className="text-sm text-ink-muted">
+                The customer was asked to {check.selfieSteps.map((s) => STEP_NAMES[s] ?? s).join(', then ')}. Check the
+                selfies follow that order, show the same live person, and match the face on the ID.
+              </p>
+            ) : null}
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+              {photos.map((p) => (
+                <IdPhoto key={p.id} loadPhoto={loadPhoto} userId={check.userId} photo={p} />
+              ))}
+            </div>
+            <button type="button" className={quietButton} onClick={() => setOpen(false)}>
+              Hide photos
+            </button>
+          </div>
+        ) : (
+          <button type="button" className={quietButton} onClick={() => setOpen(true)}>
+            Show {photos.length} photos
+          </button>
+        ))}
+    </div>
+  );
+};
 
 const DOCUMENT_NAMES: Record<string, string> = {
   nin: 'National ID (NIN)',
@@ -839,7 +983,7 @@ const DOCUMENT_NAMES: Record<string, string> = {
 };
 
 /** IDs customers sent for higher limits. Nothing goes up until an admin approves here. */
-const IdChecks: React.FC<{ call: Call; onChange: () => void }> = ({ call, onChange }) => {
+const IdChecks: React.FC<{ call: Call; loadPhoto: LoadPhoto; onChange: () => void }> = ({ call, loadPhoto, onChange }) => {
   const { data, error, reload } = useLoaded<{ checks: IdCheck[] }>(call, '/id-checks');
   const [declining, setDeclining] = useState('');
   const [reason, setReason] = useState('');
@@ -897,6 +1041,7 @@ const IdChecks: React.FC<{ call: Call; onChange: () => void }> = ({ call, onChan
                 </div>
               ))}
             </dl>
+            <IdEvidence check={c} loadPhoto={loadPhoto} />
             {declining === c.userId ? (
               <form
                 className="flex flex-col gap-2 sm:flex-row"
@@ -1095,6 +1240,21 @@ export const AdminConsole: React.FC<{ onExit: () => void }> = ({ onExit }) => {
     [pass],
   );
 
+  const loadPhoto = useCallback<LoadPhoto>(
+    async (path) => {
+      const res = await fetch(`/api/admin${path}`, {
+        cache: 'no-store',
+        headers: {
+          Authorization: `Bearer ${getAuthToken() ?? ''}`,
+          ...(pass ? { 'X-Console-Pass': pass } : {}),
+        },
+      });
+      if (!res.ok) throw new Error('Could not load the photo.');
+      return URL.createObjectURL(await res.blob());
+    },
+    [pass],
+  );
+
   const unlock = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
@@ -1183,7 +1343,7 @@ export const AdminConsole: React.FC<{ onExit: () => void }> = ({ onExit }) => {
         </div>
       </nav>
       <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6 lg:px-8">
-        {tab === 'Overview' && <OverviewTab call={call} onTab={setTab} />}
+        {tab === 'Overview' && <OverviewTab call={call} loadPhoto={loadPhoto} onTab={setTab} />}
         {tab === 'Alerts' && <Alerts call={call} onOpenAccount={openAccount} />}
         {tab === 'Accounts' && (accountId
           ? <AccountView key={accountId} call={call} id={accountId} onBack={() => setAccountId(null)} />

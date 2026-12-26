@@ -535,6 +535,7 @@ export interface StoredSecurityEvent {
     | 'card_revealed'
     | 'kyc_verified'
     | 'kyc_submitted'
+    | 'kyc_declined'
     | 'sandbox_deposit'
     | 'gateway_key_created'
     | 'gateway_key_updated'

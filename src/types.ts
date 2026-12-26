@@ -33,6 +33,20 @@ export interface KycSubmissionSummary {
   reviewedAt?: string;
 }
 
+export type KycPhotoKind = 'id_front' | 'id_back' | 'selfie' | 'selfie_left' | 'selfie_right';
+export type KycSelfieStep = 'center' | 'left' | 'right';
+
+export interface KycSetup {
+  /** Photos of the ID and a prompted selfie are taken inside the app. */
+  photoCapture: boolean;
+  /** A verification provider runs the ID photos, liveness and face match on its own page. */
+  provider: 'didit' | null;
+  /** Photos already sent for the next submission. */
+  staged: KycPhotoKind[];
+  /** The details are sent and waiting for the provider's check to be finished. */
+  providerCheckOpen: boolean;
+}
+
 export interface LinkedBankAccount {
   id: string;
   bankCode: string;
@@ -206,6 +220,7 @@ export interface SecurityAuditEvent {
     | 'card_revealed'
     | 'kyc_verified'
     | 'kyc_submitted'
+    | 'kyc_declined'
     | 'sandbox_deposit'
     | 'gateway_key_created'
     | 'gateway_key_updated'

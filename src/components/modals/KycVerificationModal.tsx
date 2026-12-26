@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { api, formatShortDate, formatSLE } from '../../lib/api';
 import { KYC_DOCUMENT_LABELS } from '../../lib/banks';
-import { KycDocumentType, KycSubmissionSummary, UserProfile, WorkspaceSnapshot } from '../../types';
+import { KycDocumentType, KycPhotoKind, KycSetup, KycSubmissionSummary, UserProfile, WorkspaceSnapshot } from '../../types';
+import { KycPhotoStep } from '../kyc/KycPhotoStep';
 
 interface KycVerificationModalProps {
   open: boolean;
@@ -54,7 +55,14 @@ export const KycVerificationModal: React.FC<KycVerificationModalProps> = ({
   const isPending = !isVerified && kycSubmission?.status === 'pending';
   const isDeclined = !isVerified && kycSubmission?.status === 'rejected';
   const [editing, setEditing] = useState(!isVerified && !isPending);
-  const [step, setStep] = useState<1 | 2>(1);
+  const [step, setStep] = useState<1 | 2 | 3>(1);
+  const [setup, setSetup] = useState<KycSetup | null>(null);
+  const [staged, setStaged] = useState<KycPhotoKind[]>([]);
+  const [photoConsent, setPhotoConsent] = useState(false);
+  const [opening, setOpening] = useState(false);
+  const photoCapture = !!setup?.photoCapture;
+  const provider = setup?.provider ?? null;
+  const totalSteps = photoCapture ? 3 : 2;
 
   const [fullLegalName, setFullLegalName] = useState(kycSubmission?.fullLegalName || user.name);
   const [dateOfBirth, setDateOfBirth] = useState(kycSubmission?.dateOfBirth || '');
@@ -86,8 +94,39 @@ export const KycVerificationModal: React.FC<KycVerificationModalProps> = ({
     );
     setIdReference('');
     setAttestationAccepted(false);
+    setPhotoConsent(false);
     setError(null);
+    let live = true;
+    api
+      .getKycSetup()
+      .then((s) => {
+        if (!live) return;
+        setSetup(s);
+        setStaged(s.staged);
+      })
+      .catch(() => live && setSetup(null));
+    return () => {
+      live = false;
+    };
   }, [open, user, kycSubmission]);
+
+  /** Goes to the provider's page. In the phone app it opens in the phone's browser and comes back here. */
+  const goToProvider = (url: string) => {
+    window.location.assign(url);
+  };
+
+  const continueProviderCheck = async () => {
+    setOpening(true);
+    setError(null);
+    try {
+      const res = await api.startKycProviderCheck();
+      goToProvider(res.verificationUrl);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'The ID check could not start.');
+    } finally {
+      setOpening(false);
+    }
+  };
 
   if (!open) return null;
 
@@ -126,6 +165,25 @@ export const KycVerificationModal: React.FC<KycVerificationModalProps> = ({
       setError('Confirm that your submitted identity details belong to you.');
       return;
     }
+    if (photoCapture && step === 2) {
+      if (idReference.trim().length < 6) {
+        setError('Enter the number printed on your ID.');
+        return;
+      }
+      setStep(3);
+      return;
+    }
+    if (photoCapture) {
+      const needed: KycPhotoKind[] = ['id_front', ...(documentType === 'passport' ? [] : ['id_back' as const]), 'selfie', 'selfie_left', 'selfie_right'];
+      if (needed.some((k) => !staged.includes(k))) {
+        setError('Take every photo above first.');
+        return;
+      }
+      if (!photoConsent) {
+        setError('Agree to the use of your photos for this check.');
+        return;
+      }
+    }
     setSaving(true);
     try {
       const res = await api.submitKyc({
@@ -138,10 +196,16 @@ export const KycVerificationModal: React.FC<KycVerificationModalProps> = ({
         phone: phone.trim(),
         idReference: idReference.trim(),
       });
+      if (res.verificationUrl) {
+        goToProvider(res.verificationUrl);
+        return;
+      }
       onUpdated(
         res.snapshot,
         res.snapshot.user.kycTier === 'verified'
           ? 'Identity verified — tier limits upgraded'
+          : provider
+          ? 'Details saved. Open the ID sheet again to take your photos.'
           : 'ID sent. We’ll raise your limits as soon as it’s checked.',
       );
       onClose();
@@ -172,7 +236,7 @@ export const KycVerificationModal: React.FC<KycVerificationModalProps> = ({
                 ? 'Your ID is being checked'
                 : isVerified && !editing
                 ? 'Verified Tier active · Enhanced settlement & bank payout limits'
-                : `Step ${step} of 2 · ${step === 1 ? 'Personal & Contact Details' : 'Government ID Verification'}`}
+                : `Step ${step} of ${totalSteps} · ${step === 1 ? 'Personal & Contact Details' : step === 2 ? 'Government ID Verification' : 'ID Photos & Live Selfie'}`}
             </p>
           </div>
           <button
@@ -266,6 +330,22 @@ export const KycVerificationModal: React.FC<KycVerificationModalProps> = ({
                 </div>
               )}
             </dl>
+            {setup?.providerCheckOpen && (
+              <div className="space-y-2">
+                {error && <p role="alert" className="text-xs text-danger font-medium">{error}</p>}
+                <button
+                  type="button"
+                  disabled={opening}
+                  onClick={() => void continueProviderCheck()}
+                  className="w-full min-h-[44px] rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold cursor-pointer"
+                >
+                  {opening ? 'Opening…' : 'Take your ID photos and selfie'}
+                </button>
+                <p className="text-[11px] text-ink-subtle">
+                  Your limits go up once your ID card and a live selfie have been checked. This takes about two minutes.
+                </p>
+              </div>
+            )}
             <div className="flex items-center gap-3">
               <button
                 type="button"
@@ -502,6 +582,47 @@ export const KycVerificationModal: React.FC<KycVerificationModalProps> = ({
                   </button>
                 </div>
               </form>
+            ) : step === 3 ? (
+              <form onSubmit={handleSubmit} className="space-y-4">
+                <KycPhotoStep
+                  documentType={documentType}
+                  documentLabel={selectedDocMeta.label}
+                  staged={staged}
+                  onStagedChange={setStaged}
+                />
+                <label className="flex items-start gap-2.5 p-3 rounded-xl border border-border bg-surface cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={photoConsent}
+                    onChange={(e) => setPhotoConsent(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 accent-primary cursor-pointer"
+                  />
+                  <span className="text-xs text-ink-muted leading-relaxed">
+                    I agree that Anbarr Pay may use these photos only to check that the ID is mine and that I took the selfie
+                    myself. The photos are stored encrypted, are seen only by the staff who check IDs, and are deleted if the
+                    check is declined or replaced.
+                  </span>
+                </label>
+                <div className="flex items-center gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setError(null);
+                      setStep(2);
+                    }}
+                    className="min-h-[44px] px-4 rounded-2xl border border-border hover:bg-surface-muted text-sm font-semibold text-ink cursor-pointer"
+                  >
+                    Back
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="flex-1 min-h-[44px] rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold cursor-pointer"
+                  >
+                    {saving ? 'Sending…' : 'Send for checking'}
+                  </button>
+                </div>
+              </form>
             ) : (
               <form onSubmit={handleSubmit} className="space-y-4">
                 <div>
@@ -573,7 +694,13 @@ export const KycVerificationModal: React.FC<KycVerificationModalProps> = ({
                     disabled={saving}
                     className="flex-1 min-h-[44px] rounded-2xl bg-primary hover:bg-primary-hover disabled:opacity-60 text-on-primary text-sm font-semibold cursor-pointer"
                   >
-                    {saving ? 'Verifying Identity...' : 'Complete Verification'}
+                    {saving
+                      ? 'Verifying Identity...'
+                      : photoCapture
+                      ? 'Continue to Photos'
+                      : provider
+                      ? 'Continue to ID Photos'
+                      : 'Complete Verification'}
                   </button>
                 </div>
               </form>

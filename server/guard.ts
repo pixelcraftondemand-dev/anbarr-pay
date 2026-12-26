@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import { holdUncheckedIds, ID_CHECK_SCHEMA } from './idChecks.ts';
+import { KYC_MEDIA_SCHEMA } from './kycMedia.ts';
+import { KYC_PROVIDER_SCHEMA } from './kycProvider.ts';
 
 /**
  * Anbarr Pay's automated security team. Watchers look at every API request as it finishes, and a
@@ -56,9 +58,11 @@ export const GUARD_SCHEMA = [
      detail TEXT NOT NULL, ip TEXT NOT NULL, at BIGINT NOT NULL
    )`,
   ...ID_CHECK_SCHEMA,
+  ...KYC_MEDIA_SCHEMA,
+  ...KYC_PROVIDER_SCHEMA,
 ];
 
-const GUARD_TABLES = ['guard_signals', 'guard_alerts', 'guard_state', 'account_holds', 'guard_blocks', 'admin_log', 'id_checks'];
+const GUARD_TABLES = ['guard_signals', 'guard_alerts', 'guard_state', 'account_holds', 'guard_blocks', 'admin_log', 'id_checks', 'kyc_media', 'kyc_provider_sessions'];
 
 /** Adds the monitoring tables and keeps them out of Supabase's public REST roles. */
 export async function ensureGuardSchema(pool: Queryable): Promise<boolean> {

@@ -4,6 +4,8 @@ import type { StoredUser } from './db.ts';
 import type { fundraiserAdmin } from './fundraisers.ts';
 import { guardId, UNITS, type Guard, type Queryable } from './guard.ts';
 import { decideIdCheck, getIdCheck, listIdChecks } from './idChecks.ts';
+import { listSubmittedMedia, mediaKey, readMedia } from './kycMedia.ts';
+import { latestProviderSession } from './kycProvider.ts';
 
 /**
  * The owner's console. Who may enter is decided only here (isAdminAccount), and the person must
@@ -333,8 +335,26 @@ export function createAdminRouter(deps: AdminDeps): Router {
 
   router.get('/id-checks', run(async (_req, res) => {
     const list = await listIdChecks(store, 'pending');
+    // Photos are listed by id only; each one is fetched on its own below, when the admin opens it.
+    const extras = await Promise.all(
+      list.map(async (c) => {
+        const [media, provider] = await Promise.all([
+          listSubmittedMedia(store, c.userId, c.submittedAt),
+          latestProviderSession(store, c.userId, c.submittedAt),
+        ]);
+        const challenge = media.find((m) => m.challenge)?.challenge ?? null;
+        return {
+          photos: media.map((m) => ({ id: m.id, kind: m.kind, takenAt: m.createdAt })),
+          selfieSteps: challenge ? challenge.split('|')[0].split(',') : [],
+          provider: provider
+            ? { name: 'Didit', status: provider.status, verdict: provider.verdict, summary: provider.summary }
+            : null,
+        };
+      }),
+    );
     res.json({
-      checks: list.map((c) => ({
+      checks: list.map((c, i) => ({
+        ...extras[i],
         userId: c.userId,
         handle: c.handle,
         email: c.email,
@@ -348,6 +368,20 @@ export function createAdminRouter(deps: AdminDeps): Router {
         submittedAt: c.submittedAt,
       })),
     });
+  }));
+
+  // One ID photo, decrypted for this request only. Never cached, never a public link; each view is logged.
+  router.get('/id-checks/:id/photos/:photoId', run(async (req, res) => {
+    const key = mediaKey();
+    const id = text(req.params.id, 60);
+    const photoId = text(req.params.photoId, 40);
+    const found = key ? await readMedia(store, key, id, photoId) : null;
+    if (!found) return notFound(res);
+    await log(req, res, 'id_photo_viewed', id, `Viewed ${found.media.kind.replace('_', ' ')} photo`);
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', 'inline');
+    return res.end(found.jpeg);
   }));
 
   router.post('/id-checks/:id/approve', run(async (req, res) => {

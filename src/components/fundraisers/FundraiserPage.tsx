@@ -35,6 +35,8 @@ interface Detail {
   contributions: FundraiserContribution[];
   updates: FundraiserUpdate[];
   mobileMoney: boolean;
+  /** Organiser only: the money can go straight to their phone with no fee. */
+  freeCashout?: boolean;
 }
 
 const newKey = (prefix: string) =>
@@ -273,6 +275,7 @@ export const FundraiserPage: React.FC<FundraiserPageProps> = ({
             <OrganiserTools
               campaign={campaign}
               snapshot={snapshot}
+              freeCashout={Boolean(detail.freeCashout)}
               onChanged={(c) => setDetail((d) => (d ? { ...d, campaign: c } : d))}
               onSnapshotUpdate={onSnapshotUpdate}
               onPosted={(u) => setDetail((d) => (d ? { ...d, updates: [u, ...d.updates] } : d))}
@@ -776,7 +779,7 @@ const DonateSheet: React.FC<{
             {busy ? 'One moment…' : `Give ${valid ? formatSLE(numeric) : ''}`}
           </button>
         )}
-        <p className="text-xs text-ink-muted text-center">No fee for donations. The organiser receives the full amount.</p>
+        <p className="text-xs text-ink-muted text-center">Anbarr Pay takes no fee on donations. The full amount you give goes to this fundraiser.</p>
       </form>
     </Sheet>
   );
@@ -787,12 +790,21 @@ const DonateSheet: React.FC<{
 const OrganiserTools: React.FC<{
   campaign: FundraiserCampaign;
   snapshot: WorkspaceSnapshot | null;
+  /** The server lets this organiser send fundraiser money straight to their phone with no fee. */
+  freeCashout: boolean;
   onChanged: (c: FundraiserCampaign) => void;
   onSnapshotUpdate?: (snapshot: WorkspaceSnapshot, toast?: string) => void;
   onPosted: (u: FundraiserUpdate) => void;
   requestSca: (ctx: SecurityChallengeContext) => void;
-}> = ({ campaign, snapshot, onChanged, onSnapshotUpdate, onPosted, requestSca }) => {
+}> = ({ campaign, snapshot, freeCashout, onChanged, onSnapshotUpdate, onPosted, requestSca }) => {
   const [withdrawAmount, setWithdrawAmount] = useState('');
+  const [cashTo, setCashTo] = useState<'wallet' | 'phone'>(freeCashout ? 'phone' : 'wallet');
+  const [cashPhone, setCashPhone] = useState(() =>
+    snapshot?.user.phone && networkForPhone(snapshot.user.phone) ? snapshot.user.phone : '',
+  );
+  const toPhone = freeCashout && cashTo === 'phone';
+  const cashNetwork = networkForPhone(cashPhone);
+  const cashNetworkName = cashNetwork === 'orange' ? 'Orange Money' : cashNetwork === 'africell' ? 'Afrimoney' : 'mobile money';
   const [updateText, setUpdateText] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -837,6 +849,7 @@ const OrganiserTools: React.FC<{
     if (!snapshot) return;
     if (!Number.isFinite(amount) || amount <= 0) return setError('Enter an amount to withdraw.');
     if (amount > available) return setError(`You can withdraw up to ${formatSLE(available)}.`);
+    if (toPhone && !cashNetwork) return setError('Enter an Orange Money or Afrimoney number.');
     requestSca({
       mode: 'action-sca',
       identifier: snapshot.user.handle,
@@ -846,14 +859,26 @@ const OrganiserTools: React.FC<{
       target: `fundraiser:${campaign.id.toLowerCase()}`,
       amount,
       title: `Withdraw ${formatSLE(amount)}`,
-      subtitle: 'To your Anbarr Pay wallet',
+      subtitle: toPhone ? `To ${cashNetworkName} ${cashPhone}, no fee` : 'To your Anbarr Pay wallet',
       onAuthorized: (scaToken) =>
         run('withdraw', async () => {
           keyRef.current ??= newKey('fwd');
-          const res = await api.withdrawFromFundraiser(campaign.id, { amount, scaToken, idempotencyKey: keyRef.current });
+          const res = await api.withdrawFromFundraiser(campaign.id, {
+            amount,
+            scaToken,
+            idempotencyKey: keyRef.current,
+            ...(toPhone ? { to: 'phone' as const, phone: cashPhone } : {}),
+          });
           keyRef.current = null;
           setWithdrawAmount('');
-          report(res.campaign, `${formatSLE(amount)} is now in your wallet.`);
+          if (!toPhone) {
+            report(res.campaign, `${formatSLE(amount)} is now in your wallet.`);
+          } else if (res.cashOutError) {
+            onChanged(res.campaign);
+            setError(`${formatSLE(amount)} is in your wallet. It could not go on to your phone: ${res.cashOutError}`);
+          } else {
+            report(res.campaign, `${formatSLE(amount)} is on its way to your ${cashNetworkName}, with no fee.`);
+          }
           onSnapshotUpdate?.(res.snapshot);
         }),
     });
@@ -901,6 +926,41 @@ const OrganiserTools: React.FC<{
             </div>
           )}
         </div>
+        {!frozen && available > 0 && freeCashout && (
+          <div className="space-y-2">
+            <div className="flex gap-2" role="radiogroup" aria-label="Where the money goes">
+              {(['phone', 'wallet'] as const).map((to) => (
+                <button
+                  key={to}
+                  type="button"
+                  role="radio"
+                  aria-checked={cashTo === to}
+                  onClick={() => setCashTo(to)}
+                  className={`flex-1 min-h-[44px] px-3 rounded-full border text-sm font-semibold cursor-pointer ${cashTo === to ? 'border-primary bg-primary-soft text-ink' : 'border-border text-ink-muted'}`}
+                >
+                  {to === 'phone' ? 'My mobile money' : 'My wallet'}
+                </button>
+              ))}
+            </div>
+            {cashTo === 'phone' && (
+              <div>
+                <label htmlFor="cashout-phone" className="block text-sm font-semibold text-ink mb-1.5">
+                  Orange Money or Afrimoney number
+                </label>
+                <input
+                  id="cashout-phone"
+                  type="tel"
+                  inputMode="tel"
+                  autoComplete="tel"
+                  value={cashPhone}
+                  onChange={(e) => setCashPhone(e.target.value)}
+                  placeholder="076 123456"
+                  className={fieldClass}
+                />
+              </div>
+            )}
+          </div>
+        )}
         {!frozen && available > 0 && (
           <div className="flex gap-2">
             <label htmlFor="withdraw-amount" className="sr-only">
@@ -920,9 +980,16 @@ const OrganiserTools: React.FC<{
               disabled={busy !== null}
               className="shrink-0 min-h-[48px] px-4 rounded-full bg-primary text-on-primary text-sm font-semibold disabled:opacity-60 cursor-pointer"
             >
-              {busy === 'withdraw' ? 'Moving…' : 'Withdraw to wallet'}
+              {busy === 'withdraw' ? 'Moving…' : toPhone ? 'Send to my phone' : 'Withdraw to wallet'}
             </button>
           </div>
+        )}
+        {!frozen && (
+          <p className="text-xs text-ink-muted">
+            {freeCashout
+              ? 'No fee either way: Anbarr Pay covers the mobile-money charge when you send to your phone.'
+              : 'Moving money to your wallet is free. Cashing out from your wallet to Orange Money or Afrimoney costs 1%.'}
+          </p>
         )}
         {standard && snapshot && !frozen && (
           <p className="text-xs text-ink-muted">

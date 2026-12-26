@@ -396,7 +396,7 @@ const StartFundraiserForm: React.FC<{
         </button>
       </div>
       <p className="text-xs text-ink-muted">
-        Donations are held on your fundraiser until you withdraw them to your wallet. Anbarr Pay takes no fee.
+        Donations are held on your fundraiser until you withdraw them. Anbarr Pay takes no fee on donations or on moving them to your wallet.
       </p>
     </form>
   );

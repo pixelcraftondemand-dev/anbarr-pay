@@ -338,3 +338,100 @@ test('share page head carries the fundraiser title, story and photo, escaped', (
   assert.match(hidden, /<meta name="robots" content="noindex" \/>/);
   assert.doesNotMatch(hidden, /Mariama/);
 });
+
+test('free fundraiser cash-out: off by default, and when on the organiser gets the full amount on their phone', async () => {
+  const withdrawToPhone = async (baseUrl: string, token: string, id: string, amount: number, key: string) =>
+    fetch(`${baseUrl}/api/fundraisers/${id}/withdraw`, {
+      method: 'POST',
+      headers: json(token, { 'Idempotency-Key': key }),
+      body: JSON.stringify({
+        amount,
+        to: 'phone',
+        phone: '076123456',
+        scaToken: await sca(baseUrl, token, '4829', 'withdraw', `fundraiser:${id.toLowerCase()}`, amount),
+      }),
+    });
+  const raise = async (baseUrl: string, handle: string, providerRef: string) => {
+    const organiser = await register(baseUrl, handle, '4829');
+    const created = await fetch(`${baseUrl}/api/fundraisers`, {
+      method: 'POST',
+      headers: json(organiser),
+      body: JSON.stringify({ title: 'Clinic bills for Musa', story: 'Musa needs help paying the clinic in Makeni this month.', goalAmount: 5000 }),
+    });
+    const { campaign } = (await created.json()) as { campaign: { id: string } };
+    const given = await fetch(`${baseUrl}/api/fundraisers/${campaign.id}/donate`, {
+      method: 'POST',
+      headers: json(undefined, { 'Idempotency-Key': `don-${handle}` }),
+      body: JSON.stringify({ amount: 2000, phone: '030123456' }),
+    });
+    assert.equal(given.status, 202);
+    assert.equal((await monimeCompleted(baseUrl, providerRef, 200_000)).status, 200);
+    return { organiser, id: campaign.id };
+  };
+
+  // Off by default: the page does not offer it and the server refuses it.
+  delete process.env.FUNDRAISER_FREE_CASHOUT;
+  const off = await start();
+  try {
+    const { organiser, id } = await raise(off.baseUrl, 'organiser_off', 'pmc-1');
+    const page = (await (await fetch(`${off.baseUrl}/api/fundraisers/${id}`, { headers: json(organiser) })).json()) as { freeCashout: boolean };
+    assert.equal(page.freeCashout, false);
+    assert.equal((await withdrawToPhone(off.baseUrl, organiser, id, 1500, 'fco-off-1')).status, 409);
+  } finally {
+    await off.stop();
+  }
+
+  process.env.FUNDRAISER_FREE_CASHOUT = 'true';
+  const on = await start();
+  const payouts: PayoutRequest[] = [];
+  const payout = on.rail.payout.bind(on.rail);
+  on.rail.payout = async (req) => {
+    payouts.push(req);
+    return payout(req);
+  };
+  try {
+    const { organiser, id } = await raise(on.baseUrl, 'organiser_on', 'pmc-1');
+    const page = (await (await fetch(`${on.baseUrl}/api/fundraisers/${id}`, { headers: json(organiser) })).json()) as { freeCashout: boolean };
+    assert.equal(page.freeCashout, true);
+    // Visitors are not told about it.
+    const visitor = (await (await fetch(`${on.baseUrl}/api/fundraisers/${id}`)).json()) as { freeCashout: boolean };
+    assert.equal(visitor.freeCashout, false);
+
+    const res = await withdrawToPhone(on.baseUrl, organiser, id, 1500, 'fco-on-1');
+    assert.equal(res.status, 201);
+    const body = (await res.json()) as {
+      movement: { status: string; amount: number; fee: number };
+      cashOutError: string | null;
+      campaign: { availableBalance: number };
+      snapshot: { user: { balance: number } };
+    };
+    assert.equal(body.cashOutError, null);
+    assert.equal(body.movement.amount, 1500);
+    assert.equal(body.movement.fee, 0);
+    assert.equal(body.campaign.availableBalance, 500);
+    // The wallet is back where it started: nothing was taken for a fee.
+    assert.equal(body.snapshot.user.balance, 0);
+    assert.equal(payouts.length, 1);
+    assert.equal(payouts[0].amountMinor, 150_000);
+
+    // A bad number is refused before any money moves.
+    const bad = await fetch(`${on.baseUrl}/api/fundraisers/${id}/withdraw`, {
+      method: 'POST',
+      headers: json(organiser, { 'Idempotency-Key': 'fco-on-2' }),
+      body: JSON.stringify({
+        amount: 100,
+        to: 'phone',
+        phone: '12',
+        scaToken: await sca(on.baseUrl, organiser, '4829', 'withdraw', `fundraiser:${id.toLowerCase()}`, 100),
+      }),
+    });
+    assert.equal(bad.status, 400);
+    const after = (await (await fetch(`${on.baseUrl}/api/fundraisers/${id}`, { headers: json(organiser) })).json()) as {
+      campaign: { availableBalance: number };
+    };
+    assert.equal(after.campaign.availableBalance, 500);
+  } finally {
+    delete process.env.FUNDRAISER_FREE_CASHOUT;
+    await on.stop();
+  }
+});

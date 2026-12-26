@@ -53,6 +53,8 @@ export interface MerchantPayoutDeps {
   checkBalanceCap: (user: StoredUser, amount: number) => { ok: true } | { ok: false; error: string };
   walletLinks: Pick<WalletLinks, 'accountForPayout' | 'soleAccount'>;
   isHeld: (userId: string) => Promise<boolean>;
+  /** Merchants an admin turned on for payouts in the console (payout_merchants). */
+  isPayoutMerchant?: (userId: string) => Promise<boolean>;
   recordSecurityEvent: (
     userId: string,
     eventType: 'merchant_payout',
@@ -204,10 +206,20 @@ export function createMerchantPayouts(deps: MerchantPayoutDeps) {
     );
   }
 
-  /** Only merchants named in MERCHANT_PAYOUTS_ALLOWED (by account id, email or handle) may pay out. */
-  function isAllowed(merchant: StoredUser): boolean {
+  /**
+   * Only merchants named in MERCHANT_PAYOUTS_ALLOWED (by account id, email or handle), or turned on
+   * by an admin in the console, may pay out.
+   */
+  async function isAllowed(merchant: StoredUser): Promise<boolean> {
     const allowed = allowedMerchants();
-    return [merchant.id, merchant.email, merchant.handle].some((v) => v && allowed.has(v.toLowerCase()));
+    if ([merchant.id, merchant.email, merchant.handle].some((v) => v && allowed.has(v.toLowerCase()))) return true;
+    if (!deps.isPayoutMerchant) return false;
+    try {
+      return await deps.isPayoutMerchant(merchant.id);
+    } catch (err) {
+      console.error('[payouts] could not read the payout list:', err instanceof Error ? err.message : err);
+      return false;
+    }
   }
 
   const limits = () => ({
@@ -506,7 +518,7 @@ export function createMerchantPayouts(deps: MerchantPayoutDeps) {
   // ---------------- entry points ----------------
 
   async function createPayout(merchant: StoredUser, body: unknown, idempotencyKey: string) {
-    if (!isAllowed(merchant)) {
+    if (!(await isAllowed(merchant))) {
       await deps.recordSecurityEvent(merchant.id, 'merchant_payout', 'gateway', 'blocked',
         'Payout refused: merchant not enabled for payouts').catch(() => {});
       throw new PayoutError('Payouts are not enabled for this merchant account. Contact Anbarr Pay to turn them on.', 403);

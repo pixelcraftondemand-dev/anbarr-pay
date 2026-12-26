@@ -51,6 +51,10 @@ export const GUARD_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS guard_blocks (
      ip TEXT PRIMARY KEY, reason TEXT NOT NULL, until BIGINT NOT NULL, blocked_by TEXT NOT NULL, at BIGINT NOT NULL
    )`,
+  // Merchants an admin turned on for payouts (/api/v1/payouts), on top of MERCHANT_PAYOUTS_ALLOWED.
+  `CREATE TABLE IF NOT EXISTS payout_merchants (
+     user_id TEXT PRIMARY KEY, added_by TEXT NOT NULL, at BIGINT NOT NULL
+   )`,
   `CREATE TABLE IF NOT EXISTS admin_log (
      id TEXT PRIMARY KEY, admin_id TEXT NOT NULL, action TEXT NOT NULL, target TEXT,
      detail TEXT NOT NULL, ip TEXT NOT NULL, at BIGINT NOT NULL
@@ -58,7 +62,7 @@ export const GUARD_SCHEMA = [
   ...ID_CHECK_SCHEMA,
 ];
 
-const GUARD_TABLES = ['guard_signals', 'guard_alerts', 'guard_state', 'account_holds', 'guard_blocks', 'admin_log', 'id_checks'];
+const GUARD_TABLES = ['guard_signals', 'guard_alerts', 'guard_state', 'account_holds', 'guard_blocks', 'payout_merchants', 'admin_log', 'id_checks'];
 
 /** Adds the monitoring tables and keeps them out of Supabase's public REST roles. */
 export async function ensureGuardSchema(pool: Queryable): Promise<boolean> {

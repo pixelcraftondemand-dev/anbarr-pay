@@ -2813,6 +2813,10 @@ export async function createServerApp(options: AppServerOptions = {}) {
         throw err;
       }
     },
+    isPayoutMerchant: async (userId) =>
+      monitorStore
+        ? (await monitorStore.query(`SELECT user_id FROM payout_merchants WHERE user_id = $1`, [userId])).rows.length > 0
+        : false,
     recordSecurityEvent,
     dispatchMerchantWebhookEvent: (merchantId, eventType, payload) =>
       dispatchMerchantWebhookEvent(merchantId, eventType, payload),
@@ -4152,28 +4156,40 @@ export async function createServerApp(options: AppServerOptions = {}) {
   }));
 
   // ==================== MERCHANT GATEWAY KEYS, WEBHOOKS & WORKBENCH ====================
-  function parseAllowedOriginsInput(raw: unknown): string[] {
+  /**
+   * A key's allowed sites, as origins (https://shop.sl, no path), "*" for any site, or http://localhost
+   * for testing. What is not one of these comes back in `invalid`.
+   */
+  function splitAllowedOrigins(raw: unknown): { valid: string[]; invalid: string[] } {
     const rawList: unknown[] = Array.isArray(raw)
       ? raw
       : typeof raw === 'string'
         ? raw.split(/[\s,]+/)
         : [];
-    return rawList
-      .map((o) => sanitizeText(o, 160))
-      .filter((o) => {
-        if (o === '*') return true;
+    const valid: string[] = [];
+    const invalid: string[] = [];
+    for (const item of rawList) {
+      const o = sanitizeText(item, 160);
+      if (!o) continue;
+      let origin: string | null = null;
+      if (o === '*') origin = '*';
+      else {
         try {
           const parsed = new URL(o);
-          return (
-            parsed.protocol === 'https:' ||
-            parsed.hostname === 'localhost' ||
-            parsed.hostname === '127.0.0.1'
-          );
+          const local = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+          if (parsed.protocol === 'https:' || (local && parsed.protocol === 'http:')) origin = parsed.origin;
         } catch {
-          return false;
+          origin = null;
         }
-      })
-      .slice(0, 10);
+      }
+      if (!origin) invalid.push(o);
+      else if (!valid.includes(origin)) valid.push(origin);
+    }
+    return { valid: valid.slice(0, 10), invalid };
+  }
+
+  function parseAllowedOriginsInput(raw: unknown): string[] {
+    return splitAllowedOrigins(raw).valid;
   }
 
   app.get('/api/gateway/keys', requireAuth, asyncHandler(async (_req, res) => {
@@ -4274,7 +4290,11 @@ export async function createServerApp(options: AppServerOptions = {}) {
       if (cleanLabel.length >= 2) key.label = cleanLabel;
     }
     if (req.body?.allowedOrigins !== undefined) {
-      const parsed = parseAllowedOriginsInput(req.body.allowedOrigins);
+      const { valid: parsed, invalid } = splitAllowedOrigins(req.body.allowedOrigins);
+      if (invalid.length > 0) {
+        res.status(400).json({ error: `Not a site address: ${invalid.slice(0, 3).join(', ')}. Use addresses like https://shop.sl.` });
+        return;
+      }
       if (parsed.length === 0) {
         res.status(400).json({ error: 'Provide at least one valid HTTPS origin (or * for sandbox testing).' });
         return;
@@ -4845,7 +4865,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
   // for payouts may ask, so nobody else can send requests to people's apps.
   app.post('/api/v1/wallet-links', requireSecretApiKey, asyncHandler(async (req, res) => {
     const merchant = res.locals.merchantUser as StoredUser;
-    if (!merchantPayouts.isAllowed(merchant)) {
+    if (!(await merchantPayouts.isAllowed(merchant))) {
       res.status(403).json({ error: 'Payouts are not enabled for this merchant account. Contact Anbarr Pay to turn them on.' });
       return;
     }

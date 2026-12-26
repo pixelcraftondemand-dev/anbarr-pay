@@ -26,6 +26,7 @@ import {
   merchantKeys,
   merchantPayouts,
   merchantWalletLinks,
+  embeddedCheckoutChallenges,
   meters,
   orders,
   paymentRequests,
@@ -438,6 +439,27 @@ export interface StoredWalletLink {
   decidedAt?: string;
 }
 
+/**
+ * A one-time code for paying inside a shop's page (server/embeddedCheckout.ts). `userId` is empty
+ * when the phone or email the buyer typed matched no single open account.
+ */
+export interface StoredEmbedChallenge {
+  id: string;
+  sessionId: string;
+  userId?: string;
+  identifierHash: string;
+  channel: 'email' | 'phone';
+  codeHash: string;
+  codeSalt: string;
+  attempts: number;
+  payAttempts: number;
+  tokenHash?: string;
+  createdAt: string;
+  expiresAt: string;
+  verifiedAt?: string;
+  usedAt?: string;
+}
+
 export type FundraiserStatus = 'active' | 'paused' | 'completed' | 'taken_down';
 
 /** A fundraiser. Donations are held in `balance` until the organiser withdraws them. */
@@ -806,6 +828,109 @@ export class AnbarrDatabase {
       return rows[0] ? this.mapWalletLinkRow(rows[0]) : null;
     } catch (err) {
       this.wrapDbError('getWalletLink', err);
+    }
+  }
+
+  // ---------------- embedded checkout codes ----------------
+
+  private mapEmbedChallengeRow(row: typeof embeddedCheckoutChallenges.$inferSelect): StoredEmbedChallenge {
+    return {
+      id: row.id,
+      sessionId: row.sessionId,
+      userId: row.userId ?? undefined,
+      identifierHash: row.identifierHash,
+      channel: row.channel === 'phone' ? 'phone' : 'email',
+      codeHash: row.codeHash,
+      codeSalt: row.codeSalt,
+      attempts: Number(row.attempts),
+      payAttempts: Number(row.payAttempts),
+      tokenHash: row.tokenHash ?? undefined,
+      createdAt: row.createdAt,
+      expiresAt: row.expiresAt,
+      verifiedAt: row.verifiedAt ?? undefined,
+      usedAt: row.usedAt ?? undefined,
+    };
+  }
+
+  public async insertEmbedChallenge(c: StoredEmbedChallenge): Promise<void> {
+    try {
+      await this.conn.insert(embeddedCheckoutChallenges).values({
+        id: c.id,
+        sessionId: c.sessionId,
+        userId: c.userId ?? null,
+        identifierHash: c.identifierHash,
+        channel: c.channel,
+        codeHash: c.codeHash,
+        codeSalt: c.codeSalt,
+        attempts: c.attempts,
+        payAttempts: c.payAttempts,
+        tokenHash: c.tokenHash ?? null,
+        createdAt: c.createdAt,
+        expiresAt: c.expiresAt,
+        verifiedAt: c.verifiedAt ?? null,
+        usedAt: c.usedAt ?? null,
+      });
+    } catch (err) {
+      this.wrapDbError('insertEmbedChallenge', err);
+    }
+  }
+
+  public async updateEmbedChallenge(c: StoredEmbedChallenge): Promise<void> {
+    try {
+      await this.conn
+        .update(embeddedCheckoutChallenges)
+        .set({
+          attempts: c.attempts,
+          payAttempts: c.payAttempts,
+          tokenHash: c.tokenHash ?? null,
+          expiresAt: c.expiresAt,
+          verifiedAt: c.verifiedAt ?? null,
+          usedAt: c.usedAt ?? null,
+        })
+        .where(eq(embeddedCheckoutChallenges.id, c.id));
+    } catch (err) {
+      this.wrapDbError('updateEmbedChallenge', err);
+    }
+  }
+
+  public async getEmbedChallenge(id: string, opts: { forUpdate?: boolean } = {}): Promise<StoredEmbedChallenge | null> {
+    try {
+      const base = this.conn.select().from(embeddedCheckoutChallenges).where(eq(embeddedCheckoutChallenges.id, id));
+      const rows = opts.forUpdate && this.txStorage.getStore() ? await base.for('update') : await base;
+      return rows[0] ? this.mapEmbedChallengeRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getEmbedChallenge', err);
+    }
+  }
+
+  /** How many codes this checkout has asked for, to cap them per checkout. */
+  public async countEmbedChallengesForSession(sessionId: string): Promise<number> {
+    try {
+      const rows = await this.conn
+        .select({ n: sql<number>`count(*)` })
+        .from(embeddedCheckoutChallenges)
+        .where(eq(embeddedCheckoutChallenges.sessionId, sessionId));
+      return Number(rows[0]?.n ?? 0);
+    } catch (err) {
+      this.wrapDbError('countEmbedChallengesForSession', err);
+    }
+  }
+
+  /** How many codes went to this phone or email since a moment, matched or not. */
+  public async countEmbedChallengesForIdentifier(identifierHash: string, sinceIso: string): Promise<number> {
+    try {
+      const rows = await this.conn
+        .select({ n: sql<number>`count(*)` })
+        .from(embeddedCheckoutChallenges)
+        .where(
+          and(
+            eq(embeddedCheckoutChallenges.identifierHash, identifierHash),
+            gte(embeddedCheckoutChallenges.createdAt, sinceIso),
+          ),
+        );
+      return Number(rows[0]?.n ?? 0);
+    } catch (err) {
+      this.wrapDbError('countEmbedChallengesForIdentifier', err);
     }
   }
 

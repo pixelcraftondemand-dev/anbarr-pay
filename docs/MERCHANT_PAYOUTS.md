@@ -8,12 +8,18 @@ All calls use the merchant's secret key: `Authorization: Bearer sk_anbarr_...`.
 
 ## Turning it on
 
-Payouts are off for every merchant until its account is named in `MERCHANT_PAYOUTS_ALLOWED`
-(a comma-separated list of account ids, emails or handles). Other settings:
+Payouts are off for every merchant until an admin turns them on. In the admin console, open
+Payments, then Merchant payouts, type the merchant's @handle, email or account id and press
+Allow payouts. Remove takes the merchant off again. Both are written to the console's log, and
+the list is kept in the `payout_merchants` table, created when the app starts.
+
+Merchants can also be named in `MERCHANT_PAYOUTS_ALLOWED` (a comma-separated list of account
+ids, emails or handles). The console shows those too, but they can only be changed in Vercel.
+A merchant on either list may pay out. Other settings:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `MERCHANT_PAYOUTS_ALLOWED` | empty | Merchants allowed to pay out |
+| `MERCHANT_PAYOUTS_ALLOWED` | empty | Merchants allowed to pay out, besides those added in the console |
 | `MERCHANT_PAYOUT_MAX_SLE` | 50000 | Largest single payout, in SLE |
 | `MERCHANT_PAYOUT_DAILY_MAX_SLE` | 500000 | Most a merchant can pay out in 24 hours, fees included |
 | `MONIME_ALLOWED_USERS` | existing | Mobile money payouts also need the merchant's email here until `MONIME_OPEN_TO_ALL=true` |

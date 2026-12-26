@@ -419,6 +419,56 @@ export function createAdminRouter(deps: AdminDeps): Router {
     res.json({ payments: list.slice(0, PAGE).map(toPayment), more: list.length > PAGE });
   }));
 
+  // ---------------- merchant payouts: which merchants may pay out through /api/v1/payouts ----------------
+
+  const settingsPayoutMerchants = () =>
+    String(process.env.MERCHANT_PAYOUTS_ALLOWED || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  router.get('/payout-merchants', run(async (_req, res) => {
+    const list = await rows(
+      `SELECT p.user_id, p.at, u.name, u.handle, u.email, u.role, a.handle AS added_by_handle
+         FROM payout_merchants p
+         LEFT JOIN users u ON u.id = p.user_id
+         LEFT JOIN users a ON a.id = p.added_by
+        ORDER BY p.at DESC`,
+    );
+    res.json({
+      merchants: list.map((r) => ({
+        id: r.user_id, name: r.name ?? null, handle: r.handle ?? null, email: r.email ?? null, role: r.role ?? null,
+        addedAt: num(r.at), addedBy: r.added_by_handle ? `@${r.added_by_handle}` : null,
+      })),
+      // Names listed in Vercel as MERCHANT_PAYOUTS_ALLOWED: also allowed, changed only there.
+      fromSettings: settingsPayoutMerchants(),
+    });
+  }));
+
+  router.post('/payout-merchants', run(async (req, res) => {
+    const account = text(req.body?.account, 120).replace(/^@+/, '').toLowerCase();
+    if (account.length < 2) return res.status(400).json({ error: 'Enter the merchant\'s @handle, email or account id.' });
+    const target = (await rows(
+      `SELECT id, handle FROM users WHERE lower(handle) = $1 OR lower(email) = $1 OR lower(id) = $1`,
+      [account],
+    ))[0];
+    if (!target) return res.status(404).json({ error: 'No account matches that @handle, email or id.' });
+    await store.query(
+      `INSERT INTO payout_merchants (user_id, added_by, at) VALUES ($1, $2, $3) ON CONFLICT (user_id) DO NOTHING`,
+      [target.id, (res.locals.user as StoredUser).id, Date.now()],
+    );
+    await log(req, res, 'payouts_turned_on', target.id, `@${target.handle} may pay out`);
+    return res.json({ ok: true, id: target.id });
+  }));
+
+  router.delete('/payout-merchants/:id', run(async (req, res) => {
+    const id = text(req.params.id, 60);
+    const removed = (await rows(`SELECT user_id FROM payout_merchants WHERE user_id = $1`, [id])).length > 0;
+    await store.query(`DELETE FROM payout_merchants WHERE user_id = $1`, [id]);
+    if (removed) await log(req, res, 'payouts_turned_off', id, 'May no longer pay out');
+    res.json({ ok: true, removed });
+  }));
+
   router.get('/alerts', run(async (req, res) => {
     const closed = req.query.status === 'closed';
     const list = await rows(

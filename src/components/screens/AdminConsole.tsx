@@ -1190,6 +1190,100 @@ const ShutOut: React.FC<{ call: Call }> = ({ call }) => {
   );
 };
 
+interface PayoutMerchant {
+  id: string;
+  name: string | null;
+  handle: string | null;
+  email: string | null;
+  role: string | null;
+  addedAt: number;
+  addedBy: string | null;
+}
+
+/** Merchants that may pay out through the payouts API, such as a marketplace paying its sellers. */
+const PayoutMerchants: React.FC<{ call: Call }> = ({ call }) => {
+  const { data, error, reload } = useLoaded<{ merchants: PayoutMerchant[]; fromSettings: string[] }>(call, '/payout-merchants');
+  const [account, setAccount] = useState('');
+  const [busy, setBusy] = useState('');
+  const [problem, setProblem] = useState('');
+  const field = 'h-10 w-full min-w-0 rounded-xl border border-border-strong bg-surface-card px-3 text-sm text-ink';
+
+  const run = async (key: string, path: string, init: { method: string; body?: unknown }) => {
+    setBusy(key);
+    setProblem('');
+    try {
+      await call(path, init);
+      reload();
+      return true;
+    } catch (err) {
+      setProblem((err as Error).message);
+      return false;
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const none = data && data.merchants.length === 0 && data.fromSettings.length === 0;
+  return (
+    <section className={card}>
+      <div className="border-b border-border px-5 py-4">
+        <h2 className="font-display text-lg font-semibold text-ink">Merchant payouts</h2>
+        <p className="mt-1 text-sm text-ink-muted">
+          Merchants listed here may send money from their balance to wallets and mobile money numbers.
+        </p>
+      </div>
+      {(problem || error) && <p role="alert" className="px-5 pt-3 text-sm text-danger">{problem || error}</p>}
+      {none && <p className="px-5 py-4 text-sm text-ink-muted">No merchant can pay out yet.</p>}
+      <ul className="divide-y divide-border">
+        {data?.merchants.map((m) => (
+          <li key={m.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-ink">{m.name ?? m.id}{m.handle ? ` · @${m.handle}` : ''}</p>
+              <p className="text-sm text-ink-muted">
+                {m.email ?? m.id} · added {when(m.addedAt)}{m.addedBy ? ` by ${m.addedBy}` : ''}
+              </p>
+            </div>
+            <button
+              type="button"
+              className={quietButton}
+              disabled={busy === m.id}
+              onClick={() => void run(m.id, `/payout-merchants/${encodeURIComponent(m.id)}`, { method: 'DELETE' })}
+            >
+              Remove
+            </button>
+          </li>
+        ))}
+        {data?.fromSettings.map((name) => (
+          <li key={`setting-${name}`} className="px-5 py-3.5">
+            <p className="text-sm font-semibold text-ink">{name}</p>
+            <p className="text-sm text-ink-muted">Set in Vercel (MERCHANT_PAYOUTS_ALLOWED), changed only there</p>
+          </li>
+        ))}
+      </ul>
+      <form
+        className="grid grid-cols-1 gap-2 border-t border-border px-5 py-4 sm:grid-cols-[1fr_auto]"
+        onSubmit={async (event) => {
+          event.preventDefault();
+          const ok = await run('new', '/payout-merchants', { method: 'POST', body: { account: account.trim() } });
+          if (ok) setAccount('');
+        }}
+      >
+        <input
+          className={field}
+          value={account}
+          maxLength={120}
+          aria-label="Merchant @handle, email or account id"
+          placeholder="Merchant @handle, email or account id"
+          onChange={(e) => setAccount(e.target.value)}
+        />
+        <button type="submit" className={primaryButton} disabled={busy === 'new' || account.trim().length < 2}>
+          Allow payouts
+        </button>
+      </form>
+    </section>
+  );
+};
+
 const Log: React.FC<{ call: Call }> = ({ call }) => {
   const { data, error } = useLoaded<{ entries: LogEntry[] }>(call, '/log');
   return (
@@ -1348,7 +1442,12 @@ export const AdminConsole: React.FC<{ onExit: () => void }> = ({ onExit }) => {
         {tab === 'Accounts' && (accountId
           ? <AccountView key={accountId} call={call} id={accountId} onBack={() => setAccountId(null)} />
           : <Accounts call={call} onOpenAccount={openAccount} />)}
-        {tab === 'Payments' && <Payments call={call} onOpenAccount={openAccount} />}
+        {tab === 'Payments' && (
+          <div className="space-y-6">
+            <PayoutMerchants call={call} />
+            <Payments call={call} onOpenAccount={openAccount} />
+          </div>
+        )}
         {tab === 'Fundraisers' && <Fundraisers call={call} onOpenAccount={openAccount} />}
         {tab === 'Log' && <Log call={call} />}
       </main>

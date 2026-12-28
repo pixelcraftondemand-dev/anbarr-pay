@@ -85,7 +85,16 @@ export interface EmbedDeps {
   isClosed: (user: StoredUser) => boolean;
   /** Whether this deployment can really send a text message. */
   phoneCodesAvailable: () => boolean;
-  sendCode: (params: { channel: 'email' | 'phone'; destination: string; code: string; userName: string }) => Promise<unknown>;
+  /** How a phone code reaches the buyer, for "We sent a code in ...": "a WhatsApp message" or "a text". */
+  phoneCodeLabel?: () => string;
+  sendCode: (params: {
+    channel: 'email' | 'phone';
+    destination: string;
+    code: string;
+    userName: string;
+    /** The account's email, for when a phone code cannot be delivered. */
+    fallbackEmail?: string;
+  }) => Promise<unknown>;
   /** Keeps work going after the reply is sent (Vercel's waitUntil). */
   background: (work: Promise<unknown>) => void;
   hashCode: (code: string, salt: string) => string;
@@ -274,21 +283,33 @@ export function createEmbeddedCheckout(deps: EmbedDeps) {
       // Sent after the reply, so a matched number does not answer more slowly than an unknown one.
       deps.background(
         Promise.resolve()
-          .then(() => deps.sendCode({ channel, destination, code, userName: account.name || 'Anbarr Pay customer' }))
+          .then(() =>
+            deps.sendCode({
+              channel,
+              destination,
+              code,
+              userName: account.name || 'Anbarr Pay customer',
+              // Sent after the reply, so falling back to the email tells the page nothing.
+              ...(channel === 'phone' && account.email ? { fallbackEmail: account.email } : {}),
+            }),
+          )
           .catch((err) => console.warn('[embed] could not send a checkout code:', err instanceof Error ? err.message : err)),
       );
     }
 
+    const phoneLabel = deps.phoneCodeLabel?.() ?? 'a text';
     const sentTo =
       channel === 'phone'
-        ? `a text to ${maskPhone(id.value)}`
+        ? `${phoneLabel} to ${maskPhone(id.value)}`
         : id.kind === 'email'
           ? `an email to ${maskEmail(id.value)}`
           : 'an email to the address on that Anbarr Pay account';
     return {
       challengeId: challenge.id,
       channel,
-      message: `If that is an Anbarr Pay account, we sent ${sentTo} with a 6-digit code. It works for 10 minutes.`,
+      message:
+        `If that is an Anbarr Pay account, we sent ${sentTo} with a 6-digit code. It works for 10 minutes.` +
+        (channel === 'phone' && phoneLabel === 'a WhatsApp message' ? ' If it does not come on WhatsApp, look in your email.' : ''),
       expiresAt: challenge.expiresAt,
     };
   }

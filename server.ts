@@ -1731,6 +1731,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       channel: contact.channel,
       contact: contact.normalized,
       destinationMasked: contact.masked,
+      ...(dispatch.sentVia ? { sentVia: dispatch.sentVia } : {}),
       ...(dispatch.sandboxCode && !IS_PROD ? { sandboxCode: dispatch.sandboxCode } : {}),
     });
   }));
@@ -2214,21 +2215,25 @@ export async function createServerApp(options: AppServerOptions = {}) {
       code,
       userName: user.name,
       isProd: IS_PROD,
+      // The account is already known here, so a WhatsApp failure can fall back to its email.
+      fallbackEmail: channel === 'phone' ? user.email || undefined : undefined,
     });
     if (dispatch.ok === false) {
       res.status(503).json({ error: dispatch.error });
       return;
     }
 
-    const destinationMasked =
-      channel === 'email'
-        ? rawTarget.replace(/(^.).+(@.+)$/, '$1***$2')
-        : rawTarget.replace(/.(?=.{4})/g, '*');
+    const usedEmail = channel === 'email' || dispatch.sentVia === 'email';
+    const destinationMasked = usedEmail
+      ? user.email.replace(/(^.).+(@.+)$/, '$1***$2')
+      : rawTarget.replace(/.(?=.{4})/g, '*');
+    const via = dispatch.sentVia ?? channel;
 
-    await recordSecurityEvent(user.id, 'pin_changed', 'system', 'success', `PIN reset OTP dispatched via ${channel}`);
+    await recordSecurityEvent(user.id, 'pin_changed', 'system', 'success', `PIN reset OTP dispatched via ${via}`);
     res.json({
       ok: true,
       destinationMasked,
+      ...(dispatch.sentVia ? { sentVia: dispatch.sentVia } : {}),
       ...(dispatch.sandboxCode && !IS_PROD ? { sandboxCode: dispatch.sandboxCode } : {}),
     });
   }));
@@ -5246,8 +5251,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
     normalizePhone: (raw) => accountPhone(raw) || null,
     isClosed: (u) => isClosedAccount(u),
     phoneCodesAvailable: () => otpChannels(IS_PROD).phone,
-    sendCode: async ({ channel, destination, code, userName }) => {
-      const sent = await dispatchPinResetOtp({ channel, destination, code, userName, isProd: IS_PROD });
+    phoneCodeLabel: () => (otpChannels(IS_PROD).phoneVia === 'whatsapp' ? 'a WhatsApp message' : 'a text'),
+    sendCode: async ({ channel, destination, code, userName, fallbackEmail }) => {
+      const sent = await dispatchPinResetOtp({ channel, destination, code, userName, isProd: IS_PROD, fallbackEmail });
       if (sent.ok === false) console.warn('[embed] checkout code not delivered:', sent.error);
       return sent;
     },

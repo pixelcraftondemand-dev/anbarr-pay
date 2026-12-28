@@ -42,7 +42,10 @@ export const LockScreen: React.FC<LockScreenProps> = ({
   const [fadingOut, setFadingOut] = useState(false);
   const [resetToken, setResetToken] = useState<string | null>(null);
   const [accountPassword, setAccountPassword] = useState('');
-  const [codeChannels, setCodeChannels] = useState({ email: false, phone: false });
+  const [codeChannels, setCodeChannels] = useState<{ email: boolean; phone: boolean; phoneVia?: 'whatsapp' }>({
+    email: false,
+    phone: false,
+  });
   const [flowModeOverride, setFlowModeOverride] = useState<LockFlowMode | null>(null);
 
   // Preview biometric confirmation overlay (used only if iframe policy blocks native WebAuthn)
@@ -167,7 +170,13 @@ export const LockScreen: React.FC<LockScreenProps> = ({
         identifier: user.handle,
       });
       setOtpSent(true);
-      setOtpDestination(res.destinationMasked);
+      setOtpDestination(
+        res.sentVia === 'whatsapp'
+          ? `${res.destinationMasked} on WhatsApp`
+          : res.sentVia === 'email'
+            ? `${res.destinationMasked} (WhatsApp could not reach your phone, so we emailed it)`
+            : res.destinationMasked,
+      );
       setSandboxOtpNotice(res.sandboxCode ? `Preview verification code: ${res.sandboxCode}` : null);
     } catch (err) {
       setForgotError(err instanceof Error ? err.message : 'Unable to send verification code.');
@@ -424,7 +433,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                         : 'text-ink-muted'
                     }`}
                   >
-                    Phone SMS code
+                    {codeChannels.phoneVia === 'whatsapp' ? 'WhatsApp code' : 'Phone SMS code'}
                   </button>
                 </div>
 

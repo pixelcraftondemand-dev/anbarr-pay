@@ -54,11 +54,11 @@ function session(over: Partial<StoredCheckoutSession> = {}): StoredCheckoutSessi
   } as StoredCheckoutSession;
 }
 
-function harness(opts: { users?: StoredUser[]; session?: StoredCheckoutSession; phoneCodes?: boolean } = {}) {
+function harness(opts: { users?: StoredUser[]; session?: StoredCheckoutSession; phoneCodes?: boolean; phoneLabel?: string } = {}) {
   const users = opts.users ?? [user()];
   const checkout = opts.session ?? session();
   const challenges = new Map<string, StoredEmbedChallenge>();
-  const sent: { channel: string; destination: string; code: string }[] = [];
+  const sent: { channel: string; destination: string; code: string; fallbackEmail?: string }[] = [];
   const settled: { payer: string; sessionId: string; method: string }[] = [];
   let pinOk = true;
   let n = 0;
@@ -89,6 +89,7 @@ function harness(opts: { users?: StoredUser[]; session?: StoredCheckoutSession; 
     },
     isClosed: () => false,
     phoneCodesAvailable: () => opts.phoneCodes ?? false,
+    ...(opts.phoneLabel ? { phoneCodeLabel: () => opts.phoneLabel! } : {}),
     sendCode: async (p) => void sent.push(p),
     background: (work) => void work,
     hashCode: hash,
@@ -165,6 +166,24 @@ describe('embedded checkout: paying', () => {
     await flush();
     assert.equal(h.sent[0].channel, 'phone');
     assert.equal(h.sent[0].destination, '+23276123456');
+  });
+
+  it('says WhatsApp when phone codes go by WhatsApp, and gives the account email as the fallback', async () => {
+    const h = harness({ phoneCodes: true, phoneLabel: 'a WhatsApp message' });
+    const started = await h.checkout.identify('CHK-0001', '076123456');
+    await flush();
+    assert.equal(h.sent[0].channel, 'phone');
+    assert.equal(h.sent[0].fallbackEmail, 'aminata@example.com');
+    assert.match(started.message, /we sent a WhatsApp message to/);
+    assert.match(started.message, /look in your email/);
+  });
+
+  it('gives no email fallback for an email code', async () => {
+    const h = harness({ phoneCodes: true, phoneLabel: 'a WhatsApp message' });
+    await h.checkout.identify('CHK-0001', 'aminata@example.com');
+    await flush();
+    assert.equal(h.sent[0].channel, 'email');
+    assert.equal(h.sent[0].fallbackEmail, undefined);
   });
 
   it('answers the same for an unknown number and sends nothing', async () => {

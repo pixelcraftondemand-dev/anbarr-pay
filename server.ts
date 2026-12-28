@@ -31,6 +31,7 @@ import {
 } from './server/db.ts';
 import { ACCOUNT_HELD_MESSAGE, accountIsHeld, createAdminRouter, isAdminAccount } from './server/admin.ts';
 import { payOutRefundHolds, refundHoldSummary } from './server/refundHold.ts';
+import { runQuickJobs } from './server/backgroundJobs.ts';
 import { REFUND_HOLD_DAYS } from './src/lib/refundHold.ts';
 import { createFundraiserRouter, fundraiserAdmin, fundraiserIdFrom } from './server/fundraisers.ts';
 import { loadIndexTemplate, renderFundraiserHtml } from './server/fundraiserShare.ts';
@@ -3172,27 +3173,34 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
     next();
   };
-  app.all('/api/internal/rail-sweep', requireCronSecret, asyncHandler(async (_req, res) => {
-    const settled = await mobileMoney.checkWaitingPayouts();
-    const resent = await mobileMoney.sweepUnsentPayouts();
-    const refundHolds = await payOutRefundHolds(db, {
-      newId,
-      isHeld: async (userId) => (monitorStore ? accountIsHeld(monitorStore, userId) : false),
-    }).catch((err) => {
-      console.error('[refund-hold] payouts could not run:', err);
-      return null;
+  // The money jobs that should not wait a day (payout checks and resends, refund-hold payouts,
+  // webhook retries). One run at a time across all instances; see server/backgroundJobs.ts.
+  const quickJobs = (withGuard: boolean) =>
+    runQuickJobs({
+      lockStore: monitorStore,
+      checkWaitingPayouts: () => mobileMoney.checkWaitingPayouts(),
+      sweepUnsentPayouts: () => mobileMoney.sweepUnsentPayouts(),
+      payOutRefundHolds: () =>
+        payOutRefundHolds(db, {
+          newId,
+          isHeld: async (userId) => (monitorStore ? accountIsHeld(monitorStore, userId) : false),
+        }),
+      claimDueWebhookDeliveries: (limit) => db.claimDueWebhookDeliveries(limit),
+      deliverWebhook: (d) => executeWebhookDeliveryAttempt(d),
+      guardSweepIfDue: withGuard && guard ? () => guard.sweepIfDue() : undefined,
     });
-    const webhooks = await db.claimDueWebhookDeliveries(50);
-    await Promise.all(
-      webhooks.map((d) =>
-        executeWebhookDeliveryAttempt(d).catch((err) => console.error('Webhook retry delivery error:', err)),
-      ),
-    );
+  // Every few minutes from a scheduler (docs/BACKGROUND_JOBS.md), with Authorization: Bearer $CRON_SECRET.
+  app.all('/api/internal/frequent-sweep', requireCronSecret, asyncHandler(async (_req, res) => {
+    res.json(await quickJobs(true));
+  }));
+  // Once a day from Vercel Cron: the same jobs, plus the full money check and removing old ID photos.
+  app.all('/api/internal/rail-sweep', requireCronSecret, asyncHandler(async (_req, res) => {
+    const quick = await quickJobs(false);
     await guard?.sweep().catch((err) => console.error('[guard] daily check failed:', err));
     if (monitorStore) {
       await purgeKycMedia(monitorStore, Date.now()).catch((err) => console.error('[kyc] old ID photos could not be removed:', err));
     }
-    res.json({ resent, settled, refundHolds, webhooks: webhooks.length });
+    res.json(quick);
   }));
   // Operator check of the Monime connection. Never returns the token, Space id or secret.
   app.get('/api/internal/rail-status', requireCronSecret, asyncHandler(async (_req, res) => {

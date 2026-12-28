@@ -23,7 +23,7 @@ export async function payOutRefundHolds(
         totalMinor += paidMinor;
       }
     } catch (err) {
-      // One shop's problem must not keep the others waiting; it is tried again tomorrow.
+      // One shop's problem must not keep the others waiting; it is tried again on the next run.
       console.error(`[refund-hold] payout for ${shopId} failed:`, err);
     }
   }

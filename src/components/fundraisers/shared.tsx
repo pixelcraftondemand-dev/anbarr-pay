@@ -100,17 +100,28 @@ export const CoverImage: React.FC<{ campaign: FundraiserCampaign; className?: st
     </div>
   );
 
-/** A fundraiser in a list: photo, title, progress. */
-export const FundraiserCard: React.FC<{ campaign: FundraiserCampaign; onOpen: () => void; showStatus?: boolean }> = ({
+const cardClass =
+  'group text-left bg-surface-card border border-border rounded-2xl overflow-hidden hover:border-border-strong focus-visible:outline-2 focus-visible:outline-primary cursor-pointer flex flex-col';
+
+/** A fundraiser in a list: photo, title, progress. With `href` it is a real link (the public list). */
+export const FundraiserCard: React.FC<{ campaign: FundraiserCampaign; onOpen?: () => void; href?: string; showStatus?: boolean }> = ({
   campaign,
   onOpen,
+  href,
   showStatus,
-}) => (
-  <button
-    type="button"
-    onClick={onOpen}
-    className="group text-left bg-surface-card border border-border rounded-2xl overflow-hidden hover:border-border-strong focus-visible:outline-2 focus-visible:outline-primary cursor-pointer flex flex-col"
-  >
+}) =>
+  href ? (
+    <a href={href} className={cardClass}>
+      <FundraiserCardBody campaign={campaign} showStatus={showStatus} />
+    </a>
+  ) : (
+    <button type="button" onClick={onOpen} className={cardClass}>
+      <FundraiserCardBody campaign={campaign} showStatus={showStatus} />
+    </button>
+  );
+
+const FundraiserCardBody: React.FC<{ campaign: FundraiserCampaign; showStatus?: boolean }> = ({ campaign, showStatus }) => (
+  <>
     <div className="aspect-[16/9] bg-surface-muted overflow-hidden">
       <CoverImage campaign={campaign} className="group-hover:scale-[1.02] transition-transform duration-300" />
     </div>
@@ -131,7 +142,7 @@ export const FundraiserCard: React.FC<{ campaign: FundraiserCampaign; onOpen: ()
         </div>
       </div>
     </div>
-  </button>
+  </>
 );
 
 export function shareUrlFor(c: Pick<FundraiserCampaign, 'sharePath'>): string {

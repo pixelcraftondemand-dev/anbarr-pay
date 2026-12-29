@@ -58,6 +58,13 @@ const PublicFundraiser = lazy(() =>
   import('./components/fundraisers/PublicFundraiser').then((m) => ({ default: m.PublicFundraiser })),
 );
 
+const FundraiserDirectory = lazy(() =>
+  import('./components/fundraisers/FundraiserDirectory').then((m) => ({ default: m.FundraiserDirectory })),
+);
+
+/** anbarrpay.com/fundraisers: the public list anyone can search. */
+const isFundraiserDirectoryPath = () => window.location.pathname.replace(/\/+$/, '') === '/fundraisers';
+
 /** anbarrpay.com/f/FND-1A2B3C4D → "FND-1A2B3C4D". */
 function fundraiserIdInPath(): string | null {
   const match = window.location.pathname.match(/^\/f\/([A-Za-z0-9-]{4,32})\/?$/);
@@ -95,6 +102,8 @@ export default function App() {
   const [pendingPayCode, setPendingPayCode] = useState<string | null>(null);
   const [publicFundraiserId] = useState<string | null>(() => fundraiserIdInPath());
   const [pendingFundraiserId, setPendingFundraiserId] = useState<string | null>(null);
+  const [isFundraiserDirectory] = useState(() => isFundraiserDirectoryPath());
+  const [openFundraisersTab, setOpenFundraisersTab] = useState(false);
   const [isGatewayMode, setIsGatewayMode] = useState(() => {
     if (typeof window === 'undefined') return false;
     return new URLSearchParams(window.location.search).get('mode') === 'gateway';
@@ -141,6 +150,14 @@ export default function App() {
     if (fundraiserId && /^[A-Za-z0-9-]{4,32}$/.test(fundraiserId)) {
       setPendingFundraiserId(fundraiserId.toUpperCase());
       setCurrentScreen('services');
+    }
+    // "Start a fundraiser" on the public list: open Services → Fundraisers (after signing in).
+    if (params.has('fundraisers')) {
+      setOpenFundraisersTab(true);
+      setCurrentScreen('services');
+      const url = new URL(window.location.href);
+      url.searchParams.delete('fundraisers');
+      window.history.replaceState({}, '', url.toString());
     }
   }, []);
 
@@ -315,7 +332,7 @@ export default function App() {
         return true;
       }
       if (closeTopmost()) return true;
-      if (publicFundraiserId) {
+      if (publicFundraiserId || isFundraiserDirectory) {
         window.location.assign('/');
         return true;
       }
@@ -371,6 +388,14 @@ export default function App() {
           snapshot={snapshot && !isLocked ? snapshot : null}
           onSnapshotUpdate={handleSnapshotUpdate}
         />
+      </Suspense>
+    );
+  }
+
+  if (isFundraiserDirectory) {
+    return (
+      <Suspense fallback={<ScreenFallback />}>
+        <FundraiserDirectory snapshot={snapshot && !isLocked ? snapshot : null} />
       </Suspense>
     );
   }
@@ -489,6 +514,7 @@ export default function App() {
                 pendingPayCode={pendingPayCode}
                 onClearPayCode={clearPayCode}
                 pendingFundraiserId={pendingFundraiserId}
+                openFundraisers={openFundraisersTab}
                 onClearFundraiser={clearFundraiser}
                 onAuthSuccess={handleAuthSuccess}
                 onSnapshotUpdate={handleSnapshotUpdate}

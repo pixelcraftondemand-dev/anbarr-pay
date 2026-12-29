@@ -40,6 +40,8 @@ interface ServicesScreenProps {
   onClearPayCode: () => void;
   /** A fundraiser to open (the person followed its link and signed in to give). */
   pendingFundraiserId?: string | null;
+  /** Open on the Fundraisers tab (from "Start a fundraiser" on the public list). */
+  openFundraisers?: boolean;
   onClearFundraiser?: () => void;
   onAuthSuccess: (snapshot: WorkspaceSnapshot) => void;
   onSnapshotUpdate: (snapshot: WorkspaceSnapshot, toast?: string) => void;
@@ -62,6 +64,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
   pendingPayCode,
   onClearPayCode,
   pendingFundraiserId = null,
+  openFundraisers = false,
   onClearFundraiser,
   onAuthSuccess,
   onSnapshotUpdate,
@@ -69,7 +72,7 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
   onSelectTransaction,
 }) => {
   const [tab, setTab] = useState<ServiceTab>(
-    pendingPayCode ? 'links' : pendingFundraiserId && FEATURES.fundraisers ? 'fundraisers' : 'bills',
+    pendingPayCode ? 'links' : (pendingFundraiserId || openFundraisers) && FEATURES.fundraisers ? 'fundraisers' : 'bills',
   );
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [walletModal, setWalletModal] = useState<WalletModalType>(null);

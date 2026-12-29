@@ -63,6 +63,8 @@ export function renderFundraiserHtml(template: string, f: StoredFundraiser | nul
   html = setTag(html, /<meta name="twitter:description"[^>]*>/, `<meta name="twitter:description" content="${d}" />`);
   html = setTag(html, /<meta name="twitter:image" [^>]*>/, `<meta name="twitter:image" content="${img}" />`);
   html = setTag(html, /<meta name="twitter:image:alt"[^>]*>/, `<meta name="twitter:image:alt" content="${alt}" />`);
+  // Left out of the public list by its organiser: the link works, but search engines should not list it either.
+  if (f.listed === false) html = setTag(html, /<meta name="robots"[^>]*>/, '<meta name="robots" content="noindex" />');
   // The home page's structured data describes the site, not this fundraiser.
   return html.replace(/\s*<script type="application\/ld\+json">[\s\S]*?<\/script>/, '');
 }

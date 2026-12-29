@@ -8,6 +8,7 @@ import type {
   FundraiserCampaign,
   FundraiserCategory,
   FundraiserContribution,
+  FundraiserDirectoryPage,
   FundraiserStatus,
   FundraiserUpdate,
   GatewayCheckoutSession,
@@ -629,6 +630,18 @@ export const api = {
     }>('/api/fundraisers');
   },
 
+  /** The public fundraiser list: no sign-in needed. */
+  browseFundraisers(params: { q?: string; category?: FundraiserCategory | null; sort?: 'newest' | 'ending' | 'raised'; show?: 'open' | 'all'; page?: number }) {
+    const qs = new URLSearchParams();
+    if (params.q?.trim()) qs.set('q', params.q.trim());
+    if (params.category) qs.set('category', params.category);
+    if (params.sort && params.sort !== 'newest') qs.set('sort', params.sort);
+    if (params.show === 'all') qs.set('show', 'all');
+    if (params.page && params.page > 1) qs.set('page', String(params.page));
+    const query = qs.toString();
+    return request<FundraiserDirectoryPage>(`/api/fundraisers/browse${query ? `?${query}` : ''}`);
+  },
+
   getFundraiser(id: string) {
     return request<{
       campaign: FundraiserCampaign;
@@ -647,6 +660,8 @@ export const api = {
     goalAmount: number;
     story: string;
     endsAt?: string;
+    /** Show in the public fundraiser list. Defaults to yes. */
+    listed?: boolean;
   }) {
     return request<{ campaign: FundraiserCampaign; snapshot: WorkspaceSnapshot }>(
       '/api/fundraisers',
@@ -662,6 +677,7 @@ export const api = {
       title?: string;
       story?: string;
       endsAt?: string | null;
+      listed?: boolean;
     },
   ) {
     return request<{ campaign: FundraiserCampaign; snapshot: WorkspaceSnapshot }>(

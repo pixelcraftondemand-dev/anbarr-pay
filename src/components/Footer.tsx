@@ -1,5 +1,6 @@
 import React from 'react';
 import { ScreenId } from '../types';
+import { FEATURES } from '../lib/features';
 import { FOOTER_PAGES, INFO_PAGE_TITLES, infoPagePath, type InfoPageId } from '../lib/infoPages';
 
 interface FooterProps {
@@ -24,14 +25,21 @@ export const Footer: React.FC<FooterProps> = ({ onNavigate, onOpenInfo }) => {
       {INFO_PAGE_TITLES[id]}
     </a>
   ));
+  // The public fundraiser list opens at its own address, signed in or not.
+  const fundraisersLink = FEATURES.fundraisers ? (
+    <a href="/fundraisers" className={`${link} inline-flex min-h-[44px] items-center md:min-h-0`}>
+      Fundraisers
+    </a>
+  ) : null;
 
   return (
     <footer className="no-print border-t border-border bg-surface-card mt-14">
       {/* Phones: just the pages people look for when something goes wrong. */}
       <nav
         aria-label="Help and policies"
-        className="md:hidden flex items-center justify-center gap-6 px-4 py-1 text-xs text-ink-subtle"
+        className="md:hidden flex flex-wrap items-center justify-center gap-x-6 px-4 py-1 text-xs text-ink-subtle"
       >
+        {fundraisersLink}
         {infoLinks}
       </nav>
 
@@ -51,6 +59,7 @@ export const Footer: React.FC<FooterProps> = ({ onNavigate, onOpenInfo }) => {
             Send Money
           </button>
           <span aria-hidden className="h-4 w-px bg-border" />
+          {fundraisersLink}
           {infoLinks}
         </div>
       </div>

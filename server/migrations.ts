@@ -70,6 +70,8 @@ export const MOBILE_MONEY_SCHEMA = [
    )`,
   `CREATE INDEX IF NOT EXISTS idx_fundraisers_status ON fundraisers (status, created_at)`,
   `CREATE INDEX IF NOT EXISTS idx_fundraisers_organiser ON fundraisers (organiser_id)`,
+  // The organiser's "Show in the public fundraiser list" switch. Existing fundraisers were already in the app's list, so they stay listed.
+  `ALTER TABLE fundraisers ADD COLUMN IF NOT EXISTS listed BOOLEAN NOT NULL DEFAULT TRUE`,
   `CREATE TABLE IF NOT EXISTS fundraiser_donations (
      id               TEXT PRIMARY KEY,
      fundraiser_id    TEXT NOT NULL,

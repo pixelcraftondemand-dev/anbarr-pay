@@ -11,9 +11,12 @@ import {
 import { KYC_TIER_LIMITS } from './kyc.ts';
 import { publicMovement, type MobileMoney } from './mobileMoney.ts';
 import { createRateLimiter, sanitizeText } from './security.ts';
+import { parseDirectoryQuery, storySnippet } from './fundraiserDirectory.ts';
 
 /**
  * Fundraisers (GoFundMe-style). Anyone signed in starts one; it gets a public page at /f/:id.
+ * Unless the organiser turns off "Show in the public fundraiser list", it is also in the list
+ * anyone can search at /fundraisers (GET /api/fundraisers/browse, server/fundraiserDirectory.ts).
  *
  * Money: a donation from a wallet debits the donor and adds to the fundraiser's held balance in
  * one database transaction; a donation from a phone (Orange Money / Afrimoney through the rail)
@@ -126,6 +129,7 @@ export function toPublicCampaign(f: StoredFundraiser, viewerId?: string | null) 
           isOwner: true,
           availableBalance: f.balance,
           withdrawnAmount: f.withdrawnAmount,
+          listed: f.listed !== false,
           takedownReason: f.status === 'taken_down' ? f.takedownReason ?? null : null,
         }
       : {}),
@@ -179,6 +183,12 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
     bucket: 'fundraisers:report',
     message: 'Thanks. We already have your reports. Try again later.',
   });
+  const browseLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    max: 120,
+    bucket: 'fundraisers:browse',
+    message: 'Too many searches. Wait a minute and try again.',
+  });
   const donateLimiter = createRateLimiter({
     windowMs: 10 * 60 * 1000,
     max: 20,
@@ -209,12 +219,30 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
     const viewer = await deps.getSessionUser(req);
     const category = cleanText(req.query.category, 20);
     const active = (await db.listFundraisers({ status: 'active', limit: 60 }))
-      .filter((f) => !isEnded(f) && (!category || f.category === category))
+      .filter((f) => f.listed !== false && !isEnded(f) && (!category || f.category === category))
       .slice(0, 30);
     const mine = viewer ? await db.listFundraisers({ organiserId: viewer.id, limit: 50 }) : [];
     res.json({
       campaigns: active.map((f) => toPublicCampaign(f, viewer?.id)),
       myCampaigns: mine.map((f) => toPublicCampaign(f, viewer?.id)),
+    });
+  }));
+
+  /**
+   * The public list: no sign-in. Listed fundraisers only, with what their own pages already show
+   * (the story cut short). Never anything about donors, and nothing only the organiser sees.
+   */
+  router.get('/browse', browseLimiter, run(async (req, res) => {
+    const query = parseDirectoryQuery(req.query as Record<string, unknown>, FUNDRAISER_CATEGORIES);
+    const { fundraisers, total } = await db.searchFundraisers(query, new Date().toISOString());
+    res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=30');
+    res.json({
+      campaigns: fundraisers.map((f) => ({ ...toPublicCampaign(f, null), story: storySnippet(f.story) })),
+      total,
+      page: query.page,
+      pageSize: query.limit,
+      hasMore: query.offset + fundraisers.length < total,
+      categories: FUNDRAISER_CATEGORIES,
     });
   }));
 
@@ -291,6 +319,8 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
       endsAt,
       status: 'active',
       reportCount: 0,
+      // In the public list unless the organiser unticks it.
+      listed: req.body?.listed !== false,
       createdAt: at,
       updatedAt: at,
     };
@@ -331,6 +361,10 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
       if (endsAt === null) throw new FundraiserError('Pick an end date between tomorrow and one year from now.');
       f.endsAt = endsAt;
     }
+    if (req.body?.listed !== undefined) {
+      if (typeof req.body.listed !== 'boolean') throw new FundraiserError('Choose whether to show it in the public list.');
+      f.listed = req.body.listed;
+    }
     f.updatedAt = new Date().toISOString();
     // Only the fields above change; the money columns are re-read under lock so a donation landing
     // at the same moment is never overwritten.
@@ -342,6 +376,7 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
         story: f.story,
         goalAmount: f.goalAmount,
         endsAt: f.endsAt,
+        listed: f.listed,
         updatedAt: f.updatedAt,
       });
       await db.updateFundraiser(fresh);

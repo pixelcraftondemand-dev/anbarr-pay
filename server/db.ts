@@ -51,6 +51,7 @@ import {
   webhookEndpoints,
 } from '../src/db/schema.ts';
 import { decryptAtRest, encryptAtRest, hashSha256 } from './security.ts';
+import { likePattern, type DirectoryQuery } from './fundraiserDirectory.ts';
 
 export function toMinor(amount: number): number {
   return Math.round(amount * 100);
@@ -483,6 +484,8 @@ export interface StoredFundraiser {
   status: FundraiserStatus;
   takedownReason?: string;
   reportCount: number;
+  /** Shown in the public fundraiser list. Off: only people with the link find it. */
+  listed: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -1162,6 +1165,7 @@ export class AnbarrDatabase {
       status: row.status as FundraiserStatus,
       takedownReason: row.takedownReason ?? undefined,
       reportCount: Number(row.reportCount),
+      listed: row.listed !== false,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
     };
@@ -1186,6 +1190,7 @@ export class AnbarrDatabase {
       status: f.status,
       takedownReason: f.takedownReason ?? null,
       reportCount: f.reportCount,
+      listed: f.listed !== false,
       updatedAt: f.updatedAt,
     };
   }
@@ -1237,6 +1242,48 @@ export class AnbarrDatabase {
       return rows.map((r) => this.mapFundraiserRow(r));
     } catch (err) {
       this.wrapDbError('listFundraisers', err);
+    }
+  }
+
+  /**
+   * The public fundraiser list (server/fundraiserDirectory.ts has the same rules in plain code):
+   * listed only; open ones, or also closed and ended ones; every search word somewhere in the
+   * fundraiser's public text.
+   */
+  public async searchFundraisers(
+    query: Pick<DirectoryQuery, 'words' | 'category' | 'includeFinished' | 'sort' | 'limit' | 'offset'>,
+    nowIso: string,
+  ): Promise<{ fundraisers: StoredFundraiser[]; total: number }> {
+    try {
+      const text = sql`lower(concat_ws(' ', ${fundraisers.title}, ${fundraisers.beneficiaryName}, ${fundraisers.location}, ${fundraisers.category}, ${fundraisers.organiserName}, ${fundraisers.organiserHandle}, ${fundraisers.story}))`;
+      const conditions = [
+        eq(fundraisers.listed, true),
+        query.includeFinished
+          ? inArray(fundraisers.status, ['active', 'completed'])
+          : and(eq(fundraisers.status, 'active'), or(isNull(fundraisers.endsAt), gte(fundraisers.endsAt, nowIso))),
+        query.category ? eq(fundraisers.category, query.category) : undefined,
+        ...query.words.map((w) => sql`${text} LIKE ${likePattern(w)}`),
+      ].filter((c) => c !== undefined);
+      const where = and(...conditions);
+      const order =
+        query.sort === 'ending'
+          ? [sql`${fundraisers.endsAt} ASC NULLS LAST`, desc(fundraisers.createdAt), asc(fundraisers.id)]
+          : query.sort === 'raised'
+            ? [desc(fundraisers.raisedMinor), desc(fundraisers.createdAt), asc(fundraisers.id)]
+            : [desc(fundraisers.createdAt), asc(fundraisers.id)];
+      const [rows, counted] = await Promise.all([
+        this.conn
+          .select()
+          .from(fundraisers)
+          .where(where)
+          .orderBy(...order)
+          .limit(Math.min(100, query.limit))
+          .offset(Math.max(0, query.offset)),
+        this.conn.select({ n: sql<number>`count(*)` }).from(fundraisers).where(where),
+      ]);
+      return { fundraisers: rows.map((r) => this.mapFundraiserRow(r)), total: Number(counted[0]?.n ?? 0) };
+    } catch (err) {
+      this.wrapDbError('searchFundraisers', err);
     }
   }
 

@@ -496,6 +496,18 @@ export interface FundraiserCampaign {
   availableBalance?: number;
   withdrawnAmount?: number;
   takedownReason?: string | null;
+  /** Only for the organiser: shown in the public fundraiser list. */
+  listed?: boolean;
+}
+
+/** One page of the public fundraiser list (GET /api/fundraisers/browse). */
+export interface FundraiserDirectoryPage {
+  campaigns: FundraiserCampaign[];
+  total: number;
+  page: number;
+  pageSize: number;
+  hasMore: boolean;
+  categories: FundraiserCategory[];
 }
 
 export interface FundraiserContribution {

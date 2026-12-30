@@ -538,6 +538,8 @@ export const fundraisers = pgTable(
     status: text('status').notNull(),
     takedownReason: text('takedown_reason'),
     reportCount: integer('report_count').notNull().default(0),
+    /** Shown in the public fundraiser list (/fundraisers). The organiser can turn it off; the link still works. */
+    listed: boolean('listed').notNull().default(true),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
   },

@@ -509,6 +509,40 @@ test('Inbound funding webhook requires valid Idempotency-Key and prevents duplic
     });
     const snap = (await snapRes.json()) as { user: { balance: number } };
     assert.equal(snap.user.balance, 300);
+
+    // A copy of the same signed request with a new Idempotency-Key is the same payment.
+    const copied = await fetch(`${srv.baseUrl}/api/webhooks/inbound/funding`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-anbarr-rail-signature': sig,
+        'Idempotency-Key': 'attacker-new-key-1',
+      },
+      body: JSON.stringify(payload),
+    });
+    assert.equal(copied.status, 200);
+    assert.equal(((await copied.json()) as { duplicate?: boolean }).duplicate, true);
+    const after = (await (await fetch(`${srv.baseUrl}/api/me`, {
+      headers: { Authorization: `Bearer ${merchant.token}` },
+    })).json()) as { user: { balance: number } };
+    assert.equal(after.user.balance, 300);
+
+    // Without the provider's reference there is nothing to tell payments apart, so it is refused.
+    const { providerRef: _omit, ...noRef } = payload;
+    const noRefSig = crypto
+      .createHmac('sha256', process.env.PAYOUT_RAIL_SECRET)
+      .update(JSON.stringify(noRef), 'utf8')
+      .digest('hex');
+    const noRefRes = await fetch(`${srv.baseUrl}/api/webhooks/inbound/funding`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-anbarr-rail-signature': noRefSig,
+        'Idempotency-Key': 'om-settle-no-ref',
+      },
+      body: JSON.stringify(noRef),
+    });
+    assert.equal(noRefRes.status, 400);
   } finally {
     await srv.stop();
     if (prevSecret === undefined) {

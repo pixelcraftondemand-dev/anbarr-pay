@@ -583,6 +583,11 @@ export type IdempotencyAcquireResult =
   | { outcome: 'in_progress'; retryAfterSec: number }
   | { outcome: 'mismatch' };
 
+export type PinResetOtpClaim =
+  | { status: 'ok'; otp_hash: string; otp_salt: string }
+  | { status: 'expired' }
+  | { status: 'too_many' };
+
 export class AnbarrDatabase {
   private readonly drizzleDb: AppDrizzleDb;
   private readonly txStorage = new AsyncLocalStorage<AppDrizzleDb>();
@@ -1752,6 +1757,28 @@ export class AnbarrDatabase {
         .where(and(eq(users.id, user.id), ne(users.email, closedAccountEmail(user.id))));
     } catch (err) {
       this.wrapDbError('updateUserSecurityState', err);
+    }
+  }
+
+  /**
+   * Writes only the PIN try counters and lock. A PIN check must not write back the rest of an
+   * account it read earlier, such as passkeys or the KYC tier, which may have changed since.
+   */
+  public async updatePinLockoutState(
+    user: Pick<StoredUser, 'id' | 'failedPinAttempts' | 'totalFailedPinAttempts' | 'pinLockedUntil' | 'pinLockoutTier'>,
+  ): Promise<void> {
+    try {
+      await this.conn
+        .update(users)
+        .set({
+          failedPinAttempts: user.failedPinAttempts,
+          totalFailedPinAttempts: user.totalFailedPinAttempts,
+          pinLockedUntil: user.pinLockedUntil ?? null,
+          pinLockoutTier: user.pinLockoutTier,
+        })
+        .where(eq(users.id, user.id));
+    } catch (err) {
+      this.wrapDbError('updatePinLockoutState', err);
     }
   }
 
@@ -3486,6 +3513,53 @@ export class AnbarrDatabase {
       };
     } catch (err) {
       this.wrapDbError('getPinResetOtp', err);
+    }
+  }
+
+  /**
+   * Counts one try on a code before it is checked, in a single statement, so many requests at
+   * once cannot all slip under the limit. A code past its time or its tries is removed.
+   */
+  public async claimPinResetOtpAttempt(
+    key: string,
+    nowMs: number,
+    maxAttempts: number,
+  ): Promise<PinResetOtpClaim> {
+    try {
+      const rows = await this.conn
+        .update(pinResetOtps)
+        .set({ attempts: sql`${pinResetOtps.attempts} + 1` })
+        .where(and(
+          eq(pinResetOtps.userId, key),
+          lt(pinResetOtps.attempts, maxAttempts),
+          gte(pinResetOtps.expiresAt, nowMs),
+        ))
+        .returning({ otpHash: pinResetOtps.otpHash, otpSalt: pinResetOtps.otpSalt });
+      if (rows[0]) return { status: 'ok', otp_hash: rows[0].otpHash, otp_salt: rows[0].otpSalt };
+      const left = await this.conn
+        .delete(pinResetOtps)
+        .where(eq(pinResetOtps.userId, key))
+        .returning({ attempts: pinResetOtps.attempts, expiresAt: pinResetOtps.expiresAt });
+      const row = left[0];
+      if (row && Number(row.expiresAt) >= nowMs && Number(row.attempts) >= maxAttempts) {
+        return { status: 'too_many' };
+      }
+      return { status: 'expired' };
+    } catch (err) {
+      this.wrapDbError('claimPinResetOtpAttempt', err);
+    }
+  }
+
+  /** Uses a code up. False when another request already used it or a newer code replaced it. */
+  public async consumePinResetOtp(key: string, otpHash: string): Promise<boolean> {
+    try {
+      const rows = await this.conn
+        .delete(pinResetOtps)
+        .where(and(eq(pinResetOtps.userId, key), eq(pinResetOtps.otpHash, otpHash)))
+        .returning({ userId: pinResetOtps.userId });
+      return rows.length > 0;
+    } catch (err) {
+      this.wrapDbError('consumePinResetOtp', err);
     }
   }
 

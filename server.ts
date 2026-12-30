@@ -117,6 +117,8 @@ const RESERVE_BPS = 1500; // 15% of settled gateway checkouts held for refunds; 
 const PIN_LOCKOUT_STEPS_MS = [30 * 1000, 5 * 60 * 1000, 30 * 60 * 1000] as const;
 const MAX_PIN_ATTEMPTS_PER_ROUND = 5;
 const MAX_TOTAL_PIN_ATTEMPTS = 10;
+/** Tries allowed on one emailed or texted code before a new one is needed. */
+const MAX_CODE_ATTEMPTS = 5;
 
 const VALID_CHANNELS = new Set(['anbarr', 'orange', 'africell', 'qmoney', 'bank']);
 const VALID_CATEGORIES = new Set(['Goods', 'Services', 'Wholesale', 'Digital']);
@@ -945,7 +947,28 @@ export async function createServerApp(options: AppServerOptions = {}) {
     return { ok: true };
   }
 
+  /**
+   * Checks a PIN and counts a wrong one. The account row is read again and locked first, so many
+   * requests sent at once each count against the limit instead of all reading the same count.
+   * The caller's copy of the account gets the new PIN counters.
+   */
   async function verifyUserPinWithLockout(
+    user: StoredUser,
+    pin: string,
+  ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+    const { outcome, fresh } = await db.runInTransaction(async () => {
+      const locked = (await db.getUserById(user.id, { forUpdate: true })) ?? user;
+      return { outcome: await checkPinAndCountFailure(locked, pin), fresh: locked };
+    });
+    user.failedPinAttempts = fresh.failedPinAttempts;
+    user.totalFailedPinAttempts = fresh.totalFailedPinAttempts;
+    user.pinLockedUntil = fresh.pinLockedUntil;
+    user.pinLockoutTier = fresh.pinLockoutTier;
+    return outcome;
+  }
+
+  /** Call only with an account row read under a lock, from verifyUserPinWithLockout. */
+  async function checkPinAndCountFailure(
     user: StoredUser,
     pin: string,
   ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
@@ -980,7 +1003,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       user.totalFailedPinAttempts = 0;
       user.pinLockedUntil = undefined;
       user.pinLockoutTier = 0;
-      await db.updateUserSecurityState(user);
+      await db.updatePinLockoutState(user);
       return { ok: true };
     }
 
@@ -990,7 +1013,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     if (user.totalFailedPinAttempts >= MAX_TOTAL_PIN_ATTEMPTS) {
       user.pinLockedUntil = undefined;
       await recordSecurityEvent(user.id, 'pin_locked', 'pin', 'blocked', 'Account locked after 10 wrong PIN attempts');
-      await db.updateUserSecurityState(user);
+      await db.updatePinLockoutState(user);
       return {
         ok: false,
         status: 423,
@@ -1011,14 +1034,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
         'blocked',
         `PIN temporarily locked for ${Math.round(lockMs / 1000)}s after repeated failures`,
       );
-      await db.updateUserSecurityState(user);
+      await db.updatePinLockoutState(user);
       const secs = Math.ceil(lockMs / 1000);
       return { ok: false, status: 423, error: `Too many failed attempts. Try again in ${secs}s.` };
     }
 
     const attemptsLeft = MAX_PIN_ATTEMPTS_PER_ROUND - user.failedPinAttempts;
     await recordSecurityEvent(user.id, 'login_failed', 'pin', 'failure', `Incorrect PIN entered (${attemptsLeft} attempts left)`);
-    await db.updateUserSecurityState(user);
+    await db.updatePinLockoutState(user);
     return {
       ok: false,
       status: 401,
@@ -1761,23 +1784,24 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
 
     const otpKey = `ONB:${contact.channel}:${contact.normalized}`;
-    const record = await db.getPinResetOtp(otpKey);
-    if (!record || Date.now() > Number(record.expires_at)) {
-      await db.deletePinResetOtp(otpKey);
+    const claim = await db.claimPinResetOtpAttempt(otpKey, Date.now(), MAX_CODE_ATTEMPTS);
+    if (claim.status === 'expired') {
       res.status(400).json({ error: 'Verification code expired. Request a new code.' });
       return null;
     }
-    if (Number(record.attempts) >= 5) {
-      await db.deletePinResetOtp(otpKey);
+    if (claim.status === 'too_many') {
       res.status(429).json({ error: 'Too many invalid codes. Request a new code.' });
       return null;
     }
-    if (!verifyPassword(code, record.otp_salt, record.otp_hash)) {
-      await db.incrementPinResetOtpAttempts(otpKey);
+    if (!verifyPassword(code, claim.otp_salt, claim.otp_hash)) {
       res.status(401).json({ error: 'Incorrect verification code. Try again.' });
       return null;
     }
-    await db.deletePinResetOtp(otpKey);
+    // Only one request can use the code up, even when several send it at once.
+    if (!(await db.consumePinResetOtp(otpKey, claim.otp_hash))) {
+      res.status(400).json({ error: 'Verification code expired. Request a new code.' });
+      return null;
+    }
     return contact;
   }
 
@@ -2265,19 +2289,16 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
     const otp = sanitizeText(req.body?.otp, 12);
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const record = await db.getPinResetOtp(user.id);
-    if (!record || Date.now() > Number(record.expires_at)) {
-      await db.deletePinResetOtp(user.id);
+    const claim = await db.claimPinResetOtpAttempt(user.id, Date.now(), MAX_CODE_ATTEMPTS);
+    if (claim.status === 'expired') {
       res.status(400).json({ error: 'Verification code expired. Request a new code.' });
       return;
     }
-    if (Number(record.attempts) >= 5) {
-      await db.deletePinResetOtp(user.id);
+    if (claim.status === 'too_many') {
       res.status(429).json({ error: 'Too many invalid codes. Request a new code.' });
       return;
     }
-    if (!otp || !verifyPassword(otp, record.otp_salt, record.otp_hash)) {
-      await db.incrementPinResetOtpAttempts(user.id);
+    if (!otp || !verifyPassword(otp, claim.otp_salt, claim.otp_hash)) {
       res.status(401).json({ error: 'Invalid verification code.' });
       return;
     }
@@ -2286,7 +2307,10 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
 
-    await db.deletePinResetOtp(user.id);
+    if (!(await db.consumePinResetOtp(user.id, claim.otp_hash))) {
+      res.status(400).json({ error: 'Verification code expired. Request a new code.' });
+      return;
+    }
     const resetToken = crypto.randomBytes(24).toString('hex');
     await db.savePinResetToken(resetToken, user.id, Date.now() + 5 * 60 * 1000);
 
@@ -5272,6 +5296,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     findAccountsByPhone,
     normalizePhone: (raw) => accountPhone(raw) || null,
     isClosed: (u) => isClosedAccount(u),
+    atomically: (fn) => db.runInTransaction(fn),
     phoneCodesAvailable: () => otpChannels(IS_PROD).phone,
     phoneCodeLabel: () => (otpChannels(IS_PROD).phoneVia === 'whatsapp' ? 'a WhatsApp message' : 'a text'),
     sendCode: async ({ channel, destination, code, userName, fallbackEmail }) => {

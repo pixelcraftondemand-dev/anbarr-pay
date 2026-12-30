@@ -106,6 +106,8 @@ export interface EmbedDeps {
   /** The number in +232 form, or null when it is not a phone number. */
   normalizePhone: (raw: unknown) => string | null;
   isClosed: (user: StoredUser) => boolean;
+  /** Runs work in one database transaction, so a code's tries are counted under a row lock. */
+  atomically?: <T>(fn: () => Promise<T>) => Promise<T>;
   /** Whether this deployment can really send a text message. */
   phoneCodesAvailable: () => boolean;
   /** How a phone code reaches the buyer, for "We sent a code in ...": "a WhatsApp message" or "a text". */
@@ -365,8 +367,12 @@ export function createEmbeddedCheckout(deps: EmbedDeps) {
     };
   }
 
-  async function loadChallenge(sessionId: string, challengeId: string): Promise<StoredEmbedChallenge> {
-    const challenge = await deps.db.getEmbedChallenge(String(challengeId ?? '').slice(0, 48));
+  async function loadChallenge(
+    sessionId: string,
+    challengeId: string,
+    opts: { forUpdate?: boolean } = {},
+  ): Promise<StoredEmbedChallenge> {
+    const challenge = await deps.db.getEmbedChallenge(String(challengeId ?? '').slice(0, 48), opts);
     if (!challenge || challenge.sessionId !== sessionId) throw new EmbedError('That code is not for this checkout. Ask for a new one.', 404);
     return challenge;
   }
@@ -376,7 +382,26 @@ export function createEmbeddedCheckout(deps: EmbedDeps) {
     const code = String(rawCode ?? '').replace(/\s/g, '');
     if (!/^\d{6}$/.test(code)) throw new EmbedError('Enter the 6-digit code.', 400);
     const session = await openSession(sessionId);
-    const challenge = await loadChallenge(session.id, challengeId);
+    const atomically = deps.atomically ?? (<T,>(fn: () => Promise<T>) => fn());
+    // A wrong code must still count. Throwing inside the transaction would roll the count back,
+    // so the error comes out as a value and is thrown once the transaction has committed.
+    const result = await atomically(async () => {
+      try {
+        return { ok: await checkCodeLocked(session, challengeId, code) } as const;
+      } catch (err) {
+        if (err instanceof EmbedError) return { error: err } as const;
+        throw err;
+      }
+    });
+    if ('error' in result) throw result.error;
+    const { token, user } = result.ok;
+    return { token, payer: await payerWithTopUp(user, session) };
+  }
+
+  /** Call only through verifyCode: the challenge is read under a row lock there. */
+
+  async function checkCodeLocked(session: StoredCheckoutSession, challengeId: string, code: string) {
+    const challenge = await loadChallenge(session.id, challengeId, { forUpdate: true });
     if (challenge.verifiedAt) throw new EmbedError('That code was already used. Ask for a new one.', 409);
     if (now() > Date.parse(challenge.expiresAt)) throw new EmbedError('That code has expired. Ask for a new one.', 410);
     if (challenge.attempts >= EMBED_CODE_ATTEMPTS) throw new EmbedError('Too many wrong codes. Ask for a new one.', 429);
@@ -397,7 +422,7 @@ export function createEmbeddedCheckout(deps: EmbedDeps) {
     await deps.db.updateEmbedChallenge(challenge);
     await deps.recordSecurityEvent(user.id, 'login_success', 'system', 'success',
       `Confirmed a one-time code to pay ${session.merchantName} (${session.id}) inside its page`);
-    return { token, payer: await payerWithTopUp(user, session) };
+    return { token, user };
   }
 
   /**

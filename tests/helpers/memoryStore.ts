@@ -1,6 +1,8 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type {
   AnbarrDatabase,
   IdempotencyAcquireResult,
+  PinResetOtpClaim,
   ScaAuthRecord,
   StoredCard,
   StoredCheckoutSession,
@@ -102,7 +104,10 @@ export class MemoryAnbarrDatabase {
   private closedAccounts = new Map<string, ClosedAccount>();
 
   private txQueue: Promise<void> = Promise.resolve();
-  private inTransaction = false;
+  private txContext = new AsyncLocalStorage<boolean>();
+  private get inTransaction(): boolean {
+    return this.txContext.getStore() === true;
+  }
 
   public asAnbarrDatabase(): AnbarrDatabase {
     return this as unknown as AnbarrDatabase;
@@ -444,6 +449,8 @@ export class MemoryAnbarrDatabase {
   }
 
   public async runInTransaction<T>(fn: () => Promise<T>): Promise<T> {
+    // Like the real database: only calls made inside this transaction's own work join it.
+    // Another request running at the same time waits its turn, as it would for a row lock.
     if (this.inTransaction) {
       return fn();
     }
@@ -456,14 +463,12 @@ export class MemoryAnbarrDatabase {
     await prev;
 
     const snapshot = this.captureSnapshot();
-    this.inTransaction = true;
     try {
-      return await fn();
+      return await this.txContext.run(true, fn);
     } catch (err) {
       this.restoreSnapshot(snapshot);
       throw err;
     } finally {
-      this.inTransaction = false;
       releaseLock();
     }
   }
@@ -573,6 +578,17 @@ export class MemoryAnbarrDatabase {
     this.users.set(user.id, updated);
   }
 
+  public async updatePinLockoutState(
+    user: Pick<StoredUser, 'id' | 'failedPinAttempts' | 'totalFailedPinAttempts' | 'pinLockedUntil' | 'pinLockoutTier'>,
+  ): Promise<void> {
+    const current = this.users.get(user.id);
+    if (!current) return;
+    current.failedPinAttempts = user.failedPinAttempts;
+    current.totalFailedPinAttempts = user.totalFailedPinAttempts;
+    current.pinLockedUntil = user.pinLockedUntil;
+    current.pinLockoutTier = user.pinLockoutTier;
+  }
+
   public async resetUserCredentials(userId: string, passwordHash: string, passwordSalt: string): Promise<void> {
     const u = this.users.get(userId);
     if (!u) return;
@@ -675,7 +691,7 @@ export class MemoryAnbarrDatabase {
   /** Test helper: everything stored, as text, to look for details that should be gone. */
   public dump(opts: { except?: string[] } = {}): string {
     const all = Object.entries(this)
-      .filter(([name]) => !['txQueue', 'inTransaction', ...(opts.except ?? [])].includes(name))
+      .filter(([name]) => !['txQueue', 'txContext', ...(opts.except ?? [])].includes(name))
       .map(([name, value]) => [name, value instanceof Map ? Array.from(value.entries()) : value instanceof Set ? [...value] : value]);
     return JSON.stringify(Object.fromEntries(all));
   }
@@ -1233,6 +1249,24 @@ export class MemoryAnbarrDatabase {
   public async getPinResetOtp(userId: string): Promise<MemoryPinResetOtp | undefined> {
     const otp = this.pinResetOtps.get(userId);
     return otp ? clone(otp) : undefined;
+  }
+
+  public async claimPinResetOtpAttempt(key: string, nowMs: number, maxAttempts: number): Promise<PinResetOtpClaim> {
+    const otp = this.pinResetOtps.get(key);
+    if (otp && otp.attempts < maxAttempts && otp.expires_at >= nowMs) {
+      otp.attempts += 1;
+      return { status: 'ok', otp_hash: otp.otp_hash, otp_salt: otp.otp_salt };
+    }
+    this.pinResetOtps.delete(key);
+    if (otp && otp.expires_at >= nowMs && otp.attempts >= maxAttempts) return { status: 'too_many' };
+    return { status: 'expired' };
+  }
+
+  public async consumePinResetOtp(key: string, otpHash: string): Promise<boolean> {
+    const otp = this.pinResetOtps.get(key);
+    if (!otp || otp.otp_hash !== otpHash) return false;
+    this.pinResetOtps.delete(key);
+    return true;
   }
 
   public async incrementPinResetOtpAttempts(userId: string): Promise<void> {

@@ -1,10 +1,12 @@
-import React from 'react';
+import React, { useState } from 'react';
+import { isNativeApp, shareSheet } from '../../lib/nativeApp';
 import {
-  channelLabel,
-  formatShortDate,
-  formatSLE,
-  txTypeLabel,
-} from '../../lib/api';
+  RECEIPT_FOOTER,
+  RECEIPT_TITLE,
+  buildReceipt,
+  drawReceiptImage,
+  receiptText,
+} from '../../lib/receipt';
 import { LedgerTransaction, ScreenId } from '../../types';
 
 interface ReceiptScreenProps {
@@ -20,6 +22,8 @@ export const ReceiptScreen: React.FC<ReceiptScreenProps> = ({
   accountHandle,
   onNavigate,
 }) => {
+  const [saving, setSaving] = useState(false);
+
   if (!transaction) {
     return (
       <div className="mx-auto max-w-2xl px-4 sm:px-6 py-12">
@@ -40,36 +44,54 @@ export const ReceiptScreen: React.FC<ReceiptScreenProps> = ({
     );
   }
 
-  const handleDownloadTxt = () => {
-    const lines = [
-      'ANBARR PAY — TRANSACTION RECEIPT',
-      '========================================',
-      `Transaction ID:   ${transaction.id}`,
-      `Date:             ${new Date(transaction.createdAt).toUTCString()}`,
-      `Account:          ${accountName} (${accountHandle})`,
-      `Type:             ${txTypeLabel(transaction.type)}`,
-      `Status:           ${transaction.status.toUpperCase()}`,
-      `Channel:          ${channelLabel(transaction.channel)}`,
-      `Counterparty:     ${transaction.counterpartyName}${transaction.counterpartyHandle ? ` (${transaction.counterpartyHandle})` : ''}`,
-      `Amount:           ${transaction.direction === 'credit' ? '+' : '-'}${formatSLE(transaction.amount)}`,
-      `Fee:              ${formatSLE(transaction.fee)}`,
-      `Balance After:    ${formatSLE(transaction.balanceAfter)}`,
-      `Note:             ${transaction.note || '—'}`,
-      transaction.receiptToken ? `Token / Ref:      ${transaction.receiptToken}` : '',
-      transaction.orderId ? `Order Reference:  ${transaction.orderId}` : '',
-      '========================================',
-    ].filter(Boolean);
+  const receipt = buildReceipt(transaction, accountName, accountHandle);
+  // Android's in-app browser cannot print or save files, so the app shares the receipt instead.
+  const inApp = isNativeApp();
 
-    const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${transaction.id}.txt`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+  const handleDownload = async () => {
+    setSaving(true);
+    try {
+      if (inApp) {
+        const share = shareSheet();
+        if (share) await share({ title: RECEIPT_TITLE, text: receiptText(receipt), url: '' });
+        return;
+      }
+      const image = await drawReceiptImage(receipt);
+      if (!image) {
+        window.print();
+        return;
+      }
+      const file = new File([image], `anbarr-pay-receipt-${transaction.id}.png`, { type: 'image/png' });
+      if (typeof navigator.canShare === 'function' && navigator.canShare({ files: [file] })) {
+        try {
+          await navigator.share({ files: [file], title: RECEIPT_TITLE });
+          return;
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') return;
+          // Sharing refused: save the picture instead.
+        }
+      }
+      const url = URL.createObjectURL(file);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = file.name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      // A share sheet closed early or a browser without canvas: nothing to undo.
+    } finally {
+      setSaving(false);
+    }
   };
+
+  const toneClass = {
+    success: 'text-success',
+    warning: 'text-warning',
+    danger: 'text-danger',
+    muted: 'text-ink-muted',
+  }[receipt.status.tone];
 
   return (
     <div className="mx-auto max-w-2xl px-4 sm:px-6 py-6 sm:py-8 space-y-6">
@@ -86,101 +108,69 @@ export const ReceiptScreen: React.FC<ReceiptScreenProps> = ({
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={handleDownloadTxt}
-            className="h-10 px-4 rounded-full border border-border bg-surface-card hover:bg-surface-muted text-xs font-semibold text-ink cursor-pointer whitespace-nowrap"
+            onClick={() => void handleDownload()}
+            disabled={saving}
+            className="h-10 px-4 rounded-full border border-border bg-surface-card hover:bg-surface-muted text-xs font-semibold text-ink cursor-pointer whitespace-nowrap disabled:opacity-60"
           >
-            Download
+            {inApp ? 'Share' : saving ? 'Saving…' : 'Download'}
           </button>
-          <button
-            type="button"
-            onClick={() => window.print()}
-            className="h-10 px-4 rounded-full bg-primary hover:bg-primary-hover text-on-primary text-xs font-semibold cursor-pointer whitespace-nowrap"
-          >
-            Print / PDF
-          </button>
+          {!inApp && (
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="h-10 px-4 rounded-full bg-primary hover:bg-primary-hover text-on-primary text-xs font-semibold cursor-pointer whitespace-nowrap"
+            >
+              Print / PDF
+            </button>
+          )}
         </div>
       </div>
 
-      <article className="bg-surface-card border border-border rounded-3xl p-6 sm:p-8 space-y-6">
+      <article className="receipt-print bg-surface-card border border-border rounded-3xl p-6 sm:p-8 space-y-6">
+        <div className="flex items-center gap-3">
+          <img src="/icon.svg" alt="" width="44" height="44" className="w-11 h-11 shrink-0" />
+          <div>
+            <div className="font-display text-lg font-bold text-ink leading-tight">Anbarr Pay</div>
+            <div className="text-xs font-semibold uppercase tracking-wider text-ink-subtle">Receipt</div>
+          </div>
+        </div>
+
         <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-6 border-b border-border">
           <div>
-            <div className="text-xs font-semibold uppercase tracking-wider text-ink-subtle">
-              Anbarr Pay Receipt
-            </div>
             <h1
-              className={`font-display text-3xl sm:text-4xl font-bold mt-2 tabular-nums ${
-                transaction.direction === 'credit' ? 'text-success' : 'text-ink'
+              className={`font-display text-3xl sm:text-4xl font-bold tabular-nums ${
+                receipt.credit ? 'text-success' : 'text-ink'
               }`}
             >
-              {transaction.direction === 'credit' ? '+' : '-'}
-              {formatSLE(transaction.amount)}
+              <span className="sr-only">{RECEIPT_TITLE}: </span>
+              {receipt.amount}
             </h1>
-            <p className="text-sm text-ink-muted mt-1">
-              {txTypeLabel(transaction.type)} · {transaction.counterpartyName}
-            </p>
+            <p className="text-sm text-ink-muted mt-1">{receipt.summary}</p>
           </div>
 
           <div className="text-left sm:text-right">
             <div className="inline-flex items-center gap-1.5 text-xs font-semibold">
-              <span className="material-symbols-outlined text-[16px]">
-                {transaction.status === 'in_escrow'
-                  ? 'hourglass_top'
-                  : transaction.status === 'refunded'
-                    ? 'undo'
-                    : transaction.status === 'pending'
-                      ? 'schedule'
-                      : transaction.status === 'failed'
-                        ? 'error'
-                        : 'check_circle'}
-              </span>
-              <span
-                className={
-                  transaction.status === 'in_escrow'
-                    ? 'text-warning'
-                    : transaction.status === 'refunded'
-                      ? 'text-ink-muted'
-                      : transaction.status === 'pending'
-                        ? 'text-warning'
-                        : transaction.status === 'failed'
-                          ? 'text-danger'
-                          : 'text-success'
-                }
-              >
-                {transaction.status === 'in_escrow'
-                  ? 'Held in Escrow'
-                  : transaction.status === 'refunded'
-                    ? 'Refunded'
-                    : transaction.status === 'pending'
-                      ? 'Sending, not arrived yet'
-                      : transaction.status === 'failed'
-                        ? 'Did not go through'
-                        : 'Completed'}
-              </span>
+              <span className={`material-symbols-outlined text-[16px] ${toneClass}`}>{receipt.status.icon}</span>
+              <span className={toneClass}>{receipt.status.label}</span>
             </div>
-            <div className="text-xs text-ink-subtle mt-1">
-              {formatShortDate(transaction.createdAt)}
-            </div>
+            <div className="text-xs text-ink-subtle mt-1">{receipt.date}</div>
           </div>
         </div>
 
-        {transaction.receiptToken && (
+        {receipt.token && (
           <div className="p-4 rounded-lg bg-primary-soft border border-primary/20 flex items-center justify-between gap-4">
             <div>
-              <div className="text-xs font-semibold text-primary">
-                Utility / Recharge Token
-              </div>
-              <div className="font-mono text-base font-bold text-ink mt-0.5 select-all">
-                {transaction.receiptToken}
-              </div>
+              <div className="text-xs font-semibold text-primary">Utility / Recharge Token</div>
+              <div className="font-mono text-base font-bold text-ink mt-0.5 select-all">{receipt.token}</div>
             </div>
             <button
               type="button"
               onClick={() => {
-                if (navigator.clipboard && transaction.receiptToken) {
-                  navigator.clipboard.writeText(transaction.receiptToken);
+                if (navigator.clipboard && receipt.token) {
+                  navigator.clipboard.writeText(receipt.token);
                 }
               }}
-              className="px-3 py-1.5 rounded-lg bg-surface-card border border-border text-xs font-semibold text-ink cursor-pointer whitespace-nowrap"
+              className="no-print px-3 py-1.5 rounded-lg bg-surface-card border border-border text-xs font-semibold text-ink cursor-pointer whitespace-nowrap"
             >
               Copy Token
             </button>
@@ -188,53 +178,22 @@ export const ReceiptScreen: React.FC<ReceiptScreenProps> = ({
         )}
 
         <dl className="divide-y divide-border text-sm">
-          <div className="py-3 flex items-center justify-between gap-4">
-            <dt className="text-ink-muted">Transaction ID</dt>
-            <dd className="font-mono font-semibold text-ink select-all">{transaction.id}</dd>
-          </div>
-          <div className="py-3 flex items-center justify-between gap-4">
-            <dt className="text-ink-muted">Account</dt>
-            <dd className="text-ink font-medium">
-              {accountName}{' '}
-              <span className="font-mono text-xs text-ink-subtle">({accountHandle})</span>
-            </dd>
-          </div>
-          <div className="py-3 flex items-center justify-between gap-4">
-            <dt className="text-ink-muted">Counterparty</dt>
-            <dd className="text-ink font-medium text-right">
-              {transaction.counterpartyName}
-              {transaction.counterpartyHandle && (
-                <span className="block font-mono text-xs text-ink-subtle">
-                  {transaction.counterpartyHandle}
-                </span>
-              )}
-            </dd>
-          </div>
-          <div className="py-3 flex items-center justify-between gap-4">
-            <dt className="text-ink-muted">Payment Channel</dt>
-            <dd className="text-ink font-medium">{channelLabel(transaction.channel)}</dd>
-          </div>
-          {transaction.orderId && (
-            <div className="py-3 flex items-center justify-between gap-4">
-              <dt className="text-ink-muted">Order Reference</dt>
-              <dd className="font-mono text-ink">{transaction.orderId}</dd>
+          {receipt.rows.map((row) => (
+            <div key={row.label} className="py-3 flex items-start justify-between gap-4">
+              <dt className="text-ink-muted shrink-0">{row.label}</dt>
+              <dd
+                className={`text-right text-ink break-all ${row.mono ? 'font-mono tabular-nums' : ''} ${
+                  row.strong ? 'font-semibold' : 'font-medium'
+                } ${row.label === 'Transaction ID' ? 'select-all' : ''}`}
+              >
+                {row.value}
+                {row.sub && <span className="block font-mono text-xs font-normal text-ink-subtle">{row.sub}</span>}
+              </dd>
             </div>
-          )}
-          <div className="py-3 flex items-center justify-between gap-4">
-            <dt className="text-ink-muted">Fee</dt>
-            <dd className="font-mono text-ink tabular-nums">{formatSLE(transaction.fee)}</dd>
-          </div>
-          <div className="py-3 flex items-center justify-between gap-4">
-            <dt className="text-ink-muted">Balance After</dt>
-            <dd className="font-mono font-semibold text-ink tabular-nums">
-              {formatSLE(transaction.balanceAfter)}
-            </dd>
-          </div>
-          <div className="py-3 flex items-start justify-between gap-4">
-            <dt className="text-ink-muted shrink-0">Reference Note</dt>
-            <dd className="text-ink text-right">{transaction.note || '—'}</dd>
-          </div>
+          ))}
         </dl>
+
+        <p className="text-center text-xs text-ink-subtle">{RECEIPT_FOOTER}</p>
       </article>
     </div>
   );

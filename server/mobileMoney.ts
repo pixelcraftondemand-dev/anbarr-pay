@@ -779,7 +779,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
 
   /**
    * One customer's unfinished cash-outs, checked when they open the app instead of waiting for the
-   * daily sweep: asks Monime about accepted ones, and re-sends unanswered ones with the same key
+   * next background run: asks Monime about accepted ones, and re-sends unanswered ones with the same key
    * (so a payout that did go through is never paid twice).
    */
   async function refreshPayoutsFor(userId: string): Promise<void> {

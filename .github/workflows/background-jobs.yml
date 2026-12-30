@@ -1,0 +1,39 @@
+# Runs Anbarr Pay's money jobs every 5 minutes: payout checks and resends, refund-hold payouts
+# and retries of "paid" messages to shops. Vercel's free plan only allows a daily cron, so this
+# calls the live site instead. Setup and the alternatives: docs/BACKGROUND_JOBS.md
+# Nothing secret is printed: GitHub hides CRON_SECRET in the log, and the reply holds only counts.
+name: Background jobs every 5 minutes
+
+on:
+  schedule:
+    # Off the round minutes, when GitHub is busiest and most likely to start runs late.
+    - cron: '2-59/5 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: background-jobs
+  cancel-in-progress: false
+
+jobs:
+  run:
+    # Copies of this public repository must not call the live site.
+    if: github.repository == 'pixelcraftondemand-dev/anbarr-pay'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      CRON_SECRET: ${{ secrets.CRON_SECRET }}
+      SITE_URL: ${{ vars.ANBARR_SITE_URL || 'https://anbarrpay.com' }}
+    steps:
+      - name: Run the jobs
+        run: |
+          if [ "${#CRON_SECRET}" -lt 16 ]; then
+            # A warning, not a failure, so GitHub does not email every 5 minutes before setup.
+            echo "::warning::Add the CRON_SECRET repository secret, the same value as on Vercel. See docs/BACKGROUND_JOBS.md."
+            exit 0
+          fi
+          curl --fail-with-body --silent --show-error --max-time 240 --retry 2 --retry-delay 10 \
+            --request POST --header "Authorization: Bearer $CRON_SECRET" \
+            "$SITE_URL/api/internal/frequent-sweep"
+          echo

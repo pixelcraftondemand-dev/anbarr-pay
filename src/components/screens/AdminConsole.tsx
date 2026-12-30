@@ -850,6 +850,8 @@ interface IdCheck {
 
 /** Fetches one ID photo with the admin's sign-in and console pass, as an object URL. */
 type LoadPhoto = (path: string) => Promise<string>;
+/** Fetches a file from the console with the admin's pass and saves it on this device. */
+type Download = (path: string, fallbackName: string) => Promise<void>;
 
 const PHOTO_LABELS: Record<string, string> = {
   id_front: 'ID front',
@@ -1284,6 +1286,71 @@ const PayoutMerchants: React.FC<{ call: Call }> = ({ call }) => {
   );
 };
 
+const EXPORT_TYPES = [
+  'deposit', 'withdrawal', 'transfer_out', 'transfer_in', 'escrow_hold', 'escrow_release', 'reserve_release',
+  'escrow_refund', 'card_load', 'card_unload', 'bill_payment', 'fundraiser_contribution', 'fundraiser_payout',
+  'gateway_checkout',
+] as const;
+
+/** Every transaction as a spreadsheet file (CSV) for Excel or Google Sheets. */
+const ExportTransactions: React.FC<{ download: Download }> = ({ download }) => {
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const [type, setType] = useState('all');
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState('');
+  const today = new Date().toISOString().slice(0, 10);
+  const field = 'h-10 w-full min-w-0 rounded-xl border border-border-strong bg-surface-card px-3 text-sm text-ink';
+  const save = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setProblem('');
+    const query = new URLSearchParams();
+    if (from) query.set('from', from);
+    if (to) query.set('to', to);
+    if (type !== 'all') query.set('type', type);
+    try {
+      await download(`/transactions/export?${query}`, `anbarr-pay-transactions-${today}.csv`);
+    } catch (err) {
+      setProblem((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section className={card}>
+      <div className="border-b border-border px-5 py-4">
+        <h2 className="font-display text-lg font-semibold text-ink">Download transactions</h2>
+        <p className="mt-1 text-sm text-ink-muted">
+          A spreadsheet of every transaction, oldest first, that opens in Excel or Google Sheets. Leave the dates empty
+          for everything. Each download is noted in the admin log.
+        </p>
+      </div>
+      {problem && <p role="alert" className="px-5 pt-3 text-sm text-danger">{problem}</p>}
+      <form className="grid grid-cols-1 gap-2 px-5 py-4 sm:grid-cols-[1fr_1fr_1fr_auto] sm:items-end" onSubmit={save}>
+        <label className="text-xs font-semibold text-ink-muted">
+          From
+          <input type="date" className={`${field} mt-1`} value={from} max={to || today} onChange={(e) => setFrom(e.target.value)} />
+        </label>
+        <label className="text-xs font-semibold text-ink-muted">
+          To
+          <input type="date" className={`${field} mt-1`} value={to} min={from || undefined} max={today} onChange={(e) => setTo(e.target.value)} />
+        </label>
+        <label className="text-xs font-semibold text-ink-muted">
+          Type
+          <select className={`${field} mt-1`} value={type} onChange={(e) => setType(e.target.value)}>
+            <option value="all">All types</option>
+            {EXPORT_TYPES.map((t) => <option key={t} value={t}>{words(t)}</option>)}
+          </select>
+        </label>
+        <button type="submit" className={primaryButton} disabled={busy}>
+          {busy ? 'Preparing…' : 'Download spreadsheet'}
+        </button>
+      </form>
+    </section>
+  );
+};
+
 const Log: React.FC<{ call: Call }> = ({ call }) => {
   const { data, error } = useLoaded<{ entries: LogEntry[] }>(call, '/log');
   return (
@@ -1345,6 +1412,39 @@ export const AdminConsole: React.FC<{ onExit: () => void }> = ({ onExit }) => {
       });
       if (!res.ok) throw new Error('Could not load the photo.');
       return URL.createObjectURL(await res.blob());
+    },
+    [pass],
+  );
+
+  const download = useCallback<Download>(
+    async (path, fallbackName) => {
+      const res = await fetch(`/api/admin${path}`, {
+        cache: 'no-store',
+        headers: {
+          Authorization: `Bearer ${getAuthToken() ?? ''}`,
+          ...(pass ? { 'X-Console-Pass': pass } : {}),
+        },
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        if (data.locked) setPass('');
+        throw new Error(data.error || 'The download did not work. Please try again.');
+      }
+      let blob: Blob;
+      try {
+        blob = await res.blob();
+      } catch {
+        throw new Error('The download stopped before it finished. Please try again.');
+      }
+      const named = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') ?? '')?.[1];
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = named || fallbackName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
     },
     [pass],
   );
@@ -1444,6 +1544,7 @@ export const AdminConsole: React.FC<{ onExit: () => void }> = ({ onExit }) => {
           : <Accounts call={call} onOpenAccount={openAccount} />)}
         {tab === 'Payments' && (
           <div className="space-y-6">
+            <ExportTransactions download={download} />
             <PayoutMerchants call={call} />
             <Payments call={call} onOpenAccount={openAccount} />
           </div>

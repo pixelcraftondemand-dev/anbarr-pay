@@ -1,13 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { api, formatSLE, type EmbedPayer } from '../../lib/api';
+import { api, formatSLE, ussdCodeIn, type EmbedPayer, type MobileMoneyMovement } from '../../lib/api';
 import { captureAssertionFromOptions } from '../../lib/webauthn';
+import { CodeStep } from '../modals/AddMoneyFlow';
 import type { GatewayCheckoutSession } from '../../types';
 
 /**
  * The checkout a shop shows inside its own page (anbarrpay.com/embed/checkout/:sessionId).
  *
  * The buyer types the phone or email of their Anbarr Pay account, types the code we send them, then
- * confirms with their PIN or passkey. Everything they type goes to Anbarr Pay only: the shop's page
+ * confirms with their PIN or passkey. If their balance is short, they can add exactly the difference
+ * from Orange Money or Afrimoney right here (one code to dial), then confirm as usual, without
+ * leaving the shop. Everything they type goes to Anbarr Pay only: the shop's page
  * around this frame cannot read it. The frame never signs in to the account and keeps nothing.
  *
  * Messages to the shop go only to the origin the shop named when it created the checkout, and the
@@ -36,6 +39,8 @@ export function EmbeddedCheckoutScreen({ sessionId }: { sessionId: string }) {
   const [payer, setPayer] = useState<EmbedPayer | null>(null);
   const [pin, setPin] = useState('');
   const [reference, setReference] = useState<string | null>(null);
+  const [topUp, setTopUp] = useState<MobileMoneyMovement | null>(null);
+  const [topUpAdded, setTopUpAdded] = useState<number | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
 
   const post = useCallback(
@@ -130,7 +135,49 @@ export function EmbeddedCheckoutScreen({ sessionId }: { sessionId: string }) {
       finish(await api.embedPay(sessionId, { challengeId, token, method: 'passkey', passkey }));
     });
 
+  const startTopUp = () =>
+    run(async () => {
+      const res = await api.embedTopUp(sessionId, challengeId, token);
+      setPayer(res.payer);
+      setTopUp(res.topUp);
+    });
+
+  // While the code is out, ask every few seconds whether the phone approved it.
+  useEffect(() => {
+    if (step !== 'confirm' || !topUp || topUp.status !== 'processing') return;
+    let stopped = false;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await api.embedTopUpStatus(sessionId, challengeId, token, topUp.id);
+        if (stopped) return;
+        if (res.topUp.status === 'completed') {
+          stopped = true;
+          window.clearInterval(timer);
+          setPayer(res.payer);
+          setTopUpAdded(res.topUp.amount);
+          setTopUp(null);
+        } else if (res.topUp.status !== topUp.status) {
+          setTopUp(res.topUp);
+        }
+      } catch (err) {
+        // Mobile data drops often: keep asking. Anything else (the checkout closed, the token ran
+        // out) stops here and says why.
+        if (err instanceof TypeError) return;
+        stopped = true;
+        window.clearInterval(timer);
+        setTopUp(null);
+        setError(err instanceof Error ? err.message : 'Something went wrong. Try again.');
+      }
+    }, 4000);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [step, topUp, sessionId, challengeId, token]);
+
   const startOver = () => {
+    setTopUp(null);
+    setTopUpAdded(null);
     setStep('identify');
     setChallengeId('');
     setCode('');
@@ -256,11 +303,34 @@ export function EmbeddedCheckoutScreen({ sessionId }: { sessionId: string }) {
               <p className="text-sm">
                 Hi {payer.firstName} <span className="text-ink-muted">({payer.handle})</span>
               </p>
-              {!payer.enoughBalance ? (
+              {topUpAdded !== null && payer.enoughBalance && (
+                <p role="status" className="p-3 rounded-xl bg-success-soft text-xs font-medium text-ink">
+                  {formatSLE(topUpAdded)} added to your wallet. Now confirm the payment.
+                </p>
+              )}
+              {!payer.enoughBalance && topUp ? (
+                <CodeStep
+                  movement={topUp}
+                  code={ussdCodeIn(topUp.payerInstruction)}
+                  onNewCode={() => void startTopUp()}
+                  onClose={() => setTopUp(null)}
+                  closeLabel="Back"
+                />
+              ) : !payer.enoughBalance && payer.canTopUp ? (
+                <div className="space-y-3">
+                  <p role="status" className="p-3 rounded-xl bg-warning-soft text-xs font-medium text-ink leading-relaxed">
+                    You need {formatSLE(payer.shortBy)} more to pay this order. Add it from Orange Money or Afrimoney here:
+                    you dial one code, approve with your mobile money PIN, and come straight back to pay.
+                  </p>
+                  <button type="button" className={primary} onClick={() => void startTopUp()} disabled={busy}>
+                    {busy ? 'Getting your code…' : `Add ${formatSLE(payer.shortBy)} from mobile money`}
+                  </button>
+                </div>
+              ) : !payer.enoughBalance ? (
                 <div className="space-y-2">
                   <p className="text-xs text-danger">
-                    Your balance is {formatSLE(payer.shortBy)} short for this order. Add money in your Anbarr Pay app, then
-                    try again here.
+                    {payer.topUpBlocked ||
+                      `Your balance is ${formatSLE(payer.shortBy)} short for this order. Add money in your Anbarr Pay app, then try again here.`}
                   </p>
                   <button type="button" className={quiet} onClick={startOver}>
                     Start again

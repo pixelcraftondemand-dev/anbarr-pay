@@ -626,6 +626,20 @@ export async function createServerApp(options: AppServerOptions = {}) {
     bucket: 'embed:pay',
     message: 'Too many tries from this device. Wait a few minutes and try again.',
   });
+  // Starting a top-up makes a mobile-money code, so it gets its own, tighter limit. Checking on one
+  // (every few seconds while the buyer dials) goes through embedTopUpStatusLimiter.
+  const embedTopUpLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 8,
+    bucket: 'embed:top-up',
+    message: 'Too many top-up requests from this device. Wait a few minutes and try again.',
+  });
+  const embedTopUpStatusLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 400,
+    bucket: 'embed:top-up-status',
+    message: 'Too many checks from this device. Wait a few minutes and try again.',
+  });
   const publicLookupLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 30,
@@ -5276,6 +5290,24 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return settleGatewayPayment(payer, sessionRecord.id, scaToken, { snapshot: false });
     },
     recordSecurityEvent: (userId, type, method, outcome, detail) => recordSecurityEvent(userId, type, method, outcome, detail),
+    // Short balance: the same mobile-money top-up and KYC checks as the wallet's own "Add money".
+    topUp: {
+      available: (user) => mobileMoney.available() && mayUseMobileMoney(user),
+      checkOutflowLimits: (user, amount) => checkOutflowLimits(user, amount),
+      checkBalanceCap: (user, amount) => checkBalanceCap(user, amount),
+      start: async (user, { amount, idempotencyKey }) => {
+        try {
+          // No phone: an open code that any Orange Money or Afrimoney number can pay.
+          return await mobileMoney.startDeposit(user, { amount, idempotencyKey });
+        } catch (err) {
+          if (err instanceof MobileMoneyError) throw new EmbedError(err.message, err.status);
+          throw err;
+        }
+      },
+      findByKey: (userId, key) => db.getRailMovementByKey('deposit', userId, key),
+      get: (id) => db.getRailMovement(id),
+      view: (m) => publicMovement(m),
+    },
     newId,
   });
 
@@ -5306,6 +5338,11 @@ export async function createServerApp(options: AppServerOptions = {}) {
       pin: req.body?.pin,
       passkey: typeof req.body?.passkey === 'object' && req.body.passkey ? req.body.passkey : undefined,
     })));
+  // Short balance: add the difference from mobile money, then pay with the PIN as usual.
+  app.post('/api/embed/sessions/:sessionId/top-up', embedTopUpLimiter, embedRoute((req, id) =>
+    embeddedCheckout.startTopUp(id, sanitizeText(req.body?.challengeId, 48), req.body?.token)));
+  app.post('/api/embed/sessions/:sessionId/top-up/status', embedTopUpStatusLimiter, embedRoute((req, id) =>
+    embeddedCheckout.topUpStatus(id, sanitizeText(req.body?.challengeId, 48), req.body?.token, sanitizeText(req.body?.topUpId, 48))));
 
   app.post('/api/gateway/sessions/:sessionId/authorize', scaLimiter, requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;

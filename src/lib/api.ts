@@ -50,6 +50,10 @@ export interface EmbedPayer {
   shortBy: number;
   hasPin: boolean;
   hasPasskey: boolean;
+  /** Short balance: whether the difference can be added from mobile money right here. */
+  canTopUp?: boolean;
+  /** Short balance: why it cannot (a KYC limit, or mobile money not available). */
+  topUpBlocked?: string | null;
 }
 
 let authToken: string | null = null;
@@ -1074,6 +1078,21 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  /** Embedded checkout, short balance: get a mobile-money code for exactly the difference. */
+  embedTopUp(sessionId: string, challengeId: string, token: string) {
+    return request<{ topUp: MobileMoneyMovement; payer: EmbedPayer }>(
+      `/api/embed/sessions/${encodeURIComponent(sessionId)}/top-up`,
+      { method: 'POST', body: JSON.stringify({ challengeId, token }) },
+    );
+  },
+
+  embedTopUpStatus(sessionId: string, challengeId: string, token: string, topUpId: string) {
+    return request<{ topUp: MobileMoneyMovement; payer: EmbedPayer }>(
+      `/api/embed/sessions/${encodeURIComponent(sessionId)}/top-up/status`,
+      { method: 'POST', body: JSON.stringify({ challengeId, token, topUpId }) },
+    );
   },
 
   /** Checkout page: send this payment to the Anbarr Pay app on the account with this phone number. */

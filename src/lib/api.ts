@@ -100,7 +100,7 @@ export const api = {
 
   authOptions() {
     return request<{
-      codes: { email: boolean; phone: boolean };
+      codes: { email: boolean; phone: boolean; phoneVia?: 'whatsapp' };
       google: boolean;
       mobileMoney: boolean;
     }>('/api/auth/options');
@@ -121,6 +121,7 @@ export const api = {
       channel: 'email' | 'phone';
       contact: string;
       destinationMasked: string;
+      sentVia?: 'whatsapp' | 'email';
       sandboxCode?: string;
       message?: string;
     }>('/api/auth/otp/start', {
@@ -214,6 +215,7 @@ export const api = {
     return request<{
       ok: boolean;
       destinationMasked: string;
+      sentVia?: 'whatsapp' | 'email';
       sandboxCode?: string;
     }>('/api/auth/pin-reset/request-otp', {
       method: 'POST',

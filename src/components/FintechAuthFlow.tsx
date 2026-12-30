@@ -107,6 +107,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
 
   const [code, setCode] = useState('');
   const [codeSentTo, setCodeSentTo] = useState('');
+  const [codeSentVia, setCodeSentVia] = useState<'whatsapp' | 'email' | undefined>(undefined);
   const [testCode, setTestCode] = useState<string | null>(null);
   const [resendIn, setResendIn] = useState(0);
   // Kept so that fixing a taken @name does not need a second code.
@@ -204,6 +205,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
     const res = await api.startAuthOtp(contact);
     if (!res.ok) throw new Error(res.message || 'We could not send the code. Try again in a minute.');
     setCodeSentTo(res.contact);
+    setCodeSentVia(res.sentVia);
     setTestCode(res.sandboxCode || null);
     setCode('');
     setResendIn(30);
@@ -689,7 +691,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
               'Choose a new password',
               <>
                 If <span className="font-semibold text-ink break-all">{codeSentTo}</span> has an account, a
-                code is on its way.
+                code is on its way{codeSentVia === 'whatsapp' ? ' on WhatsApp' : ''}.
               </>,
             )}
             {codeField}

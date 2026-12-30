@@ -831,6 +831,13 @@ const OrganiserTools: React.FC<{
       setConfirmClose(false);
     });
 
+  const setListed = (listed: boolean) =>
+    run('listed', async () => {
+      const res = await api.updateFundraiser(campaign.id, { listed });
+      report(res.campaign, listed ? 'It now shows in the public fundraiser list.' : 'Hidden from the public list. Your link still works.');
+      onSnapshotUpdate?.(res.snapshot);
+    });
+
   const withdraw = () => {
     const amount = Number(withdrawAmount || suggested);
     setError(null);
@@ -956,6 +963,26 @@ const OrganiserTools: React.FC<{
             </button>
           )}
         </div>
+      )}
+
+      {!frozen && campaign.status !== 'completed' && (
+        <label className="flex items-start gap-3 bg-surface-card rounded-2xl p-4 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={campaign.listed !== false}
+            disabled={busy !== null}
+            onChange={(e) => void setListed(e.target.checked)}
+            className="mt-0.5 w-5 h-5 shrink-0 accent-[var(--color-primary)]"
+          />
+          <span className="space-y-0.5">
+            <span className="block text-sm font-semibold text-ink">Show in the public fundraiser list</span>
+            <span className="block text-xs text-ink-muted">
+              {campaign.listed !== false
+                ? 'Anyone can find it by searching Anbarr Pay fundraisers.'
+                : 'Hidden from the list. Only people you send the link to can find it.'}
+            </span>
+          </span>
+        </label>
       )}
 
       {confirmClose && (

@@ -136,6 +136,9 @@ export const FundraisersHome: React.FC<FundraisersHomeProps> = ({
           <h2 id="discover-title" className="font-display text-lg font-bold text-ink">
             Fundraisers near you
           </h2>
+          <a href="/fundraisers" className="shrink-0 text-sm font-semibold text-primary hover:underline inline-flex items-center gap-1">
+            Search all <Icon name="arrow_forward" size={16} />
+          </a>
         </div>
         <div className="flex gap-2 overflow-x-auto pb-1 -mx-1 px-1" role="group" aria-label="Filter by category">
           {(['All', ...CATEGORIES.map((c) => c.id)] as const).map((c) => (
@@ -201,6 +204,7 @@ const StartFundraiserForm: React.FC<{
   const [beneficiary, setBeneficiary] = useState('');
   const [location, setLocation] = useState('');
   const [endsAt, setEndsAt] = useState('');
+  const [listed, setListed] = useState(true);
   const [photo, setPhoto] = useState<Blob | null>(null);
   const [photoPreview, setPhotoPreview] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -242,6 +246,7 @@ const StartFundraiserForm: React.FC<{
         beneficiaryName: forSomeoneElse ? beneficiary.trim() || undefined : undefined,
         location: location.trim() || undefined,
         endsAt: endsAt || undefined,
+        listed,
       });
       let campaign = res.campaign;
       if (photo) {
@@ -380,6 +385,14 @@ const StartFundraiserForm: React.FC<{
           <input id="fnd-ends" type="date" min={tomorrow} max={inAYear} value={endsAt} onChange={(e) => setEndsAt(e.target.value)} className={fieldClass} />
         </div>
       </div>
+
+      <label className="flex items-start gap-3 min-h-[44px] cursor-pointer">
+        <input type="checkbox" checked={listed} onChange={(e) => setListed(e.target.checked)} className="mt-0.5 w-5 h-5 shrink-0 accent-[var(--color-primary)]" />
+        <span className="text-sm text-ink">
+          Show it in the public fundraiser list
+          <span className="block text-xs text-ink-muted">Untick to keep it to people you send the link to. You can change this later.</span>
+        </span>
+      </label>
 
       {error && (
         <div className="p-3 rounded-xl bg-danger-soft text-danger text-sm" role="alert">

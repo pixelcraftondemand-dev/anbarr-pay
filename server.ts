@@ -31,6 +31,7 @@ import {
 } from './server/db.ts';
 import { ACCOUNT_HELD_MESSAGE, accountIsHeld, createAdminRouter, isAdminAccount } from './server/admin.ts';
 import { payOutRefundHolds, refundHoldSummary } from './server/refundHold.ts';
+import { runQuickJobs } from './server/backgroundJobs.ts';
 import { REFUND_HOLD_DAYS } from './src/lib/refundHold.ts';
 import { createFundraiserRouter, fundraiserAdmin, fundraiserIdFrom } from './server/fundraisers.ts';
 import { loadIndexTemplate, renderFundraiserHtml } from './server/fundraiserShare.ts';
@@ -625,6 +626,20 @@ export async function createServerApp(options: AppServerOptions = {}) {
     max: 20,
     bucket: 'embed:pay',
     message: 'Too many tries from this device. Wait a few minutes and try again.',
+  });
+  // Starting a top-up makes a mobile-money code, so it gets its own, tighter limit. Checking on one
+  // (every few seconds while the buyer dials) goes through embedTopUpStatusLimiter.
+  const embedTopUpLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 8,
+    bucket: 'embed:top-up',
+    message: 'Too many top-up requests from this device. Wait a few minutes and try again.',
+  });
+  const embedTopUpStatusLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 400,
+    bucket: 'embed:top-up-status',
+    message: 'Too many checks from this device. Wait a few minutes and try again.',
   });
   const publicLookupLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
@@ -3177,27 +3192,34 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
     next();
   };
-  app.all('/api/internal/rail-sweep', requireCronSecret, asyncHandler(async (_req, res) => {
-    const settled = await mobileMoney.checkWaitingPayouts();
-    const resent = await mobileMoney.sweepUnsentPayouts();
-    const refundHolds = await payOutRefundHolds(db, {
-      newId,
-      isHeld: async (userId) => (monitorStore ? accountIsHeld(monitorStore, userId) : false),
-    }).catch((err) => {
-      console.error('[refund-hold] payouts could not run:', err);
-      return null;
+  // The money jobs that should not wait a day (payout checks and resends, refund-hold payouts,
+  // webhook retries). One run at a time across all instances; see server/backgroundJobs.ts.
+  const quickJobs = (withGuard: boolean) =>
+    runQuickJobs({
+      lockStore: monitorStore,
+      checkWaitingPayouts: () => mobileMoney.checkWaitingPayouts(),
+      sweepUnsentPayouts: () => mobileMoney.sweepUnsentPayouts(),
+      payOutRefundHolds: () =>
+        payOutRefundHolds(db, {
+          newId,
+          isHeld: async (userId) => (monitorStore ? accountIsHeld(monitorStore, userId) : false),
+        }),
+      claimDueWebhookDeliveries: (limit) => db.claimDueWebhookDeliveries(limit),
+      deliverWebhook: (d) => executeWebhookDeliveryAttempt(d),
+      guardSweepIfDue: withGuard && guard ? () => guard.sweepIfDue() : undefined,
     });
-    const webhooks = await db.claimDueWebhookDeliveries(50);
-    await Promise.all(
-      webhooks.map((d) =>
-        executeWebhookDeliveryAttempt(d).catch((err) => console.error('Webhook retry delivery error:', err)),
-      ),
-    );
+  // Every few minutes from a scheduler (docs/BACKGROUND_JOBS.md), with Authorization: Bearer $CRON_SECRET.
+  app.all('/api/internal/frequent-sweep', requireCronSecret, asyncHandler(async (_req, res) => {
+    res.json(await quickJobs(true));
+  }));
+  // Once a day from Vercel Cron: the same jobs, plus the full money check and removing old ID photos.
+  app.all('/api/internal/rail-sweep', requireCronSecret, asyncHandler(async (_req, res) => {
+    const quick = await quickJobs(false);
     await guard?.sweep().catch((err) => console.error('[guard] daily check failed:', err));
     if (monitorStore) {
       await purgeKycMedia(monitorStore, Date.now()).catch((err) => console.error('[kyc] old ID photos could not be removed:', err));
     }
-    res.json({ resent, settled, refundHolds, webhooks: webhooks.length });
+    res.json(quick);
   }));
   // Operator check of the Monime connection. Never returns the token, Space id or secret.
   app.get('/api/internal/rail-status', requireCronSecret, asyncHandler(async (_req, res) => {
@@ -5282,6 +5304,24 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return settleGatewayPayment(payer, sessionRecord.id, scaToken, { snapshot: false });
     },
     recordSecurityEvent: (userId, type, method, outcome, detail) => recordSecurityEvent(userId, type, method, outcome, detail),
+    // Short balance: the same mobile-money top-up and KYC checks as the wallet's own "Add money".
+    topUp: {
+      available: (user) => mobileMoney.available() && mayUseMobileMoney(user),
+      checkOutflowLimits: (user, amount) => checkOutflowLimits(user, amount),
+      checkBalanceCap: (user, amount) => checkBalanceCap(user, amount),
+      start: async (user, { amount, idempotencyKey }) => {
+        try {
+          // No phone: an open code that any Orange Money or Afrimoney number can pay.
+          return await mobileMoney.startDeposit(user, { amount, idempotencyKey });
+        } catch (err) {
+          if (err instanceof MobileMoneyError) throw new EmbedError(err.message, err.status);
+          throw err;
+        }
+      },
+      findByKey: (userId, key) => db.getRailMovementByKey('deposit', userId, key),
+      get: (id) => db.getRailMovement(id),
+      view: (m) => publicMovement(m),
+    },
     newId,
   });
 
@@ -5312,6 +5352,11 @@ export async function createServerApp(options: AppServerOptions = {}) {
       pin: req.body?.pin,
       passkey: typeof req.body?.passkey === 'object' && req.body.passkey ? req.body.passkey : undefined,
     })));
+  // Short balance: add the difference from mobile money, then pay with the PIN as usual.
+  app.post('/api/embed/sessions/:sessionId/top-up', embedTopUpLimiter, embedRoute((req, id) =>
+    embeddedCheckout.startTopUp(id, sanitizeText(req.body?.challengeId, 48), req.body?.token)));
+  app.post('/api/embed/sessions/:sessionId/top-up/status', embedTopUpStatusLimiter, embedRoute((req, id) =>
+    embeddedCheckout.topUpStatus(id, sanitizeText(req.body?.challengeId, 48), req.body?.token, sanitizeText(req.body?.topUpId, 48))));
 
   app.post('/api/gateway/sessions/:sessionId/authorize', scaLimiter, requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;

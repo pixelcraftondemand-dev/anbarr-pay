@@ -256,12 +256,18 @@ const SourceOption: React.FC<{
   </li>
 );
 
-const CodeStep: React.FC<{
+/**
+ * The code to dial, with its countdown. Also used by the embedded checkout (inside a shop's page)
+ * when a buyer adds the difference for an order.
+ */
+export const CodeStep: React.FC<{
   movement: MobileMoneyMovement;
   code: string | null;
   onNewCode: () => void;
   onClose: () => void;
-}> = ({ movement, code, onNewCode, onClose }) => {
+  /** Words for the close button on the expired screen. */
+  closeLabel?: string;
+}> = ({ movement, code, onNewCode, onClose, closeLabel = 'Close' }) => {
   const expiresAt = movement.codeExpiresAt ? Date.parse(movement.codeExpiresAt) : Date.parse(movement.createdAt) + 10 * 60_000;
   const [now, setNow] = useState(() => Date.now());
   const [copied, setCopied] = useState(false);
@@ -305,7 +311,7 @@ const CodeStep: React.FC<{
           Get a new code
         </button>
         <button type="button" onClick={onClose} className="mt-3 h-11 text-sm font-semibold text-ink-muted hover:text-ink cursor-pointer">
-          Close
+          {closeLabel}
         </button>
       </div>
     );

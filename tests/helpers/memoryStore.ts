@@ -29,6 +29,7 @@ import type {
 } from '../../server/db';
 import { emptyAccountShell, isClosedAccount, type ClosedAccount } from '../../server/db';
 import { hashSha256 } from '../../server/security';
+import { inDirectory, sortDirectory, type DirectoryQuery } from '../../server/fundraiserDirectory';
 
 interface MemorySession {
   tokenHash: string;
@@ -342,7 +343,7 @@ export class MemoryAnbarrDatabase {
   // ---------------- fundraisers ----------------
 
   public async insertFundraiser(f: StoredFundraiser): Promise<void> {
-    this.fundraisers.set(f.id, clone(f));
+    this.fundraisers.set(f.id, clone({ ...f, listed: f.listed !== false }));
   }
 
   public async updateFundraiser(f: StoredFundraiser): Promise<void> {
@@ -352,6 +353,20 @@ export class MemoryAnbarrDatabase {
   public async getFundraiserById(id: string): Promise<StoredFundraiser | null> {
     const f = this.fundraisers.get(id);
     return f ? clone(f) : null;
+  }
+
+  public async searchFundraisers(
+    query: Pick<DirectoryQuery, 'words' | 'category' | 'includeFinished' | 'sort' | 'limit' | 'offset'>,
+    nowIso: string,
+  ): Promise<{ fundraisers: StoredFundraiser[]; total: number }> {
+    const matched = sortDirectory(
+      Array.from(this.fundraisers.values()).filter((f) => inDirectory(f, query, nowIso)),
+      query.sort,
+    );
+    return {
+      fundraisers: matched.slice(query.offset, query.offset + query.limit).map((f) => clone(f)),
+      total: matched.length,
+    };
   }
 
   public async listFundraisers(opts: { status?: StoredFundraiser['status']; organiserId?: string; limit?: number } = {}): Promise<StoredFundraiser[]> {

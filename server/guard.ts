@@ -782,6 +782,13 @@ export function createGuard({ db, perPaymentMax, notify, now = Date.now }: Guard
       await claimSweep(0);
       await moneyController();
     },
+
+    /** The money check for the frequent jobs: only when its 15-minute turn has come. True when it ran. */
+    async sweepIfDue(): Promise<boolean> {
+      if (!(await claimSweep(SWEEP_EVERY))) return false;
+      await moneyController();
+      return true;
+    },
   };
 }
 

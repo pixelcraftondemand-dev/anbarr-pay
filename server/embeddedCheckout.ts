@@ -3,6 +3,7 @@ import type {
   AnbarrDatabase,
   StoredCheckoutSession,
   StoredEmbedChallenge,
+  StoredRailMovement,
   StoredSecurityEvent,
   StoredUser,
 } from './db.ts';
@@ -36,6 +37,22 @@ import type {
  *     account's own PIN lockout still applies on top.
  *   - The frame never gets a sign-in session for the account: no balance list, no history, nothing
  *     the frame could keep. The buyer's app stays the place to manage the wallet.
+ *
+ * Short balance (`startTopUp`, `topUpStatus`): when the wallet does not cover the order, the buyer
+ * can add exactly the difference from Orange Money or Afrimoney without leaving the shop, through
+ * the same mobile-money top-up the full checkout page uses (one USSD code to dial). Then they
+ * confirm with their PIN as usual. What keeps that safe:
+ *   - The amount is worked out here from the fresh balance, never taken from the page.
+ *   - Before a code is made, the account's KYC limits are checked twice over: the order itself must
+ *     fit the per-payment and daily limits, and the top-up must fit the wallet balance cap. If
+ *     either fails the buyer sees why, and no code is made.
+ *   - At most {@link EMBED_TOP_UPS_PER_CODE} top-up codes per verified code, each tied to this
+ *     checkout through its idempotency key, so a double tap gets the same code back and a top-up
+ *     from another checkout or account cannot be read through this one.
+ *   - A top-up only adds money to the wallet. It never pays the shop by itself: the payment still
+ *     needs the PIN or passkey, and settles through `deps.settle`, which locks the checkout and pays
+ *     it at most once. If the order gets paid some other way meanwhile, the top-up simply stays in
+ *     the buyer's wallet.
  */
 
 export const EMBED_CODE_TTL_MS = 10 * 60 * 1000;
@@ -45,6 +62,12 @@ export const EMBED_CODES_PER_IDENTIFIER = 3;
 export const EMBED_IDENTIFIER_WINDOW_MS = 15 * 60 * 1000;
 export const EMBED_CODE_ATTEMPTS = 5;
 export const EMBED_PAY_ATTEMPTS = 5;
+/** Top-up codes one verified code may ask for (a new one only after the last one failed or expired). */
+export const EMBED_TOP_UPS_PER_CODE = 3;
+/** However long a top-up takes, the payment token never lives longer than this after the code was checked. */
+export const EMBED_TOP_UP_WINDOW_MS = 40 * 60 * 1000;
+/** A top-up code needs this much time on the checkout, or the buyer would pay in for an order that closes. */
+export const EMBED_TOP_UP_MIN_CHECKOUT_LEFT_MS = 3 * 60 * 1000;
 
 export class EmbedError extends Error {
   readonly status: number;
@@ -105,9 +128,29 @@ export interface EmbedDeps {
   /** Settles the checkout from this payer's wallet, the same way as every gateway payment. */
   settle: (payer: StoredUser, sessionId: string, method: 'pin' | 'biometric') => Promise<{ status: number; body: Record<string, unknown> }>;
   recordSecurityEvent: (userId: string, type: SecurityEventType, method: SecurityMethod, outcome: 'success' | 'failure' | 'blocked', detail: string) => Promise<unknown>;
+  /** Mobile-money top-ups for a short balance. Left out where mobile money is not wired in. */
+  topUp?: EmbedTopUpDeps;
   newId: (prefix: string) => string;
   now?: () => number;
   randomCode?: () => string;
+}
+
+type LimitCheck = { ok: true } | { ok: false; error: string };
+
+/** The same pieces the wallet's own "Add money" uses (server/mobileMoney.ts and the KYC checks). */
+export interface EmbedTopUpDeps {
+  /** Whether this account may use mobile money on this deployment right now. */
+  available: (user: StoredUser) => boolean;
+  /** Per-payment and daily KYC limits for paying `amount` out of the wallet. */
+  checkOutflowLimits: (user: StoredUser, amount: number) => Promise<LimitCheck>;
+  /** The KYC wallet balance cap for adding `amount`. */
+  checkBalanceCap: (user: StoredUser, amount: number) => LimitCheck;
+  /** Starts a top-up (an open USSD code), or returns the one already made with this key. */
+  start: (user: StoredUser, input: { amount: number; idempotencyKey: string }) => Promise<StoredRailMovement>;
+  findByKey: (userId: string, idempotencyKey: string) => Promise<StoredRailMovement | null>;
+  get: (id: string) => Promise<StoredRailMovement | null>;
+  /** What the page may see of a top-up (the code to dial, its status). */
+  view: (m: StoredRailMovement) => Record<string, unknown>;
 }
 
 const sha256 = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
@@ -213,6 +256,14 @@ export function payerView(user: StoredUser, session: StoredCheckoutSession) {
     hasPasskey: user.biometricCredentials.length > 0,
   };
 }
+
+/** The shortfall in SLE, rounded up to the cent, so the top-up always covers the order. */
+export function shortfall(user: Pick<StoredUser, 'balance'>, session: Pick<StoredCheckoutSession, 'amount'>): number {
+  const minor = Math.round(session.amount * 100) - Math.floor(user.balance * 100 + 1e-6);
+  return minor > 0 ? minor / 100 : 0;
+}
+
+const sle = (amount: number) => `SLE ${amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 export function createEmbeddedCheckout(deps: EmbedDeps) {
   const now = deps.now ?? (() => Date.now());
@@ -346,7 +397,97 @@ export function createEmbeddedCheckout(deps: EmbedDeps) {
     await deps.db.updateEmbedChallenge(challenge);
     await deps.recordSecurityEvent(user.id, 'login_success', 'system', 'success',
       `Confirmed a one-time code to pay ${session.merchantName} (${session.id}) inside its page`);
-    return { token, payer: payerView(user, session) };
+    return { token, payer: await payerWithTopUp(user, session) };
+  }
+
+  /**
+   * Whether the buyer can add the difference here, and if not, why. Same checks as `startTopUp`,
+   * so the page only offers a top-up that would be allowed.
+   */
+  async function topUpBlock(user: StoredUser, session: StoredCheckoutSession, missing: number): Promise<string | null> {
+    const top = deps.topUp;
+    if (!top || !top.available(user)) return 'Adding money here is not available right now. Add money in your Anbarr Pay app, then try again here.';
+    const limits = await top.checkOutflowLimits(user, session.amount);
+    if (limits.ok === false) return `Your account cannot pay this order yet, so adding money would not help. ${limits.error}`;
+    const cap = top.checkBalanceCap(user, missing);
+    if (cap.ok === false) return `Adding ${sle(missing)} would take your wallet over its limit. ${cap.error}`;
+    if (Date.parse(session.expiresAt) - now() < EMBED_TOP_UP_MIN_CHECKOUT_LEFT_MS) {
+      return 'This checkout closes in a few minutes, so there is not enough time to add money. Go back to the shop and start again.';
+    }
+    return null;
+  }
+
+  async function payerWithTopUp(user: StoredUser, session: StoredCheckoutSession) {
+    const view = payerView(user, session);
+    if (view.enoughBalance) return { ...view, canTopUp: false, topUpBlocked: null as string | null };
+    const blocked = await topUpBlock(user, session, view.shortBy);
+    return { ...view, canTopUp: blocked === null, topUpBlocked: blocked };
+  }
+
+  /** Keeps the payment token alive while a top-up is under way, up to {@link EMBED_TOP_UP_WINDOW_MS}. */
+  async function keepTokenFor(challenge: StoredEmbedChallenge, ms: number) {
+    const cap = Date.parse(challenge.verifiedAt ?? challenge.createdAt) + EMBED_TOP_UP_WINDOW_MS;
+    const wanted = Math.min(now() + ms, cap);
+    if (wanted > Date.parse(challenge.expiresAt)) {
+      challenge.expiresAt = new Date(wanted).toISOString();
+      await deps.db.updateEmbedChallenge(challenge);
+    }
+  }
+
+  const topUpKey = (challengeId: string, slot: number) => `embed-topup:${challengeId}:${slot}`;
+  const ownsTopUp = (challenge: StoredEmbedChallenge, m: StoredRailMovement | null): m is StoredRailMovement =>
+    Boolean(m && m.kind === 'deposit' && m.userId === challenge.userId && m.idempotencyKey.startsWith(`embed-topup:${challenge.id}:`));
+
+  /**
+   * Short balance: start a mobile-money top-up of exactly the difference. Asking again while a code
+   * is still out returns that same code; a new one is made only after the last failed or expired.
+   */
+  async function startTopUp(sessionId: string, challengeId: string, token: unknown) {
+    const { session, challenge, user } = await payerFor(sessionId, challengeId, token);
+    const top = deps.topUp;
+    if (!top) throw new EmbedError('Adding money here is not available right now. Add money in your Anbarr Pay app, then try again here.', 503);
+
+    // A code already out for this payment comes back as it is, whatever the balance did since.
+    let slot = 1;
+    for (; slot <= EMBED_TOP_UPS_PER_CODE; slot++) {
+      const existing = await top.findByKey(user.id, topUpKey(challenge.id, slot));
+      if (!existing) break;
+      if (existing.status === 'pending' || existing.status === 'processing') {
+        return { topUp: top.view(existing), payer: await payerWithTopUp(user, session) };
+      }
+    }
+
+    const missing = shortfall(user, session);
+    if (missing === 0) throw new EmbedError('Your balance already covers this order. Enter your PIN to pay.', 409);
+    if (slot > EMBED_TOP_UPS_PER_CODE) {
+      throw new EmbedError('Too many top-up codes for this payment. Add money in your Anbarr Pay app, then try again here.', 429);
+    }
+    const blocked = await topUpBlock(user, session, missing);
+    if (blocked) throw new EmbedError(blocked, 403);
+
+    const movement = await top.start(user, { amount: missing, idempotencyKey: topUpKey(challenge.id, slot) });
+    if (!ownsTopUp(challenge, movement)) throw new EmbedError('We could not get a code right now. Try again.', 502);
+    if (movement.status === 'failed') {
+      throw new EmbedError(movement.failureReason || 'We could not get a code right now. Try again.', 502);
+    }
+    // The code lasts about 10 minutes; leave time to dial it and then confirm with the PIN.
+    await keepTokenFor(challenge, 15 * 60 * 1000);
+    await deps.recordSecurityEvent(user.id, 'mobile_money_deposit', 'system', 'success',
+      `Top-up ${movement.id} of ${sle(missing)} started inside ${session.merchantName}'s checkout (${session.id})`);
+    return { topUp: top.view(movement), payer: await payerWithTopUp(user, session) };
+  }
+
+  /** Where the top-up stands. Once it lands, the payer's balance says so and the PIN step opens. */
+  async function topUpStatus(sessionId: string, challengeId: string, token: unknown, rawMovementId: unknown) {
+    const { session, challenge, user } = await payerFor(sessionId, challengeId, token);
+    const top = deps.topUp;
+    if (!top) throw new EmbedError('Adding money here is not available right now.', 503);
+    const id = String(rawMovementId ?? '').trim().toUpperCase().slice(0, 48);
+    const movement = id ? await top.get(id) : null;
+    if (!ownsTopUp(challenge, movement)) throw new EmbedError('Top-up not found.', 404);
+    if (movement.status === 'completed') await keepTokenFor(challenge, EMBED_TOKEN_TTL_MS);
+    const fresh = (await deps.db.getUserById(user.id)) ?? user;
+    return { topUp: top.view(movement), payer: await payerWithTopUp(fresh, session) };
   }
 
   /** The verified payer behind a token, if the token still pays this checkout. */
@@ -443,7 +584,7 @@ export function createEmbeddedCheckout(deps: EmbedDeps) {
     };
   }
 
-  return { identify, verifyCode, passkeyOptions, pay };
+  return { identify, verifyCode, passkeyOptions, pay, startTopUp, topUpStatus };
 }
 
 export type EmbeddedCheckout = ReturnType<typeof createEmbeddedCheckout>;

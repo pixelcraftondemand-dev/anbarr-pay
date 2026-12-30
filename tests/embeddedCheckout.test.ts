@@ -59,10 +59,62 @@ function session(over: Partial<StoredCheckoutSession> = {}): StoredCheckoutSessi
   } as StoredCheckoutSession;
 }
 
-function harness(opts: { users?: StoredUser[]; session?: StoredCheckoutSession; phoneCodes?: boolean; phoneLabel?: string } = {}) {
+function harness(
+  opts: {
+    users?: StoredUser[];
+    session?: StoredCheckoutSession;
+    phoneCodes?: boolean;
+    phoneLabel?: string;
+    topUp?: Partial<EmbedTopUpDeps>;
+    now?: () => number;
+  } = {},
+) {
   const users = opts.users ?? [user()];
   const checkout = opts.session ?? session();
   const challenges = new Map<string, StoredEmbedChallenge>();
+  const movements = new Map<string, StoredRailMovement>();
+  const started: { userId: string; amount: number; key: string }[] = [];
+  const topUp: EmbedTopUpDeps = {
+    available: () => true,
+    checkOutflowLimits: async () => ({ ok: true }),
+    checkBalanceCap: () => ({ ok: true }),
+    start: async (u, { amount, idempotencyKey }) => {
+      const same = [...movements.values()].find((m) => m.userId === u.id && m.idempotencyKey === idempotencyKey);
+      if (same) return { ...same };
+      started.push({ userId: u.id, amount, key: idempotencyKey });
+      const m: StoredRailMovement = {
+        id: `DEP-${movements.size + 1}`,
+        kind: 'deposit',
+        userId: u.id,
+        network: 'open',
+        phone: '',
+        amount,
+        fee: 0,
+        status: 'processing',
+        idempotencyKey,
+        attempt: 1,
+        payerInstruction: 'Dial *715*1*0123456# and approve',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      movements.set(m.id, m);
+      return { ...m };
+    },
+    findByKey: async (userId, key) => {
+      const m = [...movements.values()].find((x) => x.userId === userId && x.idempotencyKey === key);
+      return m ? { ...m } : null;
+    },
+    get: async (id) => (movements.has(id) ? { ...movements.get(id)! } : null),
+    view: (m) => ({ id: m.id, status: m.status, amount: m.amount, payerInstruction: m.payerInstruction ?? null }),
+    ...opts.topUp,
+  };
+  /** What the mobile-money webhook does when the phone approves: the money lands in the wallet. */
+  const land = (id: string) => {
+    const m = movements.get(id)!;
+    m.status = 'completed';
+    const owner = users.find((u) => u.id === m.userId)!;
+    owner.balance = Math.round((owner.balance + m.amount) * 100) / 100;
+  };
   const sent: { channel: string; destination: string; code: string; fallbackEmail?: string }[] = [];
   const settled: { payer: string; sessionId: string; method: string }[] = [];
   let pinOk = true;

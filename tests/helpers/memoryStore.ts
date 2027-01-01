@@ -8,6 +8,8 @@ import type {
   StoredFundraiserDonation,
   StoredFundraiserReport,
   StoredFundraiserUpdate,
+  StoredBankCard,
+  StoredLoan,
   StoredOsusuGroup,
   StoredOsusuMember,
   StoredOsusuPayment,
@@ -102,6 +104,7 @@ export class MemoryAnbarrDatabase {
   private fundraiserReports: StoredFundraiserReport[] = [];
   private fundraiserPhotos = new Map<string, { mime: string; dataBase64: string }>();
 
+  private lending = { loans: [] as StoredLoan[], lenders: [] as string[], cards: [] as StoredBankCard[] };
   private osusu = { groups: [] as StoredOsusuGroup[], members: [] as StoredOsusuMember[], payments: [] as StoredOsusuPayment[] };
 
   private closedAccounts = new Map<string, ClosedAccount>();
@@ -128,6 +131,7 @@ export class MemoryAnbarrDatabase {
       fundraisers: clone(Array.from(this.fundraisers.entries())),
       fundraiserDonations: clone(Array.from(this.fundraiserDonations.entries())),
       osusu: clone(this.osusu),
+      lending: clone(this.lending),
       scaAuths: clone(Array.from(this.scaAuths.entries())),
       pinResetOtps: clone(Array.from(this.pinResetOtps.entries())),
       pinResetTokens: clone(Array.from(this.pinResetTokens.entries())),
@@ -149,6 +153,7 @@ export class MemoryAnbarrDatabase {
     this.fundraisers = new Map(snap.fundraisers);
     this.fundraiserDonations = new Map(snap.fundraiserDonations);
     this.osusu = snap.osusu;
+    this.lending = snap.lending;
     this.scaAuths = new Map(snap.scaAuths);
     this.pinResetOtps = new Map(snap.pinResetOtps);
     this.pinResetTokens = new Map(snap.pinResetTokens);
@@ -345,6 +350,66 @@ export class MemoryAnbarrDatabase {
   /** Test helper: every rail movement. */
   public allRailMovements(): StoredRailMovement[] {
     return Array.from(this.railMovements.values()).map((m) => clone(m));
+  }
+
+  // ---------------- bank cards and loans ----------------
+
+  public async listCardPayments(userId: string, sinceIso: string): Promise<StoredRailMovement[]> {
+    return this.allRailMovements().filter((m) => m.userId === userId && m.kind === 'deposit' && m.network === 'card' && m.createdAt >= sinceIso);
+  }
+
+  public async listWaitingCardPayments(sinceIso: string): Promise<StoredRailMovement[]> {
+    return this.allRailMovements().filter((m) => m.network === 'card' && m.status === 'processing' && m.providerRef && m.createdAt >= sinceIso);
+  }
+
+  public async listBankCards(userId: string): Promise<StoredBankCard[]> {
+    return clone(this.lending.cards.filter((c) => c.userId === userId)).sort((a, b) => b.lastUsedAt.localeCompare(a.lastUsedAt));
+  }
+
+  public async saveBankCard(c: StoredBankCard): Promise<void> {
+    const had = this.lending.cards.find((x) => x.userId === c.userId && x.scheme === c.scheme && x.last4 === c.last4);
+    if (had) had.lastUsedAt = c.lastUsedAt;
+    else this.lending.cards.push(clone(c));
+  }
+
+  public async deleteBankCard(userId: string, id: string): Promise<void> {
+    this.lending.cards = this.lending.cards.filter((c) => c.userId !== userId || c.id !== id);
+  }
+
+  public async insertLoan(l: StoredLoan): Promise<void> {
+    if (this.lending.loans.some((x) => x.borrowerId === l.borrowerId && (x.status === 'waiting' || x.status === 'running'))) throw new Error('duplicate open loan');
+    this.lending.loans.unshift(clone(l));
+  }
+
+  public async updateLoan(l: StoredLoan): Promise<void> {
+    this.lending.loans = this.lending.loans.map((x) => (x.id === l.id ? clone(l) : x));
+  }
+
+  public async getLoan(id: string): Promise<StoredLoan | null> {
+    const l = this.lending.loans.find((x) => x.id === id);
+    return l ? clone(l) : null;
+  }
+
+  public async listLoans(where: { borrowerId?: string; lenderId?: string; status?: StoredLoan['status'] }): Promise<StoredLoan[]> {
+    return clone(this.lending.loans.filter((l) =>
+      (!where.borrowerId || l.borrowerId === where.borrowerId) && (!where.lenderId || l.lenderId === where.lenderId) && (!where.status || l.status === where.status)));
+  }
+
+  public async countFinishedLoans(ids: string[]): Promise<Map<string, number>> {
+    return new Map(ids.map((id) => [id, this.lending.loans.filter((l) => l.borrowerId === id && l.status === 'finished').length]));
+  }
+
+  public async isLender(userId: string): Promise<boolean> {
+    return this.lending.lenders.includes(userId);
+  }
+
+  public async countLenders(): Promise<number> {
+    return this.lending.lenders.length;
+  }
+
+  public async setLender(userId: string, on: boolean): Promise<void> {
+    this.lending.lenders = this.lending.lenders.filter((id) => id !== userId);
+    if (on) this.lending.lenders.push(userId);
   }
 
   // ---------------- osusu ----------------
@@ -710,6 +775,12 @@ export class MemoryAnbarrDatabase {
     drop(this.recipients, (r) => r.ownerId === id);
     drop(this.meters, (m) => m.ownerId === id);
     drop(this.cards, (c) => c.userId === id);
+    this.lending.cards = this.lending.cards.filter((c) => c.userId !== id);
+    await this.setLender(id, false);
+    for (const l of this.lending.loans) {
+      if (l.borrowerId === id) Object.assign(l, { borrowerName: shell.name, borrowerHandle: `@${shell.handle}`, business: '', purpose: '' });
+      if (l.lenderId === id) l.lenderName = shell.name;
+    }
     drop(this.listings, (l) => l.sellerId === id);
     drop(this.paymentRequests, (p) => p.creatorId === id);
     drop(this.webhookEndpoints, (w) => w.ownerId === id);

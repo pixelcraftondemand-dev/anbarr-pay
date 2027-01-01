@@ -42,6 +42,9 @@ import {
   osusuGroups,
   osusuMembers,
   osusuPayments,
+  bankCards,
+  loanLenders,
+  loans,
   recipients,
   sandboxWebhookInbox,
   scaAuthorizations,
@@ -55,6 +58,7 @@ import {
 } from '../src/db/schema.ts';
 import { decryptAtRest, encryptAtRest, hashSha256 } from './security.ts';
 import { likePattern, type DirectoryQuery } from './fundraiserDirectory.ts';
+import type { LoanEvery } from '../src/lib/loans.ts';
 import type { OsusuEvery } from '../src/lib/osusu.ts';
 
 export function toMinor(amount: number): number {
@@ -158,13 +162,17 @@ export interface StoredTransaction {
     | 'fundraiser_payout'
     | 'osusu_payment'
     | 'osusu_payout'
-    | 'osusu_return';
+    | 'osusu_return'
+    | 'loan_given'
+    | 'loan_received'
+    | 'loan_payment'
+    | 'loan_repaid';
   /** pending: a withdrawal sent to the rail and not yet confirmed; failed: it was reversed. */
   status: 'completed' | 'in_escrow' | 'refunded' | 'pending' | 'failed';
   amount: number;
   fee: number;
   direction: 'credit' | 'debit';
-  channel: 'anbarr' | 'orange' | 'africell' | 'qmoney' | 'bank' | 'mobile_money';
+  channel: 'anbarr' | 'orange' | 'africell' | 'qmoney' | 'bank' | 'mobile_money' | 'card';
   counterpartyName: string;
   counterpartyHandle?: string;
   note: string;
@@ -466,6 +474,37 @@ export interface StoredEmbedChallenge {
   expiresAt: string;
   verifiedAt?: string;
   usedAt?: string;
+}
+
+/** A Visa or Mastercard the person already has, known only by its brand and last four digits. */
+export interface StoredBankCard {
+  id: string;
+  userId: string;
+  scheme: 'visa' | 'mastercard';
+  last4: string;
+  createdAt: string;
+  lastUsedAt: string;
+}
+
+/** An interest-free loan (server/loans.ts). `startsOn` is the day the first part is due. */
+export interface StoredLoan {
+  id: string;
+  borrowerId: string;
+  borrowerName: string;
+  borrowerHandle: string;
+  business: string;
+  purpose: string;
+  amount: number;
+  every: LoanEvery;
+  parts: number;
+  status: 'waiting' | 'running' | 'finished' | 'declined' | 'cancelled';
+  lenderId: string | null;
+  lenderName: string | null;
+  startsOn: string | null;
+  paid: number;
+  reason: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 /** An Osusu savings group (server/osusu.ts). `round` is 0 until it starts. */
@@ -1343,6 +1382,160 @@ export class AnbarrDatabase {
     }
   }
 
+  // ---------------- bank cards ----------------
+
+  /** Card top-ups since a time, newest first. */
+  public async listCardPayments(userId: string, sinceIso: string): Promise<StoredRailMovement[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(railMovements)
+        .where(and(eq(railMovements.userId, userId), eq(railMovements.kind, 'deposit'), eq(railMovements.network, 'card'), gte(railMovements.createdAt, sinceIso)))
+        .orderBy(desc(railMovements.createdAt));
+      return rows.map((r) => this.mapRailMovementRow(r));
+    } catch (err) {
+      this.wrapDbError('listCardPayments', err);
+    }
+  }
+
+  /** Card payments the rail has not finished or ended, for the timed job. */
+  public async listWaitingCardPayments(sinceIso: string, limit = 60): Promise<StoredRailMovement[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(railMovements)
+        .where(and(eq(railMovements.network, 'card'), eq(railMovements.status, 'processing'), isNotNull(railMovements.providerRef), gte(railMovements.createdAt, sinceIso)))
+        .orderBy(desc(railMovements.createdAt))
+        .limit(limit);
+      return rows.map((r) => this.mapRailMovementRow(r));
+    } catch (err) {
+      this.wrapDbError('listWaitingCardPayments', err);
+    }
+  }
+
+  public async listBankCards(userId: string): Promise<StoredBankCard[]> {
+    try {
+      const rows = await this.conn.select().from(bankCards).where(eq(bankCards.userId, userId)).orderBy(desc(bankCards.lastUsedAt));
+      return rows.map((r) => ({ ...r, scheme: r.scheme as StoredBankCard['scheme'] }));
+    } catch (err) {
+      this.wrapDbError('listBankCards', err);
+    }
+  }
+
+  /** Adds the card, or moves it to the top when it is already there. */
+  public async saveBankCard(c: StoredBankCard): Promise<void> {
+    try {
+      await this.conn
+        .insert(bankCards)
+        .values(c)
+        .onConflictDoUpdate({ target: [bankCards.userId, bankCards.scheme, bankCards.last4], set: { lastUsedAt: c.lastUsedAt } });
+    } catch (err) {
+      this.wrapDbError('saveBankCard', err);
+    }
+  }
+
+  public async deleteBankCard(userId: string, id: string): Promise<void> {
+    try {
+      await this.conn.delete(bankCards).where(and(eq(bankCards.userId, userId), eq(bankCards.id, id)));
+    } catch (err) {
+      this.wrapDbError('deleteBankCard', err);
+    }
+  }
+
+  // ---------------- loans ----------------
+
+  private mapLoan({ amountMinor, paidMinor, ...r }: typeof loans.$inferSelect): StoredLoan {
+    return { ...r, amount: fromMinor(amountMinor), paid: fromMinor(paidMinor), every: r.every as LoanEvery, status: r.status as StoredLoan['status'] };
+  }
+
+  public async insertLoan({ amount, paid, ...l }: StoredLoan): Promise<void> {
+    try {
+      await this.conn.insert(loans).values({ ...l, amountMinor: toMinor(amount), paidMinor: toMinor(paid) });
+    } catch (err) {
+      this.wrapDbError('insertLoan', err);
+    }
+  }
+
+  /** What changes after a loan is asked for. */
+  public async updateLoan(l: StoredLoan): Promise<void> {
+    try {
+      await this.conn
+        .update(loans)
+        .set({ status: l.status, lenderId: l.lenderId, lenderName: l.lenderName, startsOn: l.startsOn, paidMinor: toMinor(l.paid), reason: l.reason, updatedAt: l.updatedAt })
+        .where(eq(loans.id, l.id));
+    } catch (err) {
+      this.wrapDbError('updateLoan', err);
+    }
+  }
+
+  public async getLoan(id: string, opts: { forUpdate?: boolean } = {}): Promise<StoredLoan | null> {
+    try {
+      const base = this.conn.select().from(loans).where(eq(loans.id, id)).limit(1);
+      const rows = opts.forUpdate && this.txStorage.getStore() ? await base.for('update') : await base;
+      return rows[0] ? this.mapLoan(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getLoan', err);
+    }
+  }
+
+  public async listLoans(where: { borrowerId?: string; lenderId?: string; status?: StoredLoan['status']; oldestFirst?: boolean }, limit = 300): Promise<StoredLoan[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(loans)
+        .where(and(
+          where.borrowerId ? eq(loans.borrowerId, where.borrowerId) : undefined,
+          where.lenderId ? eq(loans.lenderId, where.lenderId) : undefined,
+          where.status ? eq(loans.status, where.status) : undefined,
+        ))
+        .orderBy(where.oldestFirst ? asc(loans.updatedAt) : desc(loans.createdAt))
+        .limit(limit);
+      return rows.map((r) => this.mapLoan(r));
+    } catch (err) {
+      this.wrapDbError('listLoans', err);
+    }
+  }
+
+  /** How many loans each of these people has paid back. */
+  public async countFinishedLoans(borrowerIds: string[]): Promise<Map<string, number>> {
+    if (borrowerIds.length === 0) return new Map();
+    try {
+      const rows = await this.conn
+        .select({ id: loans.borrowerId, n: sql<number>`count(*)` })
+        .from(loans)
+        .where(and(inArray(loans.borrowerId, borrowerIds), eq(loans.status, 'finished')))
+        .groupBy(loans.borrowerId);
+      return new Map(rows.map((r) => [r.id, Number(r.n)]));
+    } catch (err) {
+      this.wrapDbError('countFinishedLoans', err);
+    }
+  }
+
+  public async isLender(userId: string): Promise<boolean> {
+    try {
+      return (await this.conn.select({ id: loanLenders.userId }).from(loanLenders).where(eq(loanLenders.userId, userId))).length > 0;
+    } catch (err) {
+      this.wrapDbError('isLender', err);
+    }
+  }
+
+  public async countLenders(): Promise<number> {
+    try {
+      return (await this.conn.select({ id: loanLenders.userId }).from(loanLenders)).length;
+    } catch (err) {
+      this.wrapDbError('countLenders', err);
+    }
+  }
+
+  public async setLender(userId: string, on: boolean, at: string): Promise<void> {
+    try {
+      if (on) await this.conn.insert(loanLenders).values({ userId, addedAt: at }).onConflictDoNothing();
+      else await this.conn.delete(loanLenders).where(eq(loanLenders.userId, userId));
+    } catch (err) {
+      this.wrapDbError('setLender', err);
+    }
+  }
+
   // ---------------- fundraisers ----------------
 
   private mapFundraiserRow(row: typeof fundraisers.$inferSelect): StoredFundraiser {
@@ -2120,6 +2313,8 @@ export class AnbarrDatabase {
       await this.conn.delete(recipients).where(eq(recipients.ownerId, id));
       await this.conn.delete(meters).where(eq(meters.ownerId, id));
       await this.conn.delete(cards).where(eq(cards.userId, id));
+      await this.conn.delete(bankCards).where(eq(bankCards.userId, id));
+      await this.conn.delete(loanLenders).where(eq(loanLenders.userId, id));
       await this.conn.delete(listings).where(eq(listings.sellerId, id));
       await this.conn.delete(paymentRequests).where(eq(paymentRequests.creatorId, id));
       await this.conn.delete(securityEvents).where(eq(securityEvents.userId, id));
@@ -2140,6 +2335,10 @@ export class AnbarrDatabase {
 
       // Finished Osusu groups keep their payments; the person's name goes.
       await this.conn.update(osusuMembers).set({ name: shell.name, handle: `@${shell.handle}` }).where(eq(osusuMembers.userId, id));
+
+      // Loans: the same. What the person wrote about themself goes too.
+      await this.conn.update(loans).set({ borrowerName: shell.name, borrowerHandle: `@${shell.handle}`, business: '', purpose: '' }).where(eq(loans.borrowerId, id));
+      await this.conn.update(loans).set({ lenderName: shell.name }).where(eq(loans.lenderId, id));
 
       // Fundraisers: the money trail stays, the public page and the story go.
       const mine = this.conn.select({ id: fundraisers.id }).from(fundraisers).where(eq(fundraisers.organiserId, id));

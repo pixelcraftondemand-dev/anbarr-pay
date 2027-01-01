@@ -88,6 +88,24 @@ const QUESTIONS: Array<{ q: string; a: React.ReactNode }> = [
     ),
   },
   {
+    q: 'Can I use the bank card I already have?',
+    a: (
+      <>
+        Yes, a Visa or Mastercard. Open <Strong>Cards</Strong> and tap <Strong>Add a card</Strong>, enter an amount, and type your card on
+        the payment page. The money goes into your wallet, ready to spend, and the card is listed in Cards for next time.
+      </>
+    ),
+  },
+  {
+    q: 'How do I get a loan for my business?',
+    a: (
+      <>
+        Open <Strong>Services</Strong>, then <Strong>Microfinance</Strong>, and send a request. A lender reads it and decides. You pay back the
+        same amount you got, in weekly or monthly parts taken from your wallet. There is no interest. Your ID must be approved first.
+      </>
+    ),
+  },
+  {
     q: 'How do I cash out to my phone?',
     a: (
       <>
@@ -245,7 +263,8 @@ const TermsPage: React.FC = () => (
       <List
         items={[
           'You can add money and cash out with Orange Money and Afrimoney. We reach these networks through a payment partner.',
-          'Money arrives once the network confirms it. Sometimes this takes a few minutes.',
+          'You can also add money with a Visa or Mastercard that is yours. Your bank may refuse a payment or add its own charge.',
+          'Money arrives once the network or your bank confirms it. Sometimes this takes a few minutes.',
           'Sending to another Anbarr Pay wallet is free. Cashing out to mobile money costs 1% of the amount. Every fee is shown before you confirm.',
           'Your balance does not earn interest.',
         ]}
@@ -265,45 +284,56 @@ const TermsPage: React.FC = () => (
       </p>
     </Section>
 
-    <Section title="5. What you must not do">
+    <Section title="5. Osusu and loans">
+      <List
+        items={[
+          'In an Osusu you agree to pay the same amount each round until everyone has had a turn. We take it from your wallet on the due day. What you miss, you owe to the people in the group.',
+          'A loan is between you and the lender, who decides whether to give it. You pay back the same amount you got, in the parts you agreed to, taken from your wallet on each due day.',
+          'No interest, fee or penalty is added to a loan, even when a part is late. What is late stays owed until it is paid.',
+          'Anbarr Pay does not lend its own money and does not promise that other people will pay you.',
+        ]}
+      />
+    </Section>
+
+    <Section title="6. What you must not do">
       <List
         items={[
           'Use Anbarr Pay for fraud, scams, money laundering or anything illegal.',
-          "Use someone else's ID, account or phone number.",
+          "Use someone else's ID, account, bank card or phone number.",
           'Try to break, overload or get around how the app works.',
         ]}
       />
     </Section>
 
-    <Section title="6. When we may pause an account">
+    <Section title="7. When we may pause an account">
       <p>
         We may pause an account, or hold a payment, if we suspect fraud, if an ID cannot be confirmed, or if the law
         requires it. We will tell you how to reach us, and we release the account as soon as the matter is settled.
       </p>
     </Section>
 
-    <Section title="7. Mistakes and complaints">
+    <Section title="8. Mistakes and complaints">
       <p>
         Check the name and amount before you confirm. A payment sent to the wrong person cannot always be reversed,
         but we will help you ask for it back. For any problem or complaint, contact us <ContactLine />.
       </p>
     </Section>
 
-    <Section title="8. Changes and closing your account">
+    <Section title="9. Changes and closing your account">
       <p>
         We may update these terms. We will let you know before an important change applies to you.
       </p>
       <p>
         You can delete your account at any time: open your account in the app and tap{' '}
         <Strong>Delete account</Strong>. First move out your balance, let payments in progress finish, settle any
-        protected order and close your fundraisers. Deleting cannot be undone. We keep payment records for{' '}
+        protected order, close your fundraisers, and finish any Osusu or loan. Deleting cannot be undone. We keep payment records for{' '}
         <Strong>{KEPT_FOR}</Strong> afterwards, and{' '}
         <a className="font-semibold text-primary hover:underline" href={infoPagePath('delete-account')}>this page</a>{' '}
         lists what is removed and what is kept.
       </p>
     </Section>
 
-    <Section title="9. Law">
+    <Section title="10. Law">
       <p>These terms are governed by the laws of Sierra Leone.</p>
     </Section>
   </div>
@@ -324,6 +354,8 @@ const PrivacyPage: React.FC = () => (
           <><Strong>Your account:</Strong> name, @name, email and phone number.</>,
           <><Strong>Your ID, if you send it:</Strong> document type and number, full name, date of birth, nationality and address.</>,
           <><Strong>Your payments:</Strong> amounts, dates, who you paid or were paid by, and the phone numbers used to add or cash out money.</>,
+          <><Strong>Your bank card, if you add one:</Strong> whether it is a Visa or Mastercard, and its last four digits.</>,
+          <><Strong>Your loan requests:</Strong> your business, what the money is for, and the lender’s answer.</>,
           <><Strong>Your device:</Strong> the address it connects from and basic device details, so we can keep accounts safe.</>,
           <>If you turn on fingerprint or face sign-in, your fingerprint or face never leaves your phone.</>,
         ]}
@@ -344,8 +376,10 @@ const PrivacyPage: React.FC = () => (
     <Section title="Who we share it with">
       <List
         items={[
-          'Our payment partner and the mobile money networks (Orange Money, Afrimoney), only as needed to move your money.',
+          'Our payment partner, the mobile money networks (Orange Money, Afrimoney) and your bank, only as needed to move your money.',
           'The shop or person you pay, who sees your name and the payment.',
+          'The people in your Osusu, who see your name, @name and whether you have paid.',
+          'Lenders, when you ask for a loan: they see your name, @name, phone number, your request and how many loans you have paid back.',
           'Companies that host our app and database and send our emails for us.',
           'Authorities, when the law requires it.',
         ]}
@@ -415,6 +449,7 @@ const DeleteAccountPage: React.FC<{ onOpenApp: () => void }> = ({ onOpenApp }) =
           'No payment is still in progress.',
           'Every protected order is confirmed or refunded.',
           'Your fundraisers are closed and the money is withdrawn.',
+          'You have left or finished every Osusu, and no loan is still being paid back.',
           `If you sell through Anbarr Pay, money held for refunds has reached your wallet. This takes about ${REFUND_HOLD_DAYS} days after a sale.`,
         ]}
       />

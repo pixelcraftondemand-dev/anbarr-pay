@@ -8,7 +8,7 @@ export type ScreenId =
 export type AccountRole = 'buyer' | 'merchant';
 
 /** 'mobile_money': a top-up paid from Orange Money or Afrimoney before Monime said which. */
-export type PaymentChannel = 'anbarr' | 'orange' | 'africell' | 'qmoney' | 'bank' | 'mobile_money';
+export type PaymentChannel = 'anbarr' | 'orange' | 'africell' | 'qmoney' | 'bank' | 'mobile_money' | 'card';
 
 export type KycTier = 'standard' | 'verified';
 
@@ -80,6 +80,10 @@ export type TransactionType =
   | 'osusu_payment'
   | 'osusu_payout'
   | 'osusu_return'
+  | 'loan_given'
+  | 'loan_received'
+  | 'loan_payment'
+  | 'loan_repaid'
   | 'gateway_checkout';
 
 export type TransactionStatus = 'completed' | 'in_escrow' | 'refunded' | 'pending' | 'failed';
@@ -501,6 +505,63 @@ export interface FundraiserCampaign {
   takedownReason?: string | null;
   /** Only for the organiser: shown in the public fundraiser list. */
   listed?: boolean;
+}
+
+/** A Visa or Mastercard the person already has. */
+export interface BankCard {
+  id: string;
+  scheme: 'visa' | 'mastercard';
+  last4: string;
+  lastUsedAt: string;
+}
+
+export interface BankCardsInfo {
+  available: boolean;
+  cards: BankCard[];
+  min: number;
+  perTime: number;
+  leftToday: number;
+}
+
+export interface BankCardPayment {
+  id: string;
+  status: 'processing' | 'completed' | 'failed';
+  amount: number;
+  /** The payment company's page, where the card is typed. */
+  url: string | null;
+  failureReason: string | null;
+}
+
+export interface Loan {
+  id: string;
+  status: 'waiting' | 'running' | 'finished' | 'declined' | 'cancelled';
+  amount: number;
+  every: 'week' | 'month';
+  parts: number;
+  part: number;
+  business: string;
+  purpose: string;
+  paid: number;
+  left: number;
+  dueNow: number;
+  late: number;
+  next: { n: number; amount: number; dueOn: string } | null;
+  lenderName: string | null;
+  reason: string | null;
+  createdAt: string;
+}
+
+export interface LoanToAnswer extends Loan {
+  borrower: { name: string; handle: string; phone: string; finished: number };
+}
+
+export interface LoansInfo {
+  loans: Loan[];
+  hasLender: boolean;
+  /** The person's ID is approved. */
+  canAsk: boolean;
+  /** Only for a lender account. */
+  lending: { waiting: LoanToAnswer[]; given: LoanToAnswer[] } | null;
 }
 
 export interface OsusuPerson {

@@ -1,15 +1,20 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api, formatSLE, ussdCodeIn, type MobileMoneyMovement } from '../../lib/api';
 import { cannotDialCodes, dialHref } from '../../lib/nativeApp';
-import type { UserProfile, WorkspaceSnapshot } from '../../types';
+import { cardTitle } from '../../lib/bankCards';
+import type { BankCard, BankCardPayment, BankCardsInfo, UserProfile, WorkspaceSnapshot } from '../../types';
 
-type Step = 'choose' | 'amount' | 'code' | 'done';
+type Step = 'choose' | 'amount' | 'code' | 'card' | 'done';
+/** Where the money comes from: a phone, a card that is kept here, or a card not seen before. */
+type Source = 'mobile' | 'new-card' | BankCard;
 
 interface AddMoneyFlowProps {
   user?: UserProfile;
   availableBalance: number;
   /** Opens straight on the amount, filled in: used when a checkout needs exactly this much more. */
   initialAmount?: number;
+  /** Opens on the amount for this card: used from Cards. */
+  initialCard?: 'new-card' | BankCard;
   onClose: () => void;
   onUpdated: (snapshot: WorkspaceSnapshot, message: string) => void;
 }
@@ -17,9 +22,15 @@ interface AddMoneyFlowProps {
 /**
  * Add money: choose where from, type the amount, then dial one code from any Orange Money or
  * Afrimoney phone. The code counts down; the balance updates by itself once the phone approves.
+ * With a bank card, the card is typed on the payment company's page and this waits for the answer.
  */
-export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalance, initialAmount, onClose, onUpdated }) => {
-  const [step, setStep] = useState<Step>(initialAmount ? 'amount' : 'choose');
+export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalance, initialAmount, initialCard, onClose, onUpdated }) => {
+  const straightToAmount = Boolean(initialAmount || initialCard);
+  const [step, setStep] = useState<Step>(straightToAmount ? 'amount' : 'choose');
+  const [source, setSource] = useState<Source>(initialCard ?? 'mobile');
+  const [cards, setCards] = useState<BankCardsInfo | null>(null);
+  const [payment, setPayment] = useState<BankCardPayment | null>(null);
+  const [added, setAdded] = useState<{ amount: number; note: string } | null>(null);
   const [amount, setAmount] = useState(initialAmount ? (Math.ceil(initialAmount * 100) / 100).toFixed(2) : '');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -28,6 +39,84 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalan
 
   const numeric = Number(amount.replace(/,/g, '').trim());
   const amountOk = Number.isFinite(numeric) && numeric > 0;
+
+  useEffect(() => {
+    api.bankCards().then(setCards).catch(() => setCards(null));
+  }, []);
+
+  const pick = (from: Source) => {
+    setSource(from);
+    setError(null);
+    attemptKey.current = null;
+    // A card payment has a smallest amount; a checkout may be short by less.
+    if (from !== 'mobile' && cards && amountOk && numeric < cards.min) setAmount(cards.min.toFixed(2));
+    setStep('amount');
+  };
+
+  const startCard = async () => {
+    if (!amountOk || busy) return;
+    setError(null);
+    setBusy(true);
+    attemptKey.current ??= crypto.randomUUID();
+    try {
+      const { payment: started } = await api.payByCard({ amount: numeric, idempotencyKey: attemptKey.current });
+      attemptKey.current = null;
+      if (started.status === 'failed') {
+        setError(started.failureReason || 'The card page could not open. Try again.');
+        return;
+      }
+      setPayment(started);
+      setStep('card');
+    } catch (err) {
+      // The next try is a new payment: this one never opened a page.
+      attemptKey.current = null;
+      setError(err instanceof Error ? err.message : 'The card page could not open. Try again.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Kept in a ref so a redraw of the screen behind never restarts the waiting below.
+  const onUpdatedRef = useRef(onUpdated);
+  onUpdatedRef.current = onUpdated;
+
+  // While the card page is open in the other tab, ask whether it was paid.
+  const paymentId = step === 'card' ? payment?.id : undefined;
+  useEffect(() => {
+    if (!paymentId) return;
+    let stopped = false;
+    let asking = false;
+    const ask = async () => {
+      if (asking || stopped) return;
+      asking = true;
+      try {
+        const res = await api.cardPayment(paymentId);
+        if (stopped) return;
+        if (res.payment.status === 'completed' && res.snapshot) {
+          stopped = true;
+          const saved = res.cards?.[0];
+          onUpdatedRef.current(res.snapshot, `Added ${formatSLE(res.payment.amount)} to your wallet`);
+          setAdded({ amount: res.payment.amount, note: saved ? `It's in your wallet now. ${cardTitle(saved)} is in Cards for next time.` : "It's in your wallet now." });
+          setStep('done');
+        } else if (res.payment.status === 'failed') {
+          stopped = true;
+          setError(res.payment.failureReason || 'The card payment was not finished. Nothing was added.');
+          setStep('amount');
+        }
+      } catch {
+        // Mobile data drops often: keep asking.
+      } finally {
+        asking = false;
+      }
+    };
+    const timer = window.setInterval(ask, 4000);
+    window.addEventListener('focus', ask);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', ask);
+    };
+  }, [paymentId]);
 
   const startCode = async () => {
     if (!amountOk || busy) return;
@@ -75,7 +164,7 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalan
           window.clearInterval(timer);
           const snapshot = await api.me();
           onUpdated(snapshot, `Added ${formatSLE(latest.amount)} to your wallet`);
-          setMovement(latest);
+          setAdded({ amount: latest.amount, note: "It's in your wallet now." });
           setStep('done');
         } else if (latest.status !== movement.status) {
           setMovement(latest);
@@ -107,9 +196,21 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalan
               icon="smartphone"
               title="Add from mobile money"
               detail="Orange Money or Afrimoney"
-              onClick={() => setStep('amount')}
+              onClick={() => pick('mobile')}
             />
-            <SourceOption icon="credit_card" title="Add money from card" detail="Coming soon" disabled />
+            {cards?.available && cards.cards.map((c) => (
+              <SourceOption key={c.id} icon="credit_card" title={cardTitle(c)} detail="Your bank card" onClick={() => pick(c)} />
+            ))}
+            {cards?.available ? (
+              <SourceOption
+                icon="add_card"
+                title={cards.cards.length ? 'Use another card' : 'Add from a bank card'}
+                detail="Visa or Mastercard"
+                onClick={() => pick('new-card')}
+              />
+            ) : (
+              <SourceOption icon="credit_card" title="Add from a bank card" detail="Coming soon" disabled />
+            )}
             <SourceOption icon="account_balance" title="Add from a bank account" detail="Coming soon" disabled />
           </ul>
         </div>
@@ -117,6 +218,7 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalan
     );
   }
 
+  const byCard = source !== 'mobile';
   const code = ussdCodeIn(movement?.payerInstruction);
 
   return (
@@ -125,8 +227,8 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalan
         <div className="flex items-center h-12">
           <button
             type="button"
-            aria-label={step === 'amount' && !initialAmount ? 'Back' : 'Close'}
-            onClick={() => (step === 'amount' && !initialAmount ? setStep('choose') : onClose())}
+            aria-label={step === 'card' || (step === 'amount' && !straightToAmount) ? 'Back' : 'Close'}
+            onClick={() => (step === 'card' ? setStep('amount') : step === 'amount' && !straightToAmount ? setStep('choose') : onClose())}
             className="-ml-2 w-11 h-11 rounded-full flex items-center justify-center text-ink hover:bg-surface-muted cursor-pointer"
           >
             <span className="material-symbols-outlined text-[26px]" aria-hidden="true">arrow_back</span>
@@ -138,12 +240,17 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalan
             className="flex-1 flex flex-col"
             onSubmit={(e) => {
               e.preventDefault();
-              void startCode();
+              void (byCard ? startCard() : startCode());
             }}
           >
             <h1 id="add-money-heading" className="font-display text-[1.75rem] leading-tight font-bold text-ink mt-2">
-              Add from mobile money
+              {source === 'mobile' ? 'Add from mobile money' : source === 'new-card' ? 'Add money from your card' : `Add from ${cardTitle(source)}`}
             </h1>
+            {byCard && (
+              <p className="mt-2 text-sm text-ink-muted">
+                {source === 'new-card' ? 'You type your Visa or Mastercard on the next page. Once it is paid, the card is kept in Cards.' : 'You type your card on the next page. Your phone can fill it in for you.'}
+              </p>
+            )}
 
             <div className="mt-6">
               <span className="block text-sm font-medium text-ink-muted mb-2">Wallet to</span>
@@ -172,6 +279,9 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalan
                 placeholder="0.00"
                 className="w-full h-14 px-4 rounded-2xl bg-surface-muted border border-transparent focus:border-primary focus:outline-none font-display text-2xl font-semibold text-ink tabular-nums placeholder:text-ink-subtle"
               />
+              {byCard && cards && (
+                <p className="mt-2 text-sm text-ink-muted tabular-nums">From {formatSLE(cards.min)} to {formatSLE(Math.max(cards.min, Math.min(cards.perTime, cards.leftToday)))}</p>
+              )}
             </div>
 
             {error && (
@@ -180,13 +290,19 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalan
               </p>
             )}
 
+            {initialAmount && cards?.available && (
+              <button type="button" onClick={() => pick(byCard ? 'mobile' : cards.cards[0] ?? 'new-card')} className="mt-4 self-start min-h-[44px] text-sm font-semibold text-primary hover:underline cursor-pointer">
+                {byCard ? 'Use mobile money instead' : 'Use a bank card instead'}
+              </button>
+            )}
+
             <div className="flex-1 min-h-8" />
             <button
               type="submit"
               disabled={!amountOk || busy}
               className="w-full h-14 rounded-full bg-primary hover:bg-primary-hover disabled:opacity-40 text-on-primary text-base font-semibold cursor-pointer disabled:cursor-not-allowed"
             >
-              {busy ? 'Getting your code…' : 'Continue'}
+              {busy ? (byCard ? 'One moment…' : 'Getting your code…') : 'Continue'}
             </button>
           </form>
         )}
@@ -203,15 +319,36 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalan
           />
         )}
 
-        {step === 'done' && movement && (
+        {step === 'card' && payment?.url && (
+          <div className="flex-1 flex flex-col pt-2">
+            <h1 id="add-money-heading" className="font-display text-[1.75rem] leading-tight font-bold text-ink">
+              Pay {formatSLE(payment.amount)} with your card
+            </h1>
+            <p className="mt-2 text-base text-ink-muted">The card page opens in a new window. Pay there, then come back here.</p>
+            <a
+              href={payment.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="mt-6 w-full h-14 rounded-full bg-primary hover:bg-primary-hover text-on-primary text-base font-semibold inline-flex items-center justify-center"
+            >
+              Open the card page
+            </a>
+            <p className="mt-5 flex items-center gap-2.5 text-sm text-ink-muted" role="status">
+              <span className="w-2.5 h-2.5 rounded-full bg-primary animate-pulse motion-reduce:animate-none" aria-hidden="true" />
+              Waiting for your payment. This changes by itself.
+            </p>
+          </div>
+        )}
+
+        {step === 'done' && added && (
           <div className="flex-1 flex flex-col items-center text-center pt-10" role="status">
             <span className="w-16 h-16 rounded-full bg-success-soft text-success flex items-center justify-center">
               <span className="material-symbols-outlined text-[36px]" aria-hidden="true">check</span>
             </span>
             <h1 id="add-money-heading" className="font-display text-2xl font-bold text-ink mt-5">
-              {formatSLE(movement.amount)} added
+              {formatSLE(added.amount)} added
             </h1>
-            <p className="text-sm text-ink-muted mt-1">It's in your wallet now.</p>
+            <p className="text-sm text-ink-muted mt-1 max-w-xs">{added.note}</p>
             <div className="flex-1 min-h-8" />
             <button
               type="button"

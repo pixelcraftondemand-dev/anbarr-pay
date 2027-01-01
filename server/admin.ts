@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import type { StoredUser } from './db.ts';
 import type { fundraiserAdmin } from './fundraisers.ts';
+import type { loanAdmin } from './loans.ts';
 import { guardId, UNITS, type Guard, type Queryable } from './guard.ts';
 import { decideIdCheck, getIdCheck, listIdChecks } from './idChecks.ts';
 import { listSubmittedMedia, mediaKey, readMedia } from './kycMedia.ts';
@@ -69,6 +70,8 @@ interface AdminDeps {
   clientIp: (req: Request) => string;
   /** Fundraisers: list, read reports, pause or take one down. */
   fundraisers?: ReturnType<typeof fundraiserAdmin>;
+  /** Microfinance: who may lend, and every loan. */
+  loans?: ReturnType<typeof loanAdmin>;
 }
 
 export async function accountIsHeld(store: Queryable, userId: string): Promise<boolean> {
@@ -283,6 +286,7 @@ export function createAdminRouter(deps: AdminDeps): Router {
     const idCheck = await getIdCheck(store, id);
     return res.json({
       account: toAccount(found[0]),
+      lender: (await deps.loans?.isLender(id)) ?? false,
       idCheck: idCheck ? { status: idCheck.status, note: idCheck.note, submittedAt: idCheck.submittedAt } : null,
       payments: payments.map(toPayment),
       events: events.map((e) => ({ type: e.event_type, outcome: e.outcome, detail: e.detail, createdAt: e.created_at })),
@@ -324,6 +328,27 @@ export function createAdminRouter(deps: AdminDeps): Router {
     await log(req, res, 'limits_reduced', id, 'Returned to standard limits');
     res.json({ ok: true });
   }));
+
+  // ---------------- microfinance: who may lend, and every loan ----------------
+
+  router.post('/accounts/:id/lender', run(async (req, res) => {
+    if (!deps.loans) return notFound(res);
+    const id = text(req.params.id, 60);
+    const problem = await deps.loans.setLender(id, true);
+    if (problem) return res.status(400).json({ error: problem });
+    await log(req, res, 'lender_added', id, 'Can approve loans from their wallet');
+    return res.json({ ok: true });
+  }));
+
+  router.delete('/accounts/:id/lender', run(async (req, res) => {
+    if (!deps.loans) return notFound(res);
+    const id = text(req.params.id, 60);
+    await deps.loans.setLender(id, false);
+    await log(req, res, 'lender_removed', id, 'Can no longer approve loans');
+    return res.json({ ok: true });
+  }));
+
+  router.get('/loans', run(async (_req, res) => res.json(deps.loans ? await deps.loans.list() : { lenders: 0, loans: [] })));
 
   // ---------------- ID checks: higher limits only after a person has looked at the ID ----------------
 

@@ -24,6 +24,7 @@ import {
 const FundraisersHome = lazy(() =>
   import('../fundraisers/FundraisersHome').then((m) => ({ default: m.FundraisersHome })),
 );
+const LoansHome = lazy(() => import('../loans/LoansHome').then((m) => ({ default: m.LoansHome })));
 const OsusuHome = lazy(() => import('../osusu/OsusuHome').then((m) => ({ default: m.OsusuHome })));
 const WalletActionModal = lazy(() =>
   import('../modals/WalletActionModal').then((m) => ({ default: m.WalletActionModal })),
@@ -1200,10 +1201,10 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
         </Suspense>
       )}
 
-      {tab === 'microfinance' && !FEATURES.microfinance && (
-        <ComingSoon title="Microfinance" icon="storefront">
-          Buy stock or tools for your business now and pay back in small parts, with no interest. It opens when a licensed lender joins Anbarr Pay.
-        </ComingSoon>
+      {tab === 'microfinance' && (
+        <Suspense fallback={<div className="h-64 rounded-3xl bg-surface-muted animate-pulse" />}>
+          <LoansHome snapshot={snapshot} onSnapshotUpdate={onSnapshotUpdate} onSignIn={() => setShowAuthModal(true)} onOpenId={() => setTab('banking')} />
+        </Suspense>
       )}
 
       {tab === 'insurance' && !FEATURES.insurance && (

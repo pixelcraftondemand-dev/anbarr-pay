@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AuthGate } from '../AuthGate';
+import { BankCardsPanel } from '../cards/BankCardsPanel';
 import { ComingSoon } from '../ComingSoon';
 import { FEATURES } from '../../lib/features';
 import { SecurityChallengeContext, SecurityChallengeModal } from '../SecurityChallengeModal';
@@ -1239,6 +1240,7 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
         {/* LEFT COLUMN: Empty "+" State OR Focused Card Carousel + Actions */}
         <div className="lg:col-span-5 space-y-5">
+          {snapshot && <BankCardsPanel snapshot={snapshot} onSnapshotUpdate={onSnapshotUpdate} />}
           {!activeCard && !FEATURES.newCards ? (
             /* Cards are not on sale yet: say so here, instead of a button that opens an empty page. */
             <ComingSoon title="Anbarr Pay cards" icon="credit_card">

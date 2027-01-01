@@ -495,8 +495,8 @@ export const GatewayCheckoutScreen: React.FC = () => {
                   ) : snapshot.user.balance < session.amount ? (
                     <div className="space-y-3">
                       <div role="status" className="p-3.5 rounded-xl bg-warning-soft text-xs font-medium text-ink leading-relaxed">
-                        You need {formatSLE(session.amount - snapshot.user.balance)} more to pay this order. Add it from
-                        Orange Money or Afrimoney here: you dial one code, approve with your PIN, and come straight back.
+                        You need {formatSLE(session.amount - snapshot.user.balance)} more to pay this order. Add it here
+                        from Orange Money, Afrimoney or your bank card, then come straight back.
                       </div>
                       <button
                         type="button"
@@ -504,7 +504,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
                         className="w-full h-12 rounded-2xl bg-primary hover:bg-primary-hover text-on-primary text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                       >
                         <span className="material-symbols-outlined text-[20px]" aria-hidden="true">add</span>
-                        <span>Add {formatSLE(session.amount - snapshot.user.balance)} from mobile money</span>
+                        <span>Add {formatSLE(session.amount - snapshot.user.balance)}</span>
                       </button>
                     </div>
                   ) : (

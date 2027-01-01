@@ -324,15 +324,15 @@ export const GatewayCheckoutScreen: React.FC = () => {
 
     return (
       <>
-        <div className="pt-2 text-center">
+        <div className="pt-2 short:pt-0 text-center">
           <p className="text-lg text-ink-muted">Pay {shop}</p>
-          <h1 className="font-display text-[2.5rem] leading-tight font-bold text-ink tabular-nums">{formatSLE(session.amount)}</h1>
+          <h1 className="font-display text-[2.5rem] short:text-[2rem] leading-tight font-bold text-ink tabular-nums">{formatSLE(session.amount)}</h1>
           <p className="mt-0.5 text-base text-ink-muted">
             {session.title}
             {session.reference && !session.title.includes(session.reference) && ` · ${session.reference}`}
           </p>
         </div>
-        <div className="mt-5 border-t border-border pt-5">{todo(session)}</div>
+        <div className="mt-4 border-t border-border pt-4 sm:mt-5 sm:pt-5 short:mt-2.5 short:pt-2.5">{todo(session)}</div>
       </>
     );
   };
@@ -393,7 +393,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
         );
       }
       return (
-        <div className="space-y-5">
+        <div className="space-y-5 short:space-y-2.5">
           {person}
           {said}
           {bad}
@@ -487,9 +487,9 @@ export const GatewayCheckoutScreen: React.FC = () => {
   };
 
   return (
-    <div className="min-h-dvh bg-surface-card text-ink sm:bg-surface sm:py-10">
+    <div className="min-h-dvh pt-phone pb-phone bg-surface-card text-ink sm:bg-surface sm:py-10">
       <main className="mx-auto w-full max-w-md bg-surface-card sm:rounded-3xl sm:border sm:border-border">
-        <header className="flex h-16 items-center justify-between pr-2 pl-5">
+        <header className="flex h-16 short:h-12 items-center justify-between pr-2 pl-5">
           <span className="inline-flex items-center gap-2.5 font-display text-base font-semibold text-ink">
             {open && step === 'app' ? (
               <button
@@ -514,7 +514,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
             <Icon name="close" />
           </button>
         </header>
-        <div className="px-5 pb-8">{page()}</div>
+        <div className="px-5 pb-3 sm:pb-8">{page()}</div>
       </main>
 
       {adding && wallet && (

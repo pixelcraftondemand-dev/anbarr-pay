@@ -1137,7 +1137,7 @@ export const AdminConsole: React.FC<{ onExit: () => void }> = ({ onExit }) => {
 
   if (!pass) {
     return (
-      <div className="min-h-screen bg-surface">
+      <div className="min-h-screen pt-phone pb-phone bg-surface">
         {header}
         <main className="mx-auto max-w-sm px-4 pt-20">
           <form onSubmit={unlock} className="space-y-4">
@@ -1169,9 +1169,9 @@ export const AdminConsole: React.FC<{ onExit: () => void }> = ({ onExit }) => {
   }
 
   return (
-    <div className="min-h-screen bg-surface">
+    <div className="min-h-screen pt-phone pb-phone bg-surface">
       {header}
-      <nav aria-label="Admin sections" className="sticky top-0 z-30 border-b border-border bg-surface-card">
+      <nav aria-label="Admin sections" className="sticky top-phone z-30 border-b border-border bg-surface-card">
         <div className="mx-auto flex max-w-6xl gap-5 overflow-x-auto px-4 sm:px-6 lg:px-8">
           {TABS.map((t) => (
             <button

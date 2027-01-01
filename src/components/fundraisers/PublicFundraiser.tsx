@@ -13,8 +13,8 @@ export const PublicFundraiser: React.FC<{
     window.location.href = `/?fundraiser=${encodeURIComponent(fundraiserId)}`;
   };
   return (
-    <div className="min-h-screen flex flex-col bg-surface text-ink antialiased">
-      <header className="sticky top-0 z-40 bg-surface/90 backdrop-blur border-b border-border">
+    <div className="min-h-screen pt-phone pb-phone flex flex-col bg-surface text-ink antialiased">
+      <header className="sticky top-phone z-40 bg-surface/90 backdrop-blur border-b border-border">
         <div className="mx-auto max-w-5xl h-16 px-4 sm:px-6 flex items-center justify-between gap-3">
           <a href="/" className="inline-flex items-center gap-2.5 font-display text-lg font-bold tracking-tight text-ink">
             <img src="/icon.svg" alt="" className="w-7 h-7 rounded-lg" />

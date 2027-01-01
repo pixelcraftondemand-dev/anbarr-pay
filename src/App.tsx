@@ -462,7 +462,7 @@ export default function App() {
 
   if (!snapshot) {
     return (
-      <div className="min-h-screen flex flex-col bg-surface text-ink antialiased transition-colors">
+      <div className="min-h-screen pt-phone pb-phone flex flex-col bg-surface text-ink antialiased transition-colors">
         <OfflineIndicator />
         <AuthEntryScreen
           reason={link.reason}
@@ -510,7 +510,7 @@ export default function App() {
         </div>
       )}
 
-      <div className={`min-h-screen flex flex-col ${onTab ? 'pb-20' : 'pb-safe'} md:pb-0`}>
+      <div className={`min-h-screen pt-phone flex flex-col ${onTab ? 'pb-tabs' : 'pb-safe'} md:pb-phone`}>
         <Navbar tabs={tabs} current={tab} onOpen={openTab} />
 
         <main className="flex-1">
@@ -587,7 +587,7 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className={`no-print fixed ${onTab ? 'bottom-22' : 'bottom-6'} md:bottom-6 left-1/2 -translate-x-1/2 z-50 w-max max-w-[calc(100vw-2rem)] px-5 py-3 rounded-2xl bg-ink text-surface text-base font-semibold text-center shadow-xl`}
+          className={`no-print fixed ${onTab ? 'bottom-[calc(env(safe-area-inset-bottom,0px)+5.75rem)]' : 'bottom-[calc(env(safe-area-inset-bottom,0px)+1.5rem)]'} md:bottom-6 left-1/2 -translate-x-1/2 z-50 w-max max-w-[calc(100vw-2rem)] px-5 py-3 rounded-2xl bg-ink text-surface text-base font-semibold text-center shadow-xl`}
         >
           {toast.message}
         </div>

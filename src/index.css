@@ -1,5 +1,7 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
+/* Small phones, where every line counts if the PIN keys are to fit without scrolling. */
+@custom-variant short (@media (max-height: 640px));
 
 /* "Lumley": sea-teal and coral on white, after the water at Lumley Beach. Lexend for headings
    and money (its digits are even-width with tabular-nums), Atkinson Hyperlegible Next for text,
@@ -125,8 +127,50 @@
   }
 }
 
-.pb-safe {
-  padding-bottom: max(env(safe-area-inset-bottom, 0px), 10px);
+/* The phone keeps two strips for itself: its clock at the top and its own buttons at the bottom.
+   Every page, sheet and bar stays clear of both. The bottom one can grow while the browser's bars
+   slide away; pages leave room for its largest size ("max"), so they do not jump as people scroll. */
+body::before {
+  /* Behind the clock, so its white letters can always be read. */
+  content: "";
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 100;
+  height: env(safe-area-inset-top, 0px);
+  background: #0e6e6b;
+}
+
+@utility pt-phone {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+@utility top-phone {
+  top: env(safe-area-inset-top, 0px);
+}
+
+@utility pb-phone {
+  padding-bottom: env(safe-area-max-inset-bottom, env(safe-area-inset-bottom, 0px));
+}
+
+/* A little more than the phone's buttons need, so nobody presses the wrong one. */
+@utility pb-safe {
+  padding-bottom: calc(env(safe-area-max-inset-bottom, env(safe-area-inset-bottom, 0px)) + 10px);
+}
+
+/* How much of the screen's height is really free. The PIN keys take their size from it. */
+@utility phone-room {
+  --room: calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+}
+
+/* The end of a page that has the tabs over its bottom. */
+@utility pb-tabs {
+  padding-bottom: calc(env(safe-area-max-inset-bottom, env(safe-area-inset-bottom, 0px)) + 5.5rem);
+}
+
+/* A bar fixed to the bottom: its colour goes down to the edge, and what is on it stays 10px clear. */
+@utility phone-bar {
+  bottom: calc(env(safe-area-inset-bottom, 0px) - env(safe-area-max-inset-bottom, 36px));
+  padding-bottom: calc(env(safe-area-max-inset-bottom, 36px) + 10px);
 }
 
 @keyframes anbarr-pin-shake {

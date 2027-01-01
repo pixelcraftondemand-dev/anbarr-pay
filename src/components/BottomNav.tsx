@@ -10,7 +10,7 @@ interface BottomNavProps {
 }
 
 export const BottomNav: React.FC<BottomNavProps> = ({ tabs, current, onOpen }) => (
-  <nav aria-label="Main" className="no-print md:hidden fixed bottom-0 inset-x-0 z-40 bg-surface-card border-t border-border pb-safe">
+  <nav aria-label="Main" className="no-print md:hidden fixed inset-x-0 phone-bar z-40 bg-surface-card border-t border-border">
     <div className="mx-auto flex h-18 max-w-md px-2">
       {tabs.map((tab) => {
         const active = tab.id === current;

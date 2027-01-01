@@ -323,7 +323,7 @@ export const FundraiserPage: React.FC<FundraiserPageProps> = ({
 
       {/* On phones the button stays in reach while reading. */}
       {canGive && (
-        <div className="fixed inset-x-0 bottom-0 z-30 border-t border-border bg-surface px-5 pt-3 pb-safe lg:hidden">
+        <div className="fixed inset-x-0 phone-bar z-30 border-t border-border bg-surface px-5 pt-3 lg:hidden">
           <div className="mx-auto max-w-lg pb-3">
             <MainButton onClick={() => setGiving(true)}>Give</MainButton>
           </div>

@@ -205,14 +205,14 @@ export const LockScreen: React.FC<LockScreenProps> = ({
   return (
     <div
       {...(onCancelChange && { role: 'dialog', 'aria-modal': true, 'aria-label': headingText })}
-      className="fixed inset-0 z-50 h-[100dvh] w-full overflow-y-auto bg-surface text-ink"
+      className="fixed inset-0 z-50 h-[100dvh] w-full pt-phone overflow-y-auto bg-surface text-ink"
     >
       {onCancelChange && (
         <button
           type="button"
           aria-label="Back"
           onClick={onCancelChange}
-          className="absolute top-2 left-2 flex h-12 w-12 items-center justify-center rounded-full text-ink hover:bg-surface-muted cursor-pointer"
+          className="absolute top-[calc(env(safe-area-inset-top,0px)+0.5rem)] left-2 flex h-12 w-12 items-center justify-center rounded-full text-ink hover:bg-surface-muted cursor-pointer"
         >
           <span className="material-symbols-outlined text-[26px]" aria-hidden="true">
             arrow_back
@@ -223,7 +223,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
         <div className="pt-[clamp(20px,6dvh,56px)] flex flex-col items-center justify-start text-center">
           <img src="/icon.svg" alt="" width="48" height="48" className="w-12 h-12 shrink-0" />
 
-          <h1 className="mt-5 font-display text-2xl font-semibold leading-tight text-ink">
+          <h1 className="mt-5 short:mt-3 font-display text-2xl font-semibold leading-tight text-ink">
             {headingText}
           </h1>
 
@@ -231,7 +231,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
             {helperText}
           </p>
 
-          <div className="mt-6">
+          <div className="mt-6 short:mt-3">
             <PinDots
               length={lock.pinLength}
               filledCount={lock.digits.length}
@@ -247,7 +247,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
         </div>
 
         {/* Bottom section: 3x4 keypad + Forgot PIN? */}
-        <div className="pb-4 sm:pb-6 flex flex-col items-center">
+        <div className="sm:pb-6 flex flex-col items-center">
           {lock.requiresFullLogin || lock.accountNotFound ? (
             <div className="w-full max-w-[300px] pb-8 space-y-3 text-center">
               <button

@@ -11,7 +11,7 @@ interface NavbarProps {
 
 /** The same tabs as on phones, at the top of wide screens. */
 export const Navbar: React.FC<NavbarProps> = ({ tabs, current, onOpen }) => (
-  <header className="no-print hidden md:block sticky top-0 z-40 w-full bg-surface-card border-b border-border">
+  <header className="no-print hidden md:block sticky top-phone z-40 w-full bg-surface-card border-b border-border">
     <div className="mx-auto flex h-16 max-w-5xl items-center justify-between gap-8 px-6">
       <button
         type="button"

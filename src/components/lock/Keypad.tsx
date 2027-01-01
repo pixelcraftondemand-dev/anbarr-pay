@@ -88,10 +88,10 @@ export const Keypad: React.FC<KeypadProps> = ({
   return (
     <div
       // The keys shrink with the height of the phone, so the whole keypad always fits.
-      className={`grid grid-cols-3 w-fit justify-items-center mx-auto select-none touch-manipulation ${
+      className={`phone-room grid grid-cols-3 w-fit justify-items-center mx-auto select-none touch-manipulation ${
         compact
-          ? 'gap-x-7 gap-y-3 [--key:clamp(48px,8.6dvh,62px)]'
-          : 'gap-x-6 gap-y-[clamp(8px,2.2dvh,18px)] [--key:clamp(54px,10.4dvh,72px)]'
+          ? 'gap-x-7 gap-y-[clamp(8px,calc(var(--room)*0.0165),12px)] [--key:clamp(48px,calc(var(--room)*0.086),62px)]'
+          : 'gap-x-6 gap-y-[clamp(8px,calc(var(--room)*0.022),18px)] [--key:clamp(54px,calc(var(--room)*0.104),72px)]'
       }`}
       role="group"
       aria-label="PIN keypad"

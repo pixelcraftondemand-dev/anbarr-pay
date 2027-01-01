@@ -652,8 +652,8 @@ export const InfoPage: React.FC<InfoPageProps> = ({
   };
 
   return (
-    <div className="min-h-screen bg-surface text-ink antialiased">
-      <header className="sticky top-0 z-30 border-b border-border bg-surface-card/90 backdrop-blur-md">
+    <div className="min-h-screen pt-phone pb-phone bg-surface text-ink antialiased">
+      <header className="sticky top-phone z-30 border-b border-border bg-surface-card/90 backdrop-blur-md">
         <div className="mx-auto flex h-15 max-w-3xl items-center justify-between gap-3 px-4 sm:px-6">
           <button
             type="button"

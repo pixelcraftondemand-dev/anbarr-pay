@@ -31,7 +31,7 @@ interface PageProps {
 export const Page: React.FC<PageProps> = ({ title, hint, onBack, action, inner, children }) => {
   useBackSteps(inner ? 1 : 0);
   return (
-    <div className="mx-auto w-full max-w-lg px-5 pt-3 pb-10 md:pt-8">
+    <div className={`mx-auto w-full max-w-lg px-5 pb-10 md:pt-8 ${onBack || action ? 'pt-3' : 'pt-6'}`}>
       {(onBack || action) && (
         <div className="-ml-3 mb-1 flex h-12 items-center justify-between">
           {onBack ? (
@@ -55,7 +55,7 @@ export const Page: React.FC<PageProps> = ({ title, hint, onBack, action, inner, 
 export const Cover: React.FC<{ title: string; children: React.ReactNode }> = ({ title, children }) => {
   useBackSteps(1);
   return (
-    <div role="dialog" aria-modal="true" aria-label={title} className="fixed inset-0 z-50 overflow-y-auto bg-surface">
+    <div role="dialog" aria-modal="true" aria-label={title} className="fixed inset-0 z-50 pt-phone pb-phone overflow-y-auto bg-surface">
       {children}
     </div>
   );

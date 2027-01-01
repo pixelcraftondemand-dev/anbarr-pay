@@ -45,3 +45,25 @@ test('a cash-out retried a minute ago but started hours ago is still a stuck pay
   assert.deepEqual(await rules(), [{ rule: 'stuck_payouts', severity: 'high' }]);
   assert.ok(sent.includes('stuck_payouts'));
 });
+
+test('a refund that did not reach the phone, or a second payment from an unknown phone, is its own high alert', async () => {
+  const { guard, rules, sent, store } = setup();
+  const row = (id: string, kind: string, status: string, failureReason: string | null) =>
+    store.insert('rail_movements', {
+      id, kind, user_id: 'USR-A', session_id: 'CHK-1', network: 'orange', phone: '+23276111111', amount_minor: 5_000,
+      status, idempotency_key: id, failure_reason: failureReason, created_at: ago(60_000), updated_at: ago(60_000),
+    });
+  row('RPO-OK', 'refund_payout', 'completed', null);
+  row('CHK-DUP-OK', 'checkout_collection', 'completed', 'duplicate_payment_refunded');
+  await guard.sweep();
+  assert.deepEqual(await rules(), []);
+
+  row('RPO-1', 'refund_payout', 'failed', 'The mobile-money network did not accept this refund.');
+  row('CHK-DUP', 'checkout_collection', 'completed', 'duplicate_payment_needs_refund');
+  await guard.sweep();
+  assert.deepEqual(await rules(), [
+    { rule: 'refund_not_paid', severity: 'high' },
+    { rule: 'refund_not_paid', severity: 'high' },
+  ]);
+  assert.equal(sent.filter((r) => r === 'refund_not_paid').length, 2);
+});

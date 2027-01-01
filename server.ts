@@ -1456,6 +1456,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
       if (paidByPhone && !mobileMoney.available()) {
         return { ok: false as const, status: 503, error: 'Mobile money is not connected, so this refund cannot be paid out yet.' };
       }
+      if (paidByPhone && (!sessionRecord.payerPhone || !sessionRecord.payerNetwork)) {
+        return { ok: false as const, status: 409, error: 'The phone that paid is not on record, so this refund cannot be paid out. Contact Anbarr Pay support.' };
+      }
 
       const sessionReserveMinor = toMinor(sessionRecord.reservedAmount || 0);
       const merchantReserveMinor = toMinor(merchant.reservedBalance);
@@ -1528,6 +1531,18 @@ export async function createServerApp(options: AppServerOptions = {}) {
       await db.updateCheckoutSession(sessionRecord);
       await db.insertTransaction(merchantTx);
       if (payerTx) await db.insertTransaction(payerTx);
+      // A phone payment is paid back by a Monime payout. It is written here, with the refund, so
+      // the money cannot leave the shop without a payout on record; it is sent after the commit.
+      const refundPayout = paidByPhone
+        ? await mobileMoney.queueRefundPayout({
+          merchantId: merchant.id,
+          sessionId: sessionRecord.id,
+          phone: sessionRecord.payerPhone!,
+          network: sessionRecord.payerNetwork!,
+          amount: refundAmount,
+          refundRef: merchantTx.id,
+        })
+        : null;
       await recordSecurityEvent(
         merchant.id,
         'gateway_refund',
@@ -1545,16 +1560,15 @@ export async function createServerApp(options: AppServerOptions = {}) {
         payerHandle: payerHandleText,
         cleanReason,
         nowIso,
-        paidByPhone,
+        refundPayout,
       };
     });
 
     if (res.ok === false) return res;
 
-    // A mobile-money payment is refunded to the phone that paid (Monime payout).
-    if (res.paidByPhone) {
-      await mobileMoney.startRefundPayout(res.session, res.refundAmount, res.merchantTx.id);
-    }
+    // The refund is committed from here on, so nothing below may turn it into an error: an error
+    // would free the request's idempotency key and let a retry refund a second time.
+    if (res.refundPayout) await mobileMoney.sendRefundPayout(res.refundPayout);
 
     await dispatchMerchantWebhookEvent(
       merchantId,
@@ -1572,7 +1586,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         refundedAt: res.nowIso,
       },
       res.session.id,
-    );
+    ).catch((err) => console.error(`[refund] ${res.session.id} refunded, but its webhook could not be queued:`, err));
 
     return {
       ok: true,

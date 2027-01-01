@@ -7,3 +7,9 @@ export const CARD_LIMITS = {
 
 /** "Visa •••• 4242", the same on the card list, the receipt and the staff screen. */
 export const cardTitle = (c: { scheme: string; last4: string }) => `${c.scheme === 'visa' ? 'Visa' : 'Mastercard'} •••• ${c.last4}`;
+
+/**
+ * Money added from a card can leave the wallet (spent, sent or cashed out) only this many days after
+ * it arrives, so a stolen card cannot be turned into Orange Money in minutes. See server/cardHold.ts.
+ */
+export const CARD_HOLD_DAYS = 3;

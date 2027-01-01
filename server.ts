@@ -1460,6 +1460,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
       if (paidByPhone && !mobileMoney.available()) {
         return { ok: false as const, status: 503, error: 'Mobile money is not connected, so this refund cannot be paid out yet.' };
       }
+      if (paidByPhone && (!sessionRecord.payerPhone || !sessionRecord.payerNetwork)) {
+        return { ok: false as const, status: 409, error: 'The phone that paid is not on record, so this refund cannot be paid out. Contact Anbarr Pay support.' };
+      }
 
       const sessionReserveMinor = toMinor(sessionRecord.reservedAmount || 0);
       const merchantReserveMinor = toMinor(merchant.reservedBalance);
@@ -1532,6 +1535,18 @@ export async function createServerApp(options: AppServerOptions = {}) {
       await db.updateCheckoutSession(sessionRecord);
       await db.insertTransaction(merchantTx);
       if (payerTx) await db.insertTransaction(payerTx);
+      // A phone payment is paid back by a Monime payout. It is written here, with the refund, so
+      // the money cannot leave the shop without a payout on record; it is sent after the commit.
+      const refundPayout = paidByPhone
+        ? await mobileMoney.queueRefundPayout({
+          merchantId: merchant.id,
+          sessionId: sessionRecord.id,
+          phone: sessionRecord.payerPhone!,
+          network: sessionRecord.payerNetwork!,
+          amount: refundAmount,
+          refundRef: merchantTx.id,
+        })
+        : null;
       await recordSecurityEvent(
         merchant.id,
         'gateway_refund',
@@ -1549,16 +1564,15 @@ export async function createServerApp(options: AppServerOptions = {}) {
         payerHandle: payerHandleText,
         cleanReason,
         nowIso,
-        paidByPhone,
+        refundPayout,
       };
     });
 
     if (res.ok === false) return res;
 
-    // A mobile-money payment is refunded to the phone that paid (Monime payout).
-    if (res.paidByPhone) {
-      await mobileMoney.startRefundPayout(res.session, res.refundAmount, res.merchantTx.id);
-    }
+    // The refund is committed from here on, so nothing below may turn it into an error: an error
+    // would free the request's idempotency key and let a retry refund a second time.
+    if (res.refundPayout) await mobileMoney.sendRefundPayout(res.refundPayout);
 
     await dispatchMerchantWebhookEvent(
       merchantId,
@@ -1576,7 +1590,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         refundedAt: res.nowIso,
       },
       res.session.id,
-    );
+    ).catch((err) => console.error(`[refund] ${res.session.id} refunded, but its webhook could not be queued:`, err));
 
     return {
       ok: true,
@@ -3122,6 +3136,10 @@ export async function createServerApp(options: AppServerOptions = {}) {
     if (m.kind === 'withdrawal' && m.status === 'processing' && (await mobileMoney.checkWaitingPayouts(m)) > 0) {
       m = (await db.getRailMovement(id))!;
     }
+    // A top-up the phone already approved finishes here even when Monime's webhook never comes.
+    if (m.kind === 'deposit' && m.status === 'processing' && (await mobileMoney.checkWaitingCollections({ only: m, budgetMs: 5_000 })) > 0) {
+      m = (await db.getRailMovement(id))!;
+    }
     res.json({ movement: publicMovement(m) });
   }));
 
@@ -3208,6 +3226,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
   const quickJobs = (withGuard: boolean) =>
     runQuickJobs({
       lockStore: monitorStore,
+      checkWaitingCollections: () => mobileMoney.checkWaitingCollections(),
       checkWaitingPayouts: () => mobileMoney.checkWaitingPayouts(),
       sweepUnsentPayouts: () => mobileMoney.sweepUnsentPayouts(),
       payOutRefundHolds: () =>
@@ -3223,17 +3242,22 @@ export async function createServerApp(options: AppServerOptions = {}) {
       guardSweepIfDue: withGuard && guard ? () => guard.sweepIfDue() : undefined,
     });
   // Every few minutes from a scheduler (docs/BACKGROUND_JOBS.md), with Authorization: Bearer $CRON_SECRET.
+  // A run where any job threw answers 500, so the scheduler shows it failed and emails about it.
   app.all('/api/internal/frequent-sweep', requireCronSecret, asyncHandler(async (_req, res) => {
-    res.json(await quickJobs(true));
+    const quick = await quickJobs(true);
+    res.status(quick.failed?.length ? 500 : 200).json(quick);
   }));
   // Once a day from Vercel Cron: the same jobs, plus the full money check and removing old ID photos.
   app.all('/api/internal/rail-sweep', requireCronSecret, asyncHandler(async (_req, res) => {
     const quick = await quickJobs(false);
-    await guard?.sweep().catch((err) => console.error('[guard] daily check failed:', err));
+    await guard?.sweep().catch((err) => {
+      console.error('[guard] daily check failed:', err);
+      quick.failed = [...(quick.failed ?? []), 'guard_daily'];
+    });
     if (monitorStore) {
       await purgeKycMedia(monitorStore, Date.now()).catch((err) => console.error('[kyc] old ID photos could not be removed:', err));
     }
-    res.json(quick);
+    res.status(quick.failed?.length ? 500 : 200).json(quick);
   }));
   // Operator check of the Monime connection. Never returns the token, Space id or secret.
   app.get('/api/internal/rail-status', requireCronSecret, asyncHandler(async (_req, res) => {
@@ -4438,8 +4462,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.status(404).json({ error: 'Card not found.' });
       return;
     }
+    const settings: { frozen?: boolean; monthlyLimit?: number } = {};
     if (typeof req.body?.frozen === 'boolean') {
-      card.frozen = req.body.frozen;
+      settings.frozen = req.body.frozen;
     }
     if (req.body?.monthlyLimit !== undefined) {
       const nextLimit = parsePositiveAmount(req.body.monthlyLimit, 1_000_000);
@@ -4447,10 +4472,13 @@ export async function createServerApp(options: AppServerOptions = {}) {
         res.status(400).json({ error: 'Invalid monthly limit.' });
         return;
       }
-      card.monthlyLimit = nextLimit;
+      settings.monthlyLimit = nextLimit;
     }
-    await db.updateCard(card);
-    res.json({ card: toPublicCard(card), snapshot: await buildSnapshot(user) });
+    // Settings only: writing the whole card here could put back a balance that a load or unload
+    // changed in the meantime, making or losing money.
+    await db.updateCardSettings(card.id, user.id, settings);
+    const updated = (await db.getCardByIdForUser(card.id, user.id)) ?? card;
+    res.json({ card: toPublicCard(updated), snapshot: await buildSnapshot(user) });
   }));
 
   app.post('/api/recipients', requireAuth, asyncHandler(async (req, res) => {
@@ -4984,6 +5012,21 @@ export async function createServerApp(options: AppServerOptions = {}) {
     });
   }));
 
+  /**
+   * While the buyer or the shop waits on an open checkout, asks Monime whether its phone payment
+   * finished, so it is marked paid even when the webhook never comes (and before it can expire).
+   */
+  async function finishWaitingPhonePayment(session: StoredCheckoutSession): Promise<StoredCheckoutSession> {
+    if (session.status !== 'open' || !mobileMoney.available()) return session;
+    const finished = await mobileMoney
+      .checkWaitingCollections({ sessionId: session.id, limit: 3, budgetMs: 5_000 })
+      .catch((err) => {
+        console.warn('[mobile-money] checkout payment check failed:', err);
+        return 0;
+      });
+    return finished > 0 ? ((await db.getCheckoutSessionById(session.id)) ?? session) : session;
+  }
+
   app.get('/api/v1/checkout/sessions/:sessionId', requireSecretApiKey, asyncHandler(async (req, res) => {
     const merchant = res.locals.merchantUser as StoredUser;
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
@@ -4992,6 +5035,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.status(404).json({ error: 'Checkout session not found.' });
       return;
     }
+    sessionRecord = await finishWaitingPhonePayment(sessionRecord);
     if (sessionRecord.status === 'open' && Date.now() > Date.parse(sessionRecord.expiresAt)) {
       sessionRecord = (await closeOpenSession(cleanId, true)).session ?? sessionRecord;
     }
@@ -5320,6 +5364,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.status(404).json({ error: 'Checkout session not found.' });
       return;
     }
+    sessionRecord = await finishWaitingPhonePayment(sessionRecord);
     if (sessionRecord.status === 'open' && Date.now() > Date.parse(sessionRecord.expiresAt)) {
       sessionRecord = (await closeOpenSession(cleanId, true)).session ?? sessionRecord;
     }
@@ -5696,14 +5741,20 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
 
     const payer = await findAccountByPhone(phone);
-    sessionRecord.approvalRequests = (sessionRecord.approvalRequests ?? 0) + 1;
     // Each request replaces the one before, answer included. A number without an account clears
     // it just the same, so the checkout never shows whether a number has one.
     const known = Boolean(payer && payer.id !== sessionRecord.merchantId);
-    sessionRecord.approvalUserId = known ? payer!.id : undefined;
-    sessionRecord.approvalRequestedAt = known ? new Date().toISOString() : undefined;
-    sessionRecord.approvalDeclined = false;
-    await db.updateCheckoutSession(sessionRecord);
+    // Only the approval fields, and only while the checkout is open: it may have been paid since it
+    // was read, and writing the whole row back would reopen it.
+    const stillOpen = await db.updateCheckoutApproval(sessionRecord.id, {
+      approvalRequests: (sessionRecord.approvalRequests ?? 0) + 1,
+      approvalUserId: known ? payer!.id : null,
+      approvalRequestedAt: known ? new Date().toISOString() : null,
+      approvalDeclined: false,
+    });
+    if (!stillOpen) {
+      return { status: 400, body: { error: 'This checkout is no longer open. Go back to the shop and start again.' } };
+    }
     return { status: 200, body: { sent: true, expiresAt: sessionRecord.expiresAt } };
   };
 
@@ -5780,8 +5831,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
     if (sessionRecord.status === 'open') {
-      sessionRecord.approvalDeclined = true;
-      await db.updateCheckoutSession(sessionRecord);
+      // A no-op if it was paid in the meantime, instead of reopening it.
+      await db.updateCheckoutApproval(sessionRecord.id, { approvalDeclined: true });
     }
     res.json({ declined: true });
   }));

@@ -185,6 +185,14 @@ export class MemoryAnbarrDatabase {
     this.railMovements.set(m.id, clone(m));
   }
 
+  public async setRailMovementProviderRef(id: string, providerRef: string, at: string): Promise<boolean> {
+    const m = this.railMovements.get(id);
+    if (!m || m.providerRef) return false;
+    m.providerRef = providerRef;
+    m.updatedAt = at;
+    return true;
+  }
+
   public async getRailMovement(id: string): Promise<StoredRailMovement | null> {
     const m = this.railMovements.get(id);
     return m ? clone(m) : null;
@@ -234,6 +242,28 @@ export class MemoryAnbarrDatabase {
       .filter((m) => (!userId || m.userId === userId) && (m.kind === 'withdrawal' || m.kind === 'refund_payout') && m.status === 'processing' && m.providerRef)
       .slice(0, limit)
       .map((m) => clone(m));
+  }
+
+  public async listWaitingCollections(beforeIso: string, limit = 50, where: { userId?: string; sessionId?: string } = {}): Promise<StoredRailMovement[]> {
+    return Array.from(this.railMovements.values())
+      .filter(
+        (m) =>
+          (m.kind === 'deposit' || m.kind === 'checkout_collection' || m.kind === 'fundraiser_donation') &&
+          m.status === 'processing' &&
+          m.providerRef &&
+          m.network !== 'card' &&
+          m.updatedAt < beforeIso &&
+          (!where.userId || m.userId === where.userId) &&
+          (!where.sessionId || m.sessionId === where.sessionId),
+      )
+      .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
+      .slice(0, limit)
+      .map((m) => clone(m));
+  }
+
+  public async touchRailMovement(id: string, at: string): Promise<void> {
+    const m = this.railMovements.get(id);
+    if (m) m.updatedAt = at;
   }
 
   public async claimRailWebhookEvent(provider: string, eventId: string): Promise<boolean> {
@@ -1031,6 +1061,17 @@ export class MemoryAnbarrDatabase {
     this.cards.set(card.id, clone(card));
   }
 
+  public async updateCardSettings(
+    cardId: string,
+    userId: string,
+    settings: { frozen?: boolean; monthlyLimit?: number },
+  ): Promise<void> {
+    const card = this.cards.get(cardId);
+    if (!card || card.userId !== userId) return;
+    if (settings.frozen !== undefined) card.frozen = Boolean(settings.frozen);
+    if (settings.monthlyLimit !== undefined) card.monthlyLimit = settings.monthlyLimit;
+  }
+
   public async updateCard(card: StoredCard): Promise<void> {
     this.cards.set(card.id, clone(card));
   }
@@ -1112,6 +1153,24 @@ export class MemoryAnbarrDatabase {
 
   public async insertCheckoutSession(s: StoredCheckoutSession): Promise<void> {
     this.checkoutSessions.set(s.id, clone(s));
+  }
+
+  public async updateCheckoutApproval(
+    id: string,
+    fields: {
+      approvalUserId?: string | null;
+      approvalRequestedAt?: string | null;
+      approvalRequests?: number;
+      approvalDeclined?: boolean;
+    },
+  ): Promise<boolean> {
+    const s = this.checkoutSessions.get(id);
+    if (!s || s.status !== 'open') return false;
+    if (fields.approvalUserId !== undefined) s.approvalUserId = fields.approvalUserId ?? undefined;
+    if (fields.approvalRequestedAt !== undefined) s.approvalRequestedAt = fields.approvalRequestedAt ?? undefined;
+    if (fields.approvalRequests !== undefined) s.approvalRequests = fields.approvalRequests;
+    if (fields.approvalDeclined !== undefined) s.approvalDeclined = fields.approvalDeclined;
+    return true;
   }
 
   public async updateCheckoutSession(s: StoredCheckoutSession): Promise<void> {

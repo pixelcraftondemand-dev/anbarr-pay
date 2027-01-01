@@ -312,29 +312,26 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
         currency: 'SLE',
         idempotencyKey: `${m.kind}-${m.id}-${m.attempt}`,
       });
-      const fresh = (await db.getRailMovement(m.id))!;
-      if (!fresh.providerRef) {
-        fresh.providerRef = result.providerRef;
-        fresh.updatedAt = now();
-        await db.updateRailMovement(fresh);
-      }
+      // Only the reference and the time: the webhook or a status check may have settled this payout
+      // while the call was in flight, and a full-row write would put its old status back.
+      await db.setRailMovementProviderRef(m.id, result.providerRef, now());
       if (result.status !== 'processing') {
         await settlePayout(result.providerRef, result.status, result.failureReason);
       }
     } catch (err) {
       if (!(err instanceof RailUnavailableError)) throw err;
-      if (firstTry && m.kind === 'withdrawal' && err instanceof RailRefusedError) {
-        console.error(`[mobile-money] payout ${m.id} refused and returned to the wallet: ${err.message}`);
+      if (firstTry && (m.kind === 'withdrawal' || m.kind === 'refund_payout') && err instanceof RailRefusedError) {
+        console.error(`[mobile-money] payout ${m.id} refused on its first try: ${err.message}`);
         await applyPayoutOutcome(
           () => db.getRailMovement(m.id, { forUpdate: true }),
           'failed',
-          'The mobile-money network did not accept this payment. Your money is back in your wallet.',
+          m.kind === 'withdrawal'
+            ? 'The mobile-money network did not accept this payment. Your money is back in your wallet.'
+            : 'The mobile-money network did not accept this refund.',
         );
         return;
       }
-      const fresh = (await db.getRailMovement(m.id))!;
-      fresh.updatedAt = now();
-      await db.updateRailMovement(fresh);
+      await db.touchRailMovement(m.id, now());
       console.warn(`[mobile-money] payout ${m.id} not sent yet: ${err.message}`);
     }
   }
@@ -382,6 +379,9 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
             balanceAfter: user.balance,
           });
         }
+        if (m.kind === 'refund_payout' && m.userId && m.sessionId && !m.idempotencyKey.includes(':dup-')) {
+          await holdFailedRefund(m);
+        }
       }
       await db.updateRailMovement(m);
       return { found: true as const, changed: true, m };
@@ -407,6 +407,41 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
       ).catch(() => {});
     }
     return true;
+  }
+
+  /**
+   * A shop's refund that never reached the phone: the money left the shop's wallet but the customer
+   * has nothing, so it is held again on the checkout (the shop's reserve), the checkout can be
+   * refunded again, and the guard raises an alert. Runs inside applyPayoutOutcome's transaction,
+   * after the movement's lock (the same order as a refund: checkout, then wallet).
+   */
+  async function holdFailedRefund(m: StoredRailMovement): Promise<void> {
+    const session = await db.getCheckoutSessionById(m.sessionId!, { forUpdate: true });
+    const merchant = await db.getUserById(m.userId!, { forUpdate: true });
+    if (!session || !merchant) return;
+    const amountMinor = toMinor(m.amount);
+    merchant.reservedBalance = fromMinor(toMinor(merchant.reservedBalance) + amountMinor);
+    session.reservedAmount = fromMinor(toMinor(session.reservedAmount || 0) + amountMinor);
+    session.refundedAmount = fromMinor(Math.max(0, toMinor(session.refundedAmount || 0) - amountMinor));
+    if (session.status === 'refunded') session.status = 'paid';
+    if (session.escrow && session.escrowStatus === 'refunded') session.escrowStatus = 'held';
+    await db.updateUser(merchant);
+    await db.updateCheckoutSession(session);
+    await db.insertTransaction({
+      id: deps.newId('TXN'),
+      userId: merchant.id,
+      type: 'gateway_checkout',
+      status: 'completed',
+      amount: m.amount,
+      fee: 0,
+      direction: 'credit',
+      channel: 'anbarr',
+      counterpartyName: maskPhone(m.phone),
+      note: `Refund to ${maskPhone(m.phone)} failed, held again · ${session.title}`.slice(0, 200),
+      orderId: session.id,
+      createdAt: now(),
+      balanceAfter: merchant.balance,
+    });
   }
 
   // ---------------- checkout session paid by mobile money ----------------
@@ -621,11 +656,26 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
       // checkout_collection
       const session = (await db.getCheckoutSessionById(m.sessionId!, { forUpdate: true }))!;
       if (session.status === 'paid' || session.status === 'refunded') {
-        // Paid twice (another attempt landed first): this money goes back to the phone.
+        // Paid twice (another attempt landed first): this money goes back to the phone that paid it,
+        // which may not be the one on the checkout (that one may have paid by wallet, or from another
+        // phone). The refund payout is written here, in the same transaction, so a crash after the
+        // commit cannot leave the money with nobody: the sweep sends it.
         m.status = 'completed';
-        m.failureReason = 'duplicate_payment_refunded';
+        const canPay = Boolean(m.phone) && (m.network === 'orange' || m.network === 'africell');
+        m.failureReason = canPay ? 'duplicate_payment_refunded' : 'duplicate_payment_needs_refund';
         await db.updateRailMovement(m);
-        return { result: 'duplicate' as const, m, session };
+        const refund = canPay
+          ? await queueRefundPayout({
+            merchantId: session.merchantId,
+            sessionId: session.id,
+            phone: m.phone,
+            network: m.network,
+            amount: m.amount,
+            refundRef: `dup-${m.id}`,
+          })
+          : null;
+        if (!canPay) console.error(`[mobile-money] ${m.id} paid checkout ${session.id} twice from an unknown phone; refund it by hand.`);
+        return { result: 'duplicate' as const, m, session, refund };
       }
       const merchant = (await db.getUserById(session.merchantId, { forUpdate: true }))!;
       const amount = toMinor(session.amount);
@@ -689,8 +739,8 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
             escrowStatus: s.escrowStatus ?? null,
             paidAt: s.paidAt,
           }, s.id).catch(() => {});
-        } else if (outcome.result === 'duplicate') {
-          await startRefundPayout(s, m.amount, `dup-${m.id}`);
+        } else if (outcome.result === 'duplicate' && 'refund' in outcome && outcome.refund) {
+          await sendRefundPayout(outcome.refund);
         }
       } else if (m.kind === 'checkout_collection' && outcome.result === 'failed') {
         const s = await db.getCheckoutSessionById(m.sessionId!);
@@ -761,23 +811,52 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
   // ---------------- refund payout ----------------
 
   /** Pays a refund of a mobile-money checkout back to the phone that paid. */
-  async function startRefundPayout(session: StoredCheckoutSession, amount: number, refundRef: string) {
-    if (!session.payerPhone || !session.payerNetwork) return null;
+  /**
+   * Writes the payout that pays a refund back to a phone, without sending it. Call it inside the
+   * transaction that takes the refund from the shop, so the money never leaves the shop without a
+   * payout on record (the sweep sends any that were not sent). Null when this refund already has one.
+   */
+  async function queueRefundPayout(input: {
+    merchantId: string;
+    sessionId: string;
+    phone: string;
+    network: string;
+    amount: number;
+    refundRef: string;
+  }): Promise<StoredRailMovement | null> {
     const m = movement({
       id: deps.newId('RPO'),
       kind: 'refund_payout',
-      userId: session.merchantId,
-      sessionId: session.id,
-      network: session.payerNetwork,
-      phone: session.payerPhone,
-      amount,
+      userId: input.merchantId,
+      sessionId: input.sessionId,
+      network: input.network,
+      phone: input.phone,
+      amount: input.amount,
       fee: 0,
       status: 'processing',
-      idempotencyKey: `refund:${session.id}:${refundRef}`,
+      idempotencyKey: `refund:${input.sessionId}:${input.refundRef}`,
     });
-    if (!(await db.insertRailMovement(m))) return null;
-    await sendPayout(m);
-    return (await db.getRailMovement(m.id))!;
+    return (await db.insertRailMovement(m)) ? m : null;
+  }
+
+  /** Sends a queued refund payout. Errors are logged, not thrown: the sweep resends it. */
+  async function sendRefundPayout(m: StoredRailMovement): Promise<StoredRailMovement> {
+    await sendPayout(m, true).catch((err) =>
+      console.error(`[mobile-money] refund payout ${m.id} not sent yet:`, err instanceof Error ? err.message : err));
+    return (await db.getRailMovement(m.id)) ?? m;
+  }
+
+  async function startRefundPayout(session: StoredCheckoutSession, amount: number, refundRef: string) {
+    if (!session.payerPhone || !session.payerNetwork) return null;
+    const m = await queueRefundPayout({
+      merchantId: session.merchantId,
+      sessionId: session.id,
+      phone: session.payerPhone,
+      network: session.payerNetwork,
+      amount,
+      refundRef,
+    });
+    return m ? sendRefundPayout(m) : null;
   }
 
   /** Resends payouts the rail never answered, with the same idempotency key. */
@@ -790,12 +869,14 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
   }
 
   /**
-   * One customer's unfinished cash-outs, checked when they open the app instead of waiting for the
-   * next background run: asks Monime about accepted ones, and re-sends unanswered ones with the same key
+   * One customer's unfinished top-ups and cash-outs, checked when they open the app instead of waiting
+   * for the next background run: asks Monime about waiting top-ups and accepted cash-outs, and re-sends unanswered ones with the same key
    * (so a payout that did go through is never paid twice).
    */
   async function refreshPayoutsFor(userId: string): Promise<void> {
     if (!deps.rail) return;
+    // Top-ups first: they are what the customer is usually waiting to see.
+    await checkWaitingCollections({ userId, limit: 5, budgetMs: 3_000 });
     for (const m of await db.listWaitingPayouts(10, userId)) await checkWaitingPayouts(m);
     const before = new Date(Date.now() - 5 * 60_000).toISOString();
     for (const m of await db.listUnsentPayouts(before, 10, userId)) {
@@ -819,6 +900,52 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     return settled;
   }
 
+  /**
+   * Asks Monime about phone payments still waiting (top-ups, checkouts, donations), in case the
+   * webhook never came, and finishes them exactly as the webhook would: resolveCollection locks the
+   * movement and only acts while it is still processing, so a webhook and a check can never both
+   * credit. Each movement is looked at no more than once every {@code olderThanMs}, and a run stops
+   * after {@code budgetMs} so it cannot outlive the request or job that started it.
+   */
+  async function checkWaitingCollections(opts: {
+    only?: StoredRailMovement;
+    userId?: string;
+    sessionId?: string;
+    olderThanMs?: number;
+    limit?: number;
+    budgetMs?: number;
+  } = {}): Promise<number> {
+    const rail = deps.rail;
+    if (!rail?.collectionStatus) return 0;
+    const started = Date.now();
+    const olderThanMs = opts.olderThanMs ?? 15_000;
+    const before = new Date(Date.now() - olderThanMs).toISOString();
+    const list = opts.only
+      ? (opts.only.updatedAt < before ? [opts.only] : [])
+      : await db.listWaitingCollections(before, opts.limit ?? 50, { userId: opts.userId, sessionId: opts.sessionId });
+    let finished = 0;
+    for (const m of list) {
+      if (Date.now() - started > (opts.budgetMs ?? 90_000)) break;
+      if (m.status !== 'processing' || !m.providerRef || m.network === CARD_NETWORK) continue;
+      try {
+        const state = await rail.collectionStatus(m.providerRef);
+        if (state.providerId && state.accountId) {
+          await notePayer(m.providerRef, state.providerId, state.accountId);
+        }
+        if (SUCCESS.has(state.status) || FAILURE.has(state.status)) {
+          const result = await resolveCollection(m.providerRef, state.status, state.amountMinor ?? -1, state.currency ?? '');
+          if (result === 'succeeded' || result === 'failed' || result === 'duplicate') finished += 1;
+        } else {
+          await db.touchRailMovement(m.id, now());
+        }
+      } catch (err) {
+        console.warn(`[mobile-money] could not check payment ${m.id}:`, err instanceof Error ? err.message : err);
+        await db.touchRailMovement(m.id, now()).catch(() => {});
+      }
+    }
+    return finished;
+  }
+
   return {
     available: () => Boolean(deps.rail),
     live: () => Boolean(deps.rail?.live),
@@ -832,8 +959,11 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     settlePayout,
     releaseEscrow,
     startRefundPayout,
+    queueRefundPayout,
+    sendRefundPayout,
     sweepUnsentPayouts,
     checkWaitingPayouts,
+    checkWaitingCollections,
     refreshPayoutsFor,
     idempotencyKeyFrom: (raw: unknown) => {
       const key = String(raw ?? '').trim();

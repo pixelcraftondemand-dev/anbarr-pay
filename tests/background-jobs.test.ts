@@ -99,12 +99,47 @@ for (const [label, makeStore] of [
         },
       });
       const result = await runQuickJobs(broken.deps);
-      // One job failing does not stop the others.
-      assert.deepEqual(result, { skipped: false, settled: 1, resent: 1, refundHolds: null, webhooks: 2 });
+      // One job failing does not stop the others, and the run says which jobs failed.
+      assert.deepEqual(result, {
+        skipped: false, settled: 1, resent: 1, refundHolds: null, webhooks: 2, failed: ['refund_holds', 'guard'],
+      });
       assert.equal((await runQuickJobs(fakeJobs(store).deps)).skipped, false);
     });
   });
 }
+
+describe('waiting phone payments', () => {
+  it('are checked first, before payouts, and counted', async () => {
+    const order: string[] = [];
+    const { deps } = fakeJobs(null, {
+      checkWaitingCollections: async () => {
+        order.push('collections');
+        return 3;
+      },
+      checkWaitingPayouts: async () => {
+        order.push('payouts');
+        return 0;
+      },
+    });
+    const result = await runQuickJobs(deps);
+    assert.equal(result.collections, 3);
+    assert.deepEqual(order, ['collections', 'payouts']);
+    assert.equal(result.failed, undefined);
+  });
+
+  it('that cannot be checked are reported as failed without stopping the other jobs', async () => {
+    const { deps, calls } = fakeJobs(null, {
+      checkWaitingCollections: async () => {
+        throw new Error('Monime could not be reached.');
+      },
+    });
+    const result = await runQuickJobs(deps);
+    assert.equal(result.collections, 0);
+    assert.deepEqual(result.failed, ['collections']);
+    assert.equal(calls.checked, 1);
+    assert.equal(calls.resent, 1);
+  });
+});
 
 describe('the shared lease', () => {
   it('is taken over after the lease time if a run died without freeing it', async () => {

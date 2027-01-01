@@ -56,6 +56,18 @@ export interface CardPaymentState {
   card?: { scheme: 'visa' | 'mastercard'; last4: string };
 }
 
+/** What the rail says about a payment code, for when its webhook never came. */
+export interface CollectionState {
+  /** Monime's own word: pending, processing, completed, expired or cancelled. */
+  status: string;
+  /** What was paid (or, before payment, what the code asks for). */
+  amountMinor?: number;
+  currency?: string;
+  /** Who paid, once someone has: the provider id (m17, m18) and their number. */
+  providerId?: string;
+  accountId?: string;
+}
+
 export interface PayoutResult {
   providerRef: string;
   status: 'processing' | 'completed' | 'failed';
@@ -79,6 +91,8 @@ export interface MobileMoneyRail {
   payout(req: PayoutRequest): Promise<PayoutResult>;
   /** Where a payout stands now, for when its webhook never came. */
   payoutStatus?(providerRef: string): Promise<PayoutResult>;
+  /** Where a payment code stands now, for when its webhook never came. */
+  collectionStatus?(providerRef: string): Promise<CollectionState>;
   /** A page of the rail's own where the person types their card. We never see the number. */
   startCardPayment?(req: CardPaymentRequest): Promise<{ providerRef: string; url: string }>;
   cardPaymentState?(providerRef: string): Promise<CardPaymentState>;
@@ -410,6 +424,35 @@ export class MonimeRail implements MobileMoneyRail {
         if (p.status === 'completed' && (scheme === 'visa' || scheme === 'mastercard') && /^\d{4}$/.test(last4)) state.card = { scheme, last4 };
       }
     }
+    return state;
+  }
+
+  /**
+   * GET /v1/payment-codes/{id}: the same payment code the webhooks describe, with its status and,
+   * once paid, processedPaymentData (amount, provider and number). A one-time code is for one exact
+   * amount, so the code's own amount stands in when Monime leaves processedPaymentData out.
+   */
+  async collectionStatus(providerRef: string): Promise<CollectionState> {
+    const code = ((await this.read(`/v1/payment-codes/${encodeURIComponent(providerRef)}`)) ?? {}) as {
+      status?: unknown;
+      amount?: { currency?: unknown; value?: unknown };
+      processedPaymentData?: {
+        amount?: { currency?: unknown; value?: unknown };
+        channelData?: { providerId?: unknown; accountId?: unknown };
+      };
+    };
+    const status = typeof code.status === 'string' ? code.status.trim().toLowerCase() : '';
+    if (!status) throw new RailUnavailableError('Monime returned a payment code with no status.');
+    const paid = code.processedPaymentData ?? {};
+    const amount = paid.amount && Number.isFinite(Number(paid.amount.value)) ? paid.amount : code.amount;
+    const state: CollectionState = { status };
+    if (amount && Number.isFinite(Number(amount.value))) {
+      state.amountMinor = Number(amount.value);
+      state.currency = String(amount.currency ?? '');
+    }
+    const channel = paid.channelData ?? {};
+    if (typeof channel.providerId === 'string' && channel.providerId) state.providerId = channel.providerId;
+    if (typeof channel.accountId === 'string' && channel.accountId) state.accountId = channel.accountId;
     return state;
   }
 

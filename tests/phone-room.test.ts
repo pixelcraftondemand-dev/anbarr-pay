@@ -18,6 +18,8 @@ test('Every page, sheet and bar stays clear of the phone\u2019s clock and its ow
     for (const [, classes] of fs.readFileSync(file, 'utf8').matchAll(/className=\{?["'`]([^"'`]*)/g)) {
       const has = (name: string) => classes.split(/\s+/).includes(name);
       const say = (what: string) => wrong.push(`${path.basename(file)}: ${what} | ${classes.slice(0, 60)}`);
+      // The phone app cannot answer env(), so only index.css asks for it, next to what the app works out.
+      if (classes.includes('env(safe-area')) say('use the classes in index.css');
       if ((has('sticky') || has('fixed')) && has('top-0')) say('use top-phone');
       if (has('fixed') && has('bottom-0')) say('use phone-bar');
       if (has('fixed') && has('inset-0') && has('overflow-y-auto') && !has('pt-phone')) say('a full screen needs pt-phone');

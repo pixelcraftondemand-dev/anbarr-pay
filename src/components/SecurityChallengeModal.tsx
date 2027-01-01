@@ -185,7 +185,7 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({ 
       aria-modal="true"
       aria-labelledby="confirm-title"
     >
-      <div className="relative w-full max-w-md max-h-[calc(100dvh-env(safe-area-inset-top,0px))] overflow-y-auto bg-surface-card rounded-t-3xl sm:rounded-3xl px-6 pt-6 pb-safe sm:pb-6">
+      <div className="relative w-full max-w-md max-h-phone overflow-y-auto bg-surface-card rounded-t-3xl sm:rounded-3xl px-6 pt-6 pb-safe sm:pb-6">
         <button
           type="button"
           aria-label="Close"

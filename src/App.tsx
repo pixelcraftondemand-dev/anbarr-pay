@@ -587,7 +587,7 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className={`no-print fixed ${onTab ? 'bottom-[calc(env(safe-area-inset-bottom,0px)+5.75rem)]' : 'bottom-[calc(env(safe-area-inset-bottom,0px)+1.5rem)]'} md:bottom-6 left-1/2 -translate-x-1/2 z-50 w-max max-w-[calc(100vw-2rem)] px-5 py-3 rounded-2xl bg-ink text-surface text-base font-semibold text-center shadow-xl`}
+          className={`no-print fixed ${onTab ? 'above-tabs' : 'above-phone'} md:bottom-6 left-1/2 -translate-x-1/2 z-50 w-max max-w-[calc(100vw-2rem)] px-5 py-3 rounded-2xl bg-ink text-surface text-base font-semibold text-center shadow-xl`}
         >
           {toast.message}
         </div>

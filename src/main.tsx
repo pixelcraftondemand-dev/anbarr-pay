@@ -2,6 +2,7 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
+import { fitPhoneApp } from './lib/nativeApp';
 // Served from this site; vite.config.ts preloads the two the sign-in screen needs first.
 import '@fontsource-variable/lexend/wght.css';
 import '@fontsource-variable/atkinson-hyperlegible-next/wght.css';
@@ -29,6 +30,7 @@ if (import.meta.env.PROD) {
     });
 }
 
+fitPhoneApp();
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <App />

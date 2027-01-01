@@ -1,12 +1,19 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { closeTopmost, dialHref, isNativeAppAgent } from '../src/lib/nativeApp.ts';
+import { closeTopmost, dialHref, isNativeAppAgent, roomForBars, USUAL_BARS } from '../src/lib/nativeApp.ts';
 
 describe('phone app', () => {
   it('knows the app from an ordinary phone browser', () => {
     const chrome = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/143.0 Mobile Safari/537.36';
     assert.equal(isNativeAppAgent(chrome), false);
     assert.equal(isNativeAppAgent(`${chrome} AnbarrPayApp/1.0`), true);
+  });
+
+  it('leaves room for the clock and the phone\u2019s buttons only when the page lies under them', () => {
+    const none = { top: 0, bottom: 0 };
+    assert.deepEqual(roomForBars(0, 800, 800), USUAL_BARS, 'the page fills the screen and the phone says nothing');
+    assert.deepEqual(roomForBars(0, 800, 712), none, 'the app already stops at the bars');
+    assert.deepEqual(roomForBars(72, 800, 800), none, 'the phone says how big they are, so the page knows already');
   });
 
   it('writes a dial code the dialler reads whole', () => {

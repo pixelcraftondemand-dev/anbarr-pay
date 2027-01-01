@@ -212,7 +212,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
           type="button"
           aria-label="Back"
           onClick={onCancelChange}
-          className="absolute top-[calc(env(safe-area-inset-top,0px)+0.5rem)] left-2 flex h-12 w-12 items-center justify-center rounded-full text-ink hover:bg-surface-muted cursor-pointer"
+          className="absolute top-[calc(var(--clock)+0.5rem)] left-2 flex h-12 w-12 items-center justify-center rounded-full text-ink hover:bg-surface-muted cursor-pointer"
         >
           <span className="material-symbols-outlined text-[26px]" aria-hidden="true">
             arrow_back

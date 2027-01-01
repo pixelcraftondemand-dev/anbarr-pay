@@ -290,18 +290,30 @@ export class MonimeRail implements MobileMoneyRail {
         return { status: 0, body: {} as { result?: unknown } };
       }
     };
-    const [momos, codes, payouts, cards] = await Promise.all([
+    const [momos, codes, payouts, cards, banks] = await Promise.all([
       get('/v1/momos?country=SL'),
       get('/v1/payment-codes?limit=1'),
       get('/v1/payouts?limit=1'),
       get('/v1/checkout-sessions?limit=1'),
+      get('/v1/banks?country=SL'),
     ]);
     const list = Array.isArray(momos.body.result) ? (momos.body.result as Record<string, unknown>[]) : [];
     return {
       mode: this.live ? 'live' : 'test',
       configuredProviders: this.config.providerIds,
       providers: list.map((m) => ({ id: m.providerId ?? m.id, name: m.name })),
-      httpStatus: { providers: momos.status, paymentCodes: codes.status, payouts: payouts.status, cardPayments: cards.status },
+      // Which banks Monime can take a payment from (canPayFrom) or pay out to, for a future bank top-up.
+      banks: (Array.isArray(banks.body.result) ? (banks.body.result as Record<string, unknown>[]) : []).map((b) => {
+        const features = (b.featureSet ?? {}) as { payment?: { canPayFrom?: unknown }; payout?: { canPayTo?: unknown } };
+        return {
+          id: b.providerId ?? b.id,
+          name: b.name,
+          active: (b.status as { active?: unknown } | undefined)?.active === true,
+          canPayFrom: features.payment?.canPayFrom === true,
+          canPayTo: features.payout?.canPayTo === true,
+        };
+      }),
+      httpStatus: { providers: momos.status, paymentCodes: codes.status, payouts: payouts.status, cardPayments: cards.status, banks: banks.status },
     };
   }
 

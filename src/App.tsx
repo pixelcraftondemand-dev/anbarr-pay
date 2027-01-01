@@ -1,4 +1,4 @@
-import React, { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Navbar } from './components/Navbar';
 import { BottomNav } from './components/BottomNav';
 import { Footer } from './components/Footer';
@@ -102,8 +102,10 @@ export default function App() {
   const [pendingPayCode, setPendingPayCode] = useState<string | null>(null);
   const [publicFundraiserId] = useState<string | null>(() => fundraiserIdInPath());
   const [pendingFundraiserId, setPendingFundraiserId] = useState<string | null>(null);
+  const [pendingFundraiserWithdraw, setPendingFundraiserWithdraw] = useState(false);
   const [isFundraiserDirectory] = useState(() => isFundraiserDirectoryPath());
   const [openFundraisersTab, setOpenFundraisersTab] = useState(false);
+  const [pendingOsusuCode, setPendingOsusuCode] = useState<string | null>(null);
   const [isGatewayMode, setIsGatewayMode] = useState(() => {
     if (typeof window === 'undefined') return false;
     return new URLSearchParams(window.location.search).get('mode') === 'gateway';
@@ -149,6 +151,11 @@ export default function App() {
     const fundraiserId = params.get('fundraiser');
     if (fundraiserId && /^[A-Za-z0-9-]{4,32}$/.test(fundraiserId)) {
       setPendingFundraiserId(fundraiserId.toUpperCase());
+      setCurrentScreen('services');
+    }
+    const osusuCode = params.get('osusu');
+    if (osusuCode && /^[A-Za-z0-9]{6,12}$/.test(osusuCode)) {
+      setPendingOsusuCode(osusuCode.toUpperCase());
       setCurrentScreen('services');
     }
     // "Start a fundraiser" on the public list: open Services → Fundraisers (after signing in).
@@ -252,6 +259,7 @@ export default function App() {
 
   const handleNavigate = (screen: ScreenId) => {
     window.scrollTo({ top: 0, behavior: 'instant' });
+    setOpenFundraisersTab(false);
     setCurrentScreen(screen);
   };
 
@@ -359,11 +367,19 @@ export default function App() {
 
   const clearFundraiser = () => {
     setPendingFundraiserId(null);
+    setPendingFundraiserWithdraw(false);
     const url = new URL(window.location.href);
     if (!url.searchParams.has('fundraiser')) return;
     url.searchParams.delete('fundraiser');
     window.history.replaceState({}, '', url.toString());
   };
+
+  const clearOsusu = useCallback(() => {
+    setPendingOsusuCode(null);
+    const url = new URL(window.location.href);
+    url.searchParams.delete('osusu');
+    window.history.replaceState({}, '', url.toString());
+  }, []);
 
   const clearPayCode = () => {
     setPendingPayCode(null);
@@ -504,6 +520,15 @@ export default function App() {
                 onLogout={handleLogout}
                 onOpenAdmin={() => showAdmin(true)}
                 onNavigate={handleNavigate}
+                onFindFundraiser={() => {
+                  handleNavigate('services');
+                  setOpenFundraisersTab(true);
+                }}
+                onWithdrawFundraiser={(id) => {
+                  setPendingFundraiserId(id);
+                  setPendingFundraiserWithdraw(true);
+                  handleNavigate('services');
+                }}
                 onSelectTransaction={(tx) => setSelectedTx(tx)}
               />
             )}
@@ -514,8 +539,11 @@ export default function App() {
                 pendingPayCode={pendingPayCode}
                 onClearPayCode={clearPayCode}
                 pendingFundraiserId={pendingFundraiserId}
+                pendingFundraiserWithdraw={pendingFundraiserWithdraw}
                 openFundraisers={openFundraisersTab}
                 onClearFundraiser={clearFundraiser}
+                pendingOsusuCode={pendingOsusuCode}
+                onClearOsusu={clearOsusu}
                 onAuthSuccess={handleAuthSuccess}
                 onSnapshotUpdate={handleSnapshotUpdate}
                 onNavigate={handleNavigate}

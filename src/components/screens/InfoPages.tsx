@@ -97,6 +97,16 @@ const QUESTIONS: Array<{ q: string; a: React.ReactNode }> = [
     ),
   },
   {
+    q: 'How do I withdraw money from my fundraiser?',
+    a: (
+      <>
+        Open <Strong>Services</Strong>, then <Strong>Fundraisers</Strong>, and tap <Strong>Withdraw</Strong> under your fundraiser.
+        Send the money to an Orange Money or Afrimoney number for a 1% fee, or to your wallet for free. Only the person who
+        started the fundraiser can do this, and you do not have to close it first.
+      </>
+    ),
+  },
+  {
     q: 'How do I raise my limits?',
     a: (
       <>

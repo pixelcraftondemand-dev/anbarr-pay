@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { api } from '../../lib/api';
+import { api, formatSLE } from '../../lib/api';
 import type { FundraiserCampaign, FundraiserCategory, LedgerTransaction, WorkspaceSnapshot } from '../../types';
 import { FundraiserPage } from './FundraiserPage';
 import { CATEGORIES, fieldClass, FundraiserCard, Icon, preparePhoto } from './shared';
@@ -8,6 +8,8 @@ interface FundraisersHomeProps {
   snapshot: WorkspaceSnapshot | null;
   /** Open this fundraiser first (from a shared link the person signed in to give to). */
   initialFundraiserId?: string | null;
+  /** That fundraiser is the person's own and they came to take money out. */
+  initialWithdraw?: boolean;
   onInitialOpened?: () => void;
   onSnapshotUpdate: (snapshot: WorkspaceSnapshot, toast?: string) => void;
   onSelectTransaction?: (tx: LedgerTransaction) => void;
@@ -18,6 +20,7 @@ interface FundraisersHomeProps {
 export const FundraisersHome: React.FC<FundraisersHomeProps> = ({
   snapshot,
   initialFundraiserId,
+  initialWithdraw,
   onInitialOpened,
   onSnapshotUpdate,
   onSelectTransaction,
@@ -30,6 +33,7 @@ export const FundraisersHome: React.FC<FundraisersHomeProps> = ({
   const [filter, setFilter] = useState<'All' | FundraiserCategory>('All');
   const [openId, setOpenId] = useState<string | null>(initialFundraiserId ?? null);
   const [justCreated, setJustCreated] = useState(false);
+  const [withdrawing, setWithdrawing] = useState(Boolean(initialFundraiserId && initialWithdraw));
   const [starting, setStarting] = useState(false);
 
   const load = useCallback(async () => {
@@ -52,12 +56,14 @@ export const FundraisersHome: React.FC<FundraisersHomeProps> = ({
   useEffect(() => {
     if (initialFundraiserId) {
       setOpenId(initialFundraiserId);
+      setWithdrawing(Boolean(initialWithdraw));
       onInitialOpened?.();
     }
-  }, [initialFundraiserId, onInitialOpened]);
+  }, [initialFundraiserId, initialWithdraw, onInitialOpened]);
 
-  const open = (id: string, created = false) => {
+  const open = (id: string, { created = false, withdraw = false } = {}) => {
     setJustCreated(created);
+    setWithdrawing(withdraw);
     setOpenId(id);
     window.scrollTo({ top: 0, behavior: 'instant' });
   };
@@ -70,6 +76,7 @@ export const FundraisersHome: React.FC<FundraisersHomeProps> = ({
           fundraiserId={openId}
           snapshot={snapshot}
           justCreated={justCreated}
+          startWithdraw={withdrawing}
           onSnapshotUpdate={onSnapshotUpdate}
           onSelectTransaction={onSelectTransaction}
           onSignIn={onSignIn}
@@ -92,7 +99,7 @@ export const FundraisersHome: React.FC<FundraisersHomeProps> = ({
           setStarting(false);
           onSnapshotUpdate(snap);
           void load();
-          open(c.id, true);
+          open(c.id, { created: true });
         }}
       />
     );
@@ -125,7 +132,18 @@ export const FundraisersHome: React.FC<FundraisersHomeProps> = ({
           </h2>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
             {mine.map((c) => (
-              <FundraiserCard key={c.id} campaign={c} onOpen={() => open(c.id)} showStatus />
+              <div key={c.id} className="flex flex-col gap-2">
+                <FundraiserCard campaign={c} onOpen={() => open(c.id)} showStatus />
+                {c.status !== 'taken_down' && (c.availableBalance ?? 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => open(c.id, { withdraw: true })}
+                    className="min-h-[48px] px-4 rounded-full bg-primary text-on-primary text-sm font-semibold hover:bg-primary-hover cursor-pointer tabular-nums"
+                  >
+                    Withdraw {formatSLE(c.availableBalance ?? 0)}
+                  </button>
+                )}
+              </div>
             ))}
           </div>
         </section>
@@ -409,7 +427,7 @@ const StartFundraiserForm: React.FC<{
         </button>
       </div>
       <p className="text-xs text-ink-muted">
-        Donations are held on your fundraiser until you withdraw them to your wallet. Cashing out from your wallet to Orange Money or Afrimoney costs 1%.
+        Donations are held on your fundraiser until you withdraw them. You can send them to Orange Money or Afrimoney for a 1% fee, or to your wallet for free.
       </p>
     </form>
   );

@@ -11,6 +11,7 @@ import type {
   FundraiserDirectoryPage,
   FundraiserStatus,
   FundraiserUpdate,
+  OsusuGroup,
   GatewayCheckoutSession,
   ShopApproval,
   WalletLinkRequest,
@@ -81,6 +82,10 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     throw new Error(data.error || `Request failed (${res.status})`);
   }
   return data;
+}
+
+function osusuPost(path: string, body: object = {}, headers: Record<string, string> = {}) {
+  return request<{ group: OsusuGroup; snapshot: WorkspaceSnapshot }>(`/api/osusu${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
 }
 
 export const api = {
@@ -707,10 +712,66 @@ export const api = {
     });
   },
 
-  /** Moves money the fundraiser holds into the organiser's own wallet. */
-  withdrawFromFundraiser(id: string, payload: { amount: number; scaToken: string; idempotencyKey: string }) {
+  // ---------------- osusu ----------------
+
+  listOsusu() {
+    return request<{ groups: OsusuGroup[] }>('/api/osusu');
+  },
+
+  getOsusu(id: string) {
+    return request<{ group: OsusuGroup }>(`/api/osusu/${encodeURIComponent(id)}`);
+  },
+
+  /** The group behind an invite code, to read before joining. */
+  findOsusu(code: string) {
+    return request<{ group: OsusuGroup }>(`/api/osusu/code/${encodeURIComponent(code.trim())}`);
+  },
+
+  startOsusu(body: { name: string; amount: number; size: number; every: OsusuGroup['every']; startsOn: string; keepBack: number }) {
+    return osusuPost('', body);
+  },
+
+  joinOsusu(code: string, scaToken: string) {
+    return osusuPost('/join', { code, scaToken });
+  },
+
+  /** `order`: draw lots, as they joined, or the handles in the organiser's own order. */
+  beginOsusu(id: string, order: 'draw' | 'joined' | string[], scaToken: string) {
+    return osusuPost(`/${encodeURIComponent(id)}/start`, { order, scaToken });
+  },
+
+  payOsusu(id: string, payload: { round: number; scaToken: string; idempotencyKey: string }) {
     const { idempotencyKey, ...body } = payload;
-    return request<{ transaction: LedgerTransaction; campaign: FundraiserCampaign; snapshot: WorkspaceSnapshot }>(
+    return osusuPost(`/${encodeURIComponent(id)}/pay`, body, { 'Idempotency-Key': idempotencyKey });
+  },
+
+  /** Collects a waiting pot, or pays what this person owes. */
+  settleOsusu(id: string) {
+    return osusuPost(`/${encodeURIComponent(id)}/settle`);
+  },
+
+  cancelOsusu(id: string) {
+    return osusuPost(`/${encodeURIComponent(id)}/cancel`);
+  },
+
+  /** Leave, or as the organiser take someone out. Only before it starts. */
+  leaveOsusu(id: string, handle?: string) {
+    return request<{ ok: true }>(`/api/osusu/${encodeURIComponent(id)}/leave`, { method: 'POST', body: JSON.stringify({ handle }) });
+  },
+
+  /** Takes out money the fundraiser holds: to the organiser's wallet, or with `phone` on to that number. */
+  withdrawFromFundraiser(
+    id: string,
+    payload: { amount: number; scaToken: string; idempotencyKey: string; phone?: string; channel?: PaymentChannel },
+  ) {
+    const { idempotencyKey, ...body } = payload;
+    return request<{
+      transaction: LedgerTransaction;
+      campaign: FundraiserCampaign;
+      snapshot: WorkspaceSnapshot;
+      movement?: MobileMoneyMovement;
+      phoneError?: string;
+    }>(
       `/api/fundraisers/${encodeURIComponent(id)}/withdraw`,
       { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify(body) },
     );
@@ -1258,6 +1319,12 @@ export function txTypeLabel(type: TransactionType): string {
       return 'Fundraiser';
     case 'fundraiser_payout':
       return 'Fundraiser payout';
+    case 'osusu_payment':
+      return 'Osusu payment';
+    case 'osusu_payout':
+      return 'Osusu pot';
+    case 'osusu_return':
+      return 'Osusu returned';
     case 'gateway_checkout':
       return 'Gateway Checkout';
   }

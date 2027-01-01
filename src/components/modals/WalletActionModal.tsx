@@ -11,6 +11,7 @@ import { LinkBankModal } from './LinkBankModal';
 import { NetworkFromNumber } from '../NetworkFromNumber';
 import { isCompleteNumber, networkFromStart, type MobileNetwork } from '../../lib/networks';
 import {
+  FundraiserCampaign,
   LinkedBankAccount,
   PaymentChannel,
   PaymentRequest,
@@ -29,6 +30,8 @@ interface WalletActionModalProps {
   onClose: () => void;
   onUpdated: (snapshot: WorkspaceSnapshot, message: string) => void;
   onPaymentLinkCreated?: (pr: PaymentRequest) => void;
+  /** Cashing out: also point to money waiting in the person's own fundraisers. */
+  onWithdrawFundraiser?: (id: string) => void;
 }
 
 export const WalletActionModal: React.FC<WalletActionModalProps> = ({
@@ -40,6 +43,7 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
   onClose,
   onUpdated,
   onPaymentLinkCreated,
+  onWithdrawFundraiser,
 }) => {
   const [amount, setAmount] = useState('');
   const [toBank, setToBank] = useState(initialChannel === 'bank');
@@ -54,6 +58,21 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [createdLink, setCreatedLink] = useState<PaymentRequest | null>(null);
   const [scaContext, setScaContext] = useState<SecurityChallengeContext | null>(null);
+  const [raised, setRaised] = useState<FundraiserCampaign[]>([]);
+  const showRaised = type === 'withdraw' && FEATURES.fundraisers && Boolean(onWithdrawFundraiser);
+  useEffect(() => {
+    if (!showRaised) return;
+    let stopped = false;
+    api
+      .listFundraisers()
+      .then((res) => !stopped && setRaised(res.myCampaigns.filter((c) => c.status !== 'taken_down' && (c.availableBalance ?? 0) > 0)))
+      .catch(() => {
+        // Only a shortcut: cashing out the wallet works without it.
+      });
+    return () => {
+      stopped = true;
+    };
+  }, [showRaised]);
   useEffect(() => {
     if (!type) return;
     if (initialChannel) {
@@ -300,6 +319,24 @@ export const WalletActionModal: React.FC<WalletActionModalProps> = ({
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-4">
+            {showRaised && raised.map((c) => (
+              <div key={c.id} className="p-3 rounded-xl bg-primary-soft flex items-center justify-between gap-3">
+                <div className="min-w-0 text-sm text-ink">
+                  <span className="font-semibold tabular-nums">{formatSLE(c.availableBalance ?? 0)}</span> is waiting in your fundraiser
+                  <span className="block truncate text-xs text-ink-muted">{c.title}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onWithdrawFundraiser?.(c.id);
+                  }}
+                  className="shrink-0 min-h-11 px-4 rounded-full bg-primary hover:bg-primary-hover text-on-primary text-sm font-semibold cursor-pointer"
+                >
+                  Withdraw it
+                </button>
+              </div>
+            ))}
             {error && (
               <div
                 role="alert"

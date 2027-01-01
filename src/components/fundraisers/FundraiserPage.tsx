@@ -8,14 +8,17 @@ import {
   daysLeft,
   fieldClass,
   Icon,
+  newKey,
   percentRaised,
   preparePhoto,
   ProgressBar,
   ShareButtons,
+  Sheet,
   StatusChip,
   timeAgo,
   wholeSLE,
 } from './shared';
+import { WithdrawSheet } from './WithdrawSheet';
 
 interface FundraiserPageProps {
   fundraiserId: string;
@@ -28,6 +31,8 @@ interface FundraiserPageProps {
   onSelectTransaction?: (tx: LedgerTransaction) => void;
   /** Opened right after the organiser started it: say so and offer sharing. */
   justCreated?: boolean;
+  /** Opened by the organiser to take money out: go straight to that. */
+  startWithdraw?: boolean;
 }
 
 interface Detail {
@@ -37,9 +42,6 @@ interface Detail {
   mobileMoney: boolean;
 }
 
-const newKey = (prefix: string) =>
-  `${prefix}-${typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
-
 export const FundraiserPage: React.FC<FundraiserPageProps> = ({
   fundraiserId,
   snapshot,
@@ -48,11 +50,13 @@ export const FundraiserPage: React.FC<FundraiserPageProps> = ({
   onSignIn,
   onSelectTransaction,
   justCreated,
+  startWithdraw,
 }) => {
   const [detail, setDetail] = useState<Detail | null>(null);
   const [notFound, setNotFound] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [donateOpen, setDonateOpen] = useState(false);
+  const [withdrawOpen, setWithdrawOpen] = useState(Boolean(startWithdraw));
   const [reportOpen, setReportOpen] = useState(false);
   const [showAllGifts, setShowAllGifts] = useState(false);
   const [scaContext, setScaContext] = useState<SecurityChallengeContext | null>(null);
@@ -131,6 +135,8 @@ export const FundraiserPage: React.FC<FundraiserPageProps> = ({
   const isOwner = Boolean(campaign.isOwner);
   const gifts = showAllGifts ? contributions : contributions.slice(0, 5);
   const days = daysLeft(campaign.deadlineAt);
+  const canWithdraw = Boolean(snapshot) && isOwner && campaign.status !== 'taken_down' && (campaign.availableBalance ?? 0) > 0;
+  const openWithdraw = () => setWithdrawOpen(true);
 
   const progressCard = (
     <section className="bg-surface-card border border-border rounded-3xl p-5 space-y-4" aria-label="Progress">
@@ -166,6 +172,15 @@ export const FundraiserPage: React.FC<FundraiserPageProps> = ({
           className="w-full h-13 min-h-[52px] rounded-full bg-coral text-on-coral text-base font-bold font-display hover:brightness-105 cursor-pointer"
         >
           Donate now
+        </button>
+      )}
+      {canWithdraw && (
+        <button
+          type="button"
+          onClick={openWithdraw}
+          className="w-full min-h-[52px] px-4 rounded-full bg-primary text-on-primary text-base font-bold font-display hover:bg-primary-hover cursor-pointer tabular-nums"
+        >
+          Withdraw {formatSLE(campaign.availableBalance ?? 0)}
         </button>
       )}
       {!isOwner && !campaign.acceptingDonations && (
@@ -272,11 +287,10 @@ export const FundraiserPage: React.FC<FundraiserPageProps> = ({
           {isOwner && (
             <OrganiserTools
               campaign={campaign}
-              snapshot={snapshot}
+              onWithdraw={canWithdraw ? openWithdraw : undefined}
               onChanged={(c) => setDetail((d) => (d ? { ...d, campaign: c } : d))}
               onSnapshotUpdate={onSnapshotUpdate}
               onPosted={(u) => setDetail((d) => (d ? { ...d, updates: [u, ...d.updates] } : d))}
-              requestSca={setScaContext}
             />
           )}
 
@@ -389,6 +403,21 @@ export const FundraiserPage: React.FC<FundraiserPageProps> = ({
         />
       )}
 
+      {withdrawOpen && snapshot && isOwner && campaign.status !== 'taken_down' && (
+        <WithdrawSheet
+          campaign={campaign}
+          snapshot={snapshot}
+          phonePayouts={detail.mobileMoney}
+          onClose={() => setWithdrawOpen(false)}
+          requestSca={setScaContext}
+          onWithdrawn={(c, snap) => {
+            setDetail((d) => (d ? { ...d, campaign: c } : d));
+            onSnapshotUpdate?.(snap);
+          }}
+          onUnsure={() => void load()}
+        />
+      )}
+
       {reportOpen && <ReportDialog campaignId={campaign.id} onClose={() => setReportOpen(false)} />}
 
       <SecurityChallengeModal open={Boolean(scaContext)} context={scaContext} onClose={() => setScaContext(null)} />
@@ -399,38 +428,6 @@ export const FundraiserPage: React.FC<FundraiserPageProps> = ({
 // ---------------------------------------------------------------- donate
 
 const PRESETS = [50, 100, 250, 500, 1000];
-
-const Sheet: React.FC<{ title: string; onClose: () => void; children: React.ReactNode }> = ({ title, onClose, children }) => {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
-    window.addEventListener('keydown', onKey);
-    const overflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      window.removeEventListener('keydown', onKey);
-      document.body.style.overflow = overflow;
-    };
-  }, [onClose]);
-  return (
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center" role="dialog" aria-modal="true" aria-label={title}>
-      <button type="button" aria-label="Close" onClick={onClose} className="absolute inset-0 bg-black/55 cursor-default" />
-      <div className="relative w-full sm:max-w-md max-h-[92svh] overflow-y-auto bg-surface-card rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 shadow-2xl">
-        <div className="flex items-center justify-between gap-3 mb-4">
-          <h2 className="font-display text-lg font-bold text-ink">{title}</h2>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close"
-            className="w-10 h-10 rounded-full hover:bg-surface-muted flex items-center justify-center text-ink-muted cursor-pointer"
-          >
-            <Icon name="close" />
-          </button>
-        </div>
-        {children}
-      </div>
-    </div>
-  );
-};
 
 const DonateSheet: React.FC<{
   campaign: FundraiserCampaign;
@@ -786,25 +783,20 @@ const DonateSheet: React.FC<{
 
 const OrganiserTools: React.FC<{
   campaign: FundraiserCampaign;
-  snapshot: WorkspaceSnapshot | null;
+  /** Missing when there is nothing to take out. */
+  onWithdraw?: () => void;
   onChanged: (c: FundraiserCampaign) => void;
   onSnapshotUpdate?: (snapshot: WorkspaceSnapshot, toast?: string) => void;
   onPosted: (u: FundraiserUpdate) => void;
-  requestSca: (ctx: SecurityChallengeContext) => void;
-}> = ({ campaign, snapshot, onChanged, onSnapshotUpdate, onPosted, requestSca }) => {
-  const [withdrawAmount, setWithdrawAmount] = useState('');
+}> = ({ campaign, onWithdraw, onChanged, onSnapshotUpdate, onPosted }) => {
   const [updateText, setUpdateText] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
   const [confirmClose, setConfirmClose] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
-  const keyRef = useRef<string | null>(null);
   const available = campaign.availableBalance ?? 0;
   const frozen = campaign.status === 'taken_down';
-  const standard = snapshot?.user.kycTier !== 'verified';
-  // What one withdrawal may take: all of it, or the account's single-payment limit.
-  const suggested = Math.min(available, snapshot?.user.limits.perTransactionMax ?? available);
   const report = (c: FundraiserCampaign, message: string) => {
     onChanged(c);
     setDone(message);
@@ -837,34 +829,6 @@ const OrganiserTools: React.FC<{
       report(res.campaign, listed ? 'It now shows in the public fundraiser list.' : 'Hidden from the public list. Your link still works.');
       onSnapshotUpdate?.(res.snapshot);
     });
-
-  const withdraw = () => {
-    const amount = Number(withdrawAmount || suggested);
-    setError(null);
-    if (!snapshot) return;
-    if (!Number.isFinite(amount) || amount <= 0) return setError('Enter an amount to withdraw.');
-    if (amount > available) return setError(`You can withdraw up to ${formatSLE(available)}.`);
-    requestSca({
-      mode: 'action-sca',
-      identifier: snapshot.user.handle,
-      displayName: snapshot.user.name,
-      biometricsEnrolled: snapshot.user.biometricsEnabled,
-      action: 'withdraw',
-      target: `fundraiser:${campaign.id.toLowerCase()}`,
-      amount,
-      title: `Withdraw ${formatSLE(amount)}`,
-      subtitle: 'To your Anbarr Pay wallet',
-      onAuthorized: (scaToken) =>
-        run('withdraw', async () => {
-          keyRef.current ??= newKey('fwd');
-          const res = await api.withdrawFromFundraiser(campaign.id, { amount, scaToken, idempotencyKey: keyRef.current });
-          keyRef.current = null;
-          setWithdrawAmount('');
-          report(res.campaign, `${formatSLE(amount)} is now in your wallet.`);
-          onSnapshotUpdate?.(res.snapshot);
-        }),
-    });
-  };
 
   const pickPhoto = (file: File | undefined) =>
     file &&
@@ -908,36 +872,12 @@ const OrganiserTools: React.FC<{
             </div>
           )}
         </div>
-        {!frozen && available > 0 && (
-          <div className="flex gap-2">
-            <label htmlFor="withdraw-amount" className="sr-only">
-              Amount to withdraw in SLE
-            </label>
-            <input
-              id="withdraw-amount"
-              inputMode="decimal"
-              value={withdrawAmount}
-              onChange={(e) => setWithdrawAmount(e.target.value.replace(/[^\d.]/g, ''))}
-              placeholder={suggested.toFixed(2)}
-              className={`${fieldClass} flex-1 min-w-0 tabular-nums`}
-            />
-            <button
-              type="button"
-              onClick={withdraw}
-              disabled={busy !== null}
-              className="shrink-0 min-h-[48px] px-4 rounded-full bg-primary text-on-primary text-sm font-semibold disabled:opacity-60 cursor-pointer"
-            >
-              {busy === 'withdraw' ? 'Moving…' : 'Withdraw to wallet'}
-            </button>
-          </div>
-        )}
-        {!frozen && (
-          <p className="text-xs text-ink-muted">Cashing out from your wallet to Orange Money or Afrimoney costs 1%.</p>
-        )}
-        {standard && snapshot && !frozen && (
-          <p className="text-xs text-ink-muted">
-            You can withdraw up to {formatSLE(snapshot.user.limits.perTransactionMax)} at a time and {formatSLE(snapshot.user.limits.dailyOutflowMax)} a day. Get your ID approved in Bank &amp; ID to withdraw more.
-          </p>
+        {onWithdraw ? (
+          <button type="button" onClick={onWithdraw} className="w-full min-h-[48px] px-4 rounded-full bg-primary text-on-primary text-sm font-semibold hover:bg-primary-hover cursor-pointer">
+            Withdraw to your phone or wallet
+          </button>
+        ) : (
+          !frozen && <p className="text-xs text-ink-muted">When people give, you can withdraw the money here.</p>
         )}
       </div>
 

@@ -19,6 +19,8 @@ export interface DeletionBlocker {
     | 'ACTIVE_FUNDRAISER'
     | 'FUNDRAISER_BALANCE'
     | 'FUNDRAISER_REVIEW'
+    | 'OPEN_OSUSU'
+    | 'OSUSU_DEBT'
     | 'SHOP_RESERVE'
     | 'ADMIN_ACCOUNT';
   title: string;
@@ -36,6 +38,7 @@ export async function findDeletionBlockers(db: AnbarrDatabase, user: StoredUser)
   const payments = await db.countPaymentsInProgress(user.id);
   const cards = await db.getUserCards(user.id);
   const fundraisers = await db.listFundraisers({ organiserId: user.id, limit: 200 });
+  const osusu = await db.listOsusuGroupsFor(user.id);
 
   const blockers: DeletionBlocker[] = [];
   if (isAdminAccount(user)) {
@@ -96,6 +99,22 @@ export async function findDeletionBlockers(db: AnbarrDatabase, user: StoredUser)
       code: 'FUNDRAISER_REVIEW',
       title: 'We are still reviewing one of your fundraisers',
       fix: 'It has money in it that must be settled first. Contact us from the Help page.',
+    });
+  }
+  const osusuDebt = await db.getOsusuDebt(user.id);
+  if (osusuDebt > 0) {
+    blockers.push({
+      code: 'OSUSU_DEBT',
+      title: `You owe ${money(osusuDebt)} to people in your Osusu`,
+      fix: 'Add money to your wallet and pay it in Services, under Osusu.',
+    });
+  }
+  const openOsusu = osusu.find((g) => g.status === 'running') ?? osusu.find((g) => g.status === 'gathering');
+  if (openOsusu) {
+    blockers.push({
+      code: 'OPEN_OSUSU',
+      title: `You are in an Osusu: ${openOsusu.name}`,
+      fix: openOsusu.status === 'running' ? 'Other people are counting on your payments. Finish it first.' : 'Open it in Services and leave it or cancel it first.',
     });
   }
   // With a protected order open, the order above already explains the held money.

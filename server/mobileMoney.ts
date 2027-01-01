@@ -11,6 +11,7 @@ import {
   type StoredUser,
   type WebhookEventType,
 } from './db.ts';
+import { cardTitle } from '../src/lib/bankCards.ts';
 import { REFUND_HOLD_DAYS } from '../src/lib/refundHold.ts';
 import { RailRefusedError, RailUnavailableError, type MobileMoneyRail, type Network } from './monime.ts';
 import { networkFromStart } from '../src/lib/networks.ts';
@@ -112,6 +113,9 @@ export function maskPhone(e164: string): string {
 
 /** A wallet top-up whose code any Orange Money or Afrimoney number may pay; set once Monime says who paid. */
 export const OPEN_NETWORK = 'mobile_money';
+
+/** A wallet top-up paid with a Visa or Mastercard on the rail's own page (server/bankCards.ts). */
+export const CARD_NETWORK = 'card';
 
 /** How long the rail's payment codes last, for the countdown on the code screen. */
 let codeTtlMs = 10 * 60_000;
@@ -546,7 +550,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     });
   }
 
-  async function resolveCollection(providerRef: string, reportedStatus: string, amountMinor: number, currency: string) {
+  async function resolveCollection(providerRef: string, reportedStatus: string, amountMinor: number, currency: string, card?: { scheme: string; last4: string }) {
     const status = reportedStatus.trim().toLowerCase();
     const outcome = await db.runInTransaction(async () => {
       const m = await db.getRailMovementByProviderRef(providerRef, { forUpdate: true });
@@ -557,7 +561,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
       m.updatedAt = now();
       if (FAILURE.has(status)) {
         m.status = 'failed';
-        m.failureReason = `The payment was not approved on the phone (${status}).`;
+        m.failureReason = m.network === CARD_NETWORK ? 'The card payment was not finished. Nothing was added.' : `The payment was not approved on the phone (${status}).`;
         await db.updateRailMovement(m);
         if (m.kind === 'fundraiser_donation') {
           const donation = await db.getFundraiserDonationByMovement(m.id);
@@ -584,9 +588,9 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
           amount: m.amount,
           fee: 0,
           direction: 'credit',
-          channel: (m.network === 'orange' || m.network === 'africell' ? m.network : OPEN_NETWORK) as StoredTransaction['channel'],
-          counterpartyName: m.network === 'orange' ? 'Orange Money' : m.network === 'africell' ? 'Afrimoney' : 'Mobile money',
-          note: m.phone ? `Top-up from ${maskPhone(m.phone)}` : 'Mobile money top-up',
+          channel: (m.network === 'orange' || m.network === 'africell' || m.network === CARD_NETWORK ? m.network : OPEN_NETWORK) as StoredTransaction['channel'],
+          counterpartyName: m.network === CARD_NETWORK ? (card ? cardTitle(card) : 'Bank card') : m.network === 'orange' ? 'Orange Money' : m.network === 'africell' ? 'Afrimoney' : 'Mobile money',
+          note: m.network === CARD_NETWORK ? 'Added from your card' : m.phone ? `Top-up from ${maskPhone(m.phone)}` : 'Mobile money top-up',
           createdAt: now(),
           balanceAfter: user.balance,
         };
@@ -699,7 +703,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
         }
       } else if (m.kind === 'deposit' && outcome.result === 'succeeded') {
         await deps.recordSecurityEvent(m.userId!, 'mobile_money_deposit', 'system', 'success',
-          `Top-up ${m.id} of SLE ${m.amount.toFixed(2)} from ${maskPhone(m.phone)}`).catch(() => {});
+          `Top-up ${m.id} of SLE ${m.amount.toFixed(2)} from ${m.network === CARD_NETWORK ? (card ? cardTitle(card) : 'a card') : maskPhone(m.phone)}`).catch(() => {});
       }
     }
     return outcome.result;

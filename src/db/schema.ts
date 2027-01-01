@@ -562,6 +562,52 @@ export const osusuPayments = pgTable(
   ],
 );
 
+export const bankCards = pgTable(
+  'bank_cards',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull().references(() => users.id),
+    scheme: text('scheme').notNull(),
+    last4: text('last4').notNull(),
+    createdAt: text('created_at').notNull(),
+    lastUsedAt: text('last_used_at').notNull(),
+  },
+  (table) => [uniqueIndex('uq_bank_card').on(table.userId, table.scheme, table.last4)],
+);
+
+export const loanLenders = pgTable('loan_lenders', {
+  userId: text('user_id').primaryKey().references(() => users.id),
+  addedAt: text('added_at').notNull(),
+});
+
+export const loans = pgTable(
+  'loans',
+  {
+    id: text('id').primaryKey(),
+    borrowerId: text('borrower_id').notNull().references(() => users.id),
+    borrowerName: text('borrower_name').notNull(),
+    borrowerHandle: text('borrower_handle').notNull(),
+    business: text('business').notNull(),
+    purpose: text('purpose').notNull(),
+    amountMinor: bigint('amount_minor', { mode: 'number' }).notNull(),
+    every: text('every').notNull(),
+    parts: integer('parts').notNull(),
+    status: text('status').notNull(),
+    lenderId: text('lender_id').references(() => users.id),
+    lenderName: text('lender_name'),
+    startsOn: text('starts_on'),
+    paidMinor: bigint('paid_minor', { mode: 'number' }).notNull().default(0),
+    reason: text('reason'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('uq_loan_open').on(table.borrowerId).where(sql`status IN ('waiting', 'running')`),
+    index('idx_loans_status').on(table.status),
+    index('idx_loans_lender').on(table.lenderId),
+  ],
+);
+
 export const fundraisers = pgTable(
   'fundraisers',
   {

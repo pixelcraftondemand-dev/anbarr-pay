@@ -75,7 +75,22 @@ interface Overview {
   idChecksWaiting?: number;
 }
 
+interface AdminLoan {
+  id: string;
+  status: 'waiting' | 'running' | 'finished' | 'declined' | 'cancelled';
+  amount: number;
+  paid: number;
+  late: number;
+  business: string;
+  lenderName: string | null;
+  borrowerId: string;
+  borrowerName: string;
+  createdAt: string;
+}
+
 interface AccountDetail {
+  /** May approve loans from their wallet. */
+  lender: boolean;
   account: Account;
   idCheck?: { status: 'pending' | 'verified' | 'rejected'; note: string | null; submittedAt: number } | null;
   payments: Payment[];
@@ -94,7 +109,7 @@ interface LogEntry {
 
 type Call = <T>(path: string, init?: { method: string; body?: unknown }) => Promise<T>;
 
-const TABS = ['Overview', 'Alerts', 'Accounts', 'Payments', 'Fundraisers', 'Log'] as const;
+const TABS = ['Overview', 'Alerts', 'Accounts', 'Payments', 'Fundraisers', 'Loans', 'Log'] as const;
 type Tab = (typeof TABS)[number];
 
 const SEVERITY: Record<Severity, { label: string; icon: LucideIcon; tone: string }> = {
@@ -434,6 +449,47 @@ const Fundraisers: React.FC<{ call: Call; onOpenAccount: (id: string) => void }>
   );
 };
 
+// ---------------- loans ----------------
+
+const LOAN_WORDS: Record<AdminLoan['status'], string> = { waiting: 'Waiting for a lender', running: 'Being paid back', finished: 'Paid back', declined: 'Not approved', cancelled: 'Cancelled' };
+
+const Loans: React.FC<{ call: Call; onOpenAccount: (id: string) => void }> = ({ call, onOpenAccount }) => {
+  const { data, error } = useLoaded<{ lenders: number; loans: AdminLoan[] }>(call, '/loans');
+  return (
+    <section className={card}>
+      <div className="border-b border-border px-5 py-4">
+        <h2 className="font-display text-lg font-semibold text-ink">Loans</h2>
+        {data && (
+          <p className="mt-0.5 text-sm text-ink-muted">
+            {data.lenders === 0 ? 'No lender yet, so nobody can answer requests. Open a verified account and choose Make a lender.' : `${data.lenders} lender${data.lenders === 1 ? '' : 's'} can answer requests.`}
+          </p>
+        )}
+      </div>
+      {error && <Empty>{error}</Empty>}
+      {data?.loans.length === 0 && <Empty>Nobody has asked for a loan yet.</Empty>}
+      <ul className="divide-y divide-border">
+        {data?.loans.map((l) => (
+          <li key={l.id} className="flex items-center justify-between gap-4 px-5 py-3.5">
+            <div className="min-w-0">
+              <p className="truncate text-sm font-semibold text-ink">
+                <button type="button" onClick={() => onOpenAccount(l.borrowerId)} className="text-primary hover:underline cursor-pointer">{l.borrowerName}</button>
+                {l.business && <span className="font-medium"> · {l.business}</span>}
+              </p>
+              <p className={`mt-0.5 truncate text-xs ${l.late > 0 ? 'text-danger' : 'text-ink-subtle'}`}>
+                {when(l.createdAt)} · {LOAN_WORDS[l.status]}{l.lenderName ? ` · ${l.lenderName}` : ''}{l.late > 0 ? ` · ${formatSLE(l.late)} late` : ''}
+              </p>
+            </div>
+            <p className="shrink-0 text-right text-sm font-semibold tabular-nums text-ink">
+              {formatSLE(l.amount)}
+              {l.status === 'running' && <span className="block text-xs font-medium text-ink-subtle">{formatSLE(l.paid)} back</span>}
+            </p>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+};
+
 // ---------------- payments ----------------
 
 const PaymentList: React.FC<{ payments: Payment[]; showOwner?: boolean; onOpenAccount?: (id: string) => void }> = ({
@@ -552,7 +608,7 @@ const Accounts: React.FC<{ call: Call; onOpenAccount: (id: string) => void }> = 
 
 const AccountView: React.FC<{ call: Call; id: string; onBack: () => void }> = ({ call, id, onBack }) => {
   const { data, error, reload } = useLoaded<AccountDetail>(call, `/accounts/${encodeURIComponent(id)}`);
-  const [asking, setAsking] = useState<'hold' | 'limits' | null>(null);
+  const [asking, setAsking] = useState<'hold' | 'limits' | 'lender' | null>(null);
   const [reason, setReason] = useState('');
   const [problem, setProblem] = useState('');
   const [busy, setBusy] = useState(false);
@@ -581,6 +637,7 @@ const AccountView: React.FC<{ call: Call; id: string; onBack: () => void }> = ({
     ['Phone', a.phone || 'None'],
     ['Email', a.email],
     ['Limits', a.tier === 'verified' ? 'Verified' : 'Standard'],
+    ['Lender', data.lender ? 'Yes' : 'No'],
     ['ID number given', a.idReference ?? 'None'],
     ['ID check', !data.idCheck ? 'None sent' : data.idCheck.status === 'pending' ? 'Waiting for you'
       : data.idCheck.status === 'verified' ? 'Approved' : `Declined${data.idCheck.note ? `: ${data.idCheck.note}` : ''}`],
@@ -621,6 +678,9 @@ const AccountView: React.FC<{ call: Call; id: string; onBack: () => void }> = ({
           {a.tier === 'verified' && (
             <button type="button" className={quietButton} onClick={() => setAsking('limits')}>Return to standard limits</button>
           )}
+          {(data.lender || a.tier === 'verified') && (
+            <button type="button" className={quietButton} onClick={() => setAsking('lender')}>{data.lender ? 'Stop as lender' : 'Make a lender'}</button>
+          )}
         </div>
         {asking === 'hold' && (
           <form
@@ -646,6 +706,19 @@ const AccountView: React.FC<{ call: Call; id: string; onBack: () => void }> = ({
               <button type="button" className={quietButton} onClick={() => setAsking(null)}>Cancel</button>
             </div>
           </form>
+        )}
+        {asking === 'lender' && (
+          <div className="mt-4 space-y-3 rounded-xl bg-surface-muted p-4">
+            <p className="text-sm text-ink">
+              {data.lender
+                ? `${a.handle} will not see loan requests any more. Loans they already gave are still paid back to them.`
+                : `${a.handle} will see the name, phone number and request of everyone asking for a loan, and can lend from their own wallet. Only do this for a lender the Bank of Sierra Leone has licensed.`}
+            </p>
+            <div className="flex gap-2">
+              <button type="button" disabled={busy} className={data.lender ? dangerButton : primaryButton} onClick={() => act('/lender', data.lender ? 'DELETE' : 'POST')}>{data.lender ? 'Stop as lender' : 'Make a lender'}</button>
+              <button type="button" className={quietButton} onClick={() => setAsking(null)}>Cancel</button>
+            </div>
+          </div>
         )}
         {asking === 'limits' && (
           <div className="mt-4 space-y-3 rounded-xl bg-surface-muted p-4">
@@ -1289,7 +1362,7 @@ const PayoutMerchants: React.FC<{ call: Call }> = ({ call }) => {
 const EXPORT_TYPES = [
   'deposit', 'withdrawal', 'transfer_out', 'transfer_in', 'escrow_hold', 'escrow_release', 'reserve_release',
   'escrow_refund', 'card_load', 'card_unload', 'bill_payment', 'fundraiser_contribution', 'fundraiser_payout',
-  'osusu_payment', 'osusu_payout', 'osusu_return', 'gateway_checkout',
+  'osusu_payment', 'osusu_payout', 'osusu_return', 'loan_given', 'loan_received', 'loan_payment', 'loan_repaid', 'gateway_checkout',
 ] as const;
 
 /** Every transaction as a spreadsheet file (CSV) for Excel or Google Sheets. */
@@ -1550,6 +1623,7 @@ export const AdminConsole: React.FC<{ onExit: () => void }> = ({ onExit }) => {
           </div>
         )}
         {tab === 'Fundraisers' && <Fundraisers call={call} onOpenAccount={openAccount} />}
+        {tab === 'Loans' && <Loans call={call} onOpenAccount={openAccount} />}
         {tab === 'Log' && <Log call={call} />}
       </main>
     </div>

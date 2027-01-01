@@ -25,6 +25,10 @@ export interface QuickJobsResult {
   webhooks: number;
   /** Osusu groups where money moved. */
   osusu?: number;
+  /** Loans where a part was taken. */
+  loans?: number;
+  /** Card payments that finished or ended. */
+  cards?: number;
 }
 
 export interface QuickJobsDeps<D> {
@@ -37,6 +41,10 @@ export interface QuickJobsDeps<D> {
   deliverWebhook: (delivery: D) => Promise<unknown>;
   /** Osusu payments and pots that are due, and what people owe each other. */
   settleOsusu?: () => Promise<number>;
+  /** Loan parts that are due. */
+  settleLoans?: () => Promise<number>;
+  /** Card payments whose owner never came back to the app. */
+  settleCards?: () => Promise<number>;
   /** The guard's money check, run only when its own 15-minute turn has come. */
   guardSweepIfDue?: () => Promise<unknown>;
   now?: () => number;
@@ -96,6 +104,19 @@ export async function runQuickJobs<D>(deps: QuickJobsDeps<D>): Promise<QuickJobs
     if (deps.settleOsusu) {
       result.osusu = await deps.settleOsusu().catch((err) => {
         console.error('[osusu] due payments could not run:', err);
+        return 0;
+      });
+    }
+    // Card money first: it can pay a part that is due.
+    if (deps.settleCards) {
+      result.cards = await deps.settleCards().catch((err) => {
+        console.error('[cards] waiting payments could not be checked:', err);
+        return 0;
+      });
+    }
+    if (deps.settleLoans) {
+      result.loans = await deps.settleLoans().catch((err) => {
+        console.error('[loans] due parts could not be taken:', err);
         return 0;
       });
     }

@@ -10,8 +10,7 @@ export const FEATURES: Record<'airtimeTopUp' | 'billPayments' | 'fundraisers' | 
   // Needs a licensed insurer behind it.
   insurance: false,
   linkedBanks: false,
-  // Needs a licensed lender behind it.
-  microfinance: false,
+  microfinance: true,
   newCards: false,
   osusu: true,
 };

@@ -1,9 +1,10 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { api, formatSLE } from '../../lib/api';
 import { shareSheet } from '../../lib/nativeApp';
 import { OSUSU_EVERY, OSUSU_MAX_AMOUNT, OSUSU_MAX_PEOPLE, OSUSU_MAX_POT, osusuKeptPayments, type OsusuEvery } from '../../lib/osusu';
 import type { OsusuGroup, WorkspaceSnapshot } from '../../types';
 import { fieldClass, Icon } from '../fundraisers/shared';
+import { approval, BackButton, card, dayName, ErrorNote, mainButton, messageOf, quietButton } from '../moneyUi';
 import { SecurityChallengeContext, SecurityChallengeModal } from '../SecurityChallengeModal';
 
 interface OsusuHomeProps {
@@ -15,57 +16,13 @@ interface OsusuHomeProps {
   onSignIn: () => void;
 }
 
-const dayName = (iso: string) => new Date(`${iso}T12:00:00Z`).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' });
 const todayIso = () => new Date().toISOString().slice(0, 10);
-const messageOf = (err: unknown) => (err instanceof Error ? err.message : 'That did not work. Try again.');
-
-const mainButton = 'w-full min-h-[52px] px-5 rounded-full bg-primary text-on-primary text-base font-bold font-display hover:bg-primary-hover disabled:opacity-60 cursor-pointer';
-const quietButton = 'min-h-[44px] px-4 rounded-full border border-border text-sm font-semibold text-ink hover:bg-surface-muted disabled:opacity-60 cursor-pointer';
-const card = 'bg-surface-card border border-border rounded-3xl p-5';
-
-/** Asks for the PIN or fingerprint. Joining and starting both agree to the payments on each due day. */
-const approval = (
-  snapshot: WorkspaceSnapshot,
-  target: string,
-  amount: number,
-  title: string,
-  subtitle: string,
-  onAuthorized: (scaToken: string) => void | Promise<void>,
-): SecurityChallengeContext => ({
-  mode: 'action-sca',
-  identifier: snapshot.user.handle,
-  displayName: snapshot.user.name,
-  biometricsEnrolled: snapshot.user.biometricsEnabled,
-  action: 'transfer',
-  target,
-  amount,
-  title,
-  subtitle,
-  onAuthorized,
-});
 
 const KEEP_BACK: Array<{ id: number; label: string; hint: string }> = [
   { id: 50, label: 'Half', hint: 'Half of what they still have to pay is kept back. Safest for the group.' },
   { id: 25, label: 'A quarter', hint: 'A quarter of what they still have to pay is kept back.' },
   { id: 0, label: 'Nothing', hint: 'They take the whole pot. Only for people who trust each other fully.' },
 ];
-
-const ErrorNote: React.FC<{ children: React.ReactNode }> = ({ children }) => (
-  <div className="p-3 rounded-xl bg-danger-soft text-danger text-sm" role="alert">{children}</div>
-);
-
-/** Opens each Osusu page at its top: on a phone it starts below the service icons. */
-const BackButton: React.FC<{ onClick: () => void }> = ({ onClick }) => {
-  const ref = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    ref.current?.scrollIntoView({ block: 'start', behavior: 'instant' });
-  }, []);
-  return (
-    <button ref={ref} type="button" onClick={onClick} className="scroll-mt-20 inline-flex items-center gap-1.5 h-11 pr-3 text-sm font-semibold text-ink-muted hover:text-ink cursor-pointer">
-      <Icon name="arrow_back" /> Osusu
-    </button>
-  );
-};
 
 /** Services → Osusu: your groups, start one, or join one with a code. */
 export const OsusuHome: React.FC<OsusuHomeProps> = ({ snapshot, initialCode, onInitialOpened, onSnapshotUpdate, onSignIn }) => {
@@ -262,7 +219,7 @@ const StartOsusu: React.FC<{ onBack: () => void; onStarted: (g: OsusuGroup, snap
 
   return (
     <div className="max-w-xl mx-auto space-y-4">
-      <BackButton onClick={onBack} />
+      <BackButton to="Osusu" onClick={onBack} />
       <form onSubmit={submit} className={`${card} space-y-5`} noValidate>
         <h2 className="font-display text-xl font-bold text-ink">Start an Osusu</h2>
         <div>
@@ -352,7 +309,7 @@ const JoinOsusu: React.FC<{ snapshot: WorkspaceSnapshot; group: OsusuGroup; onBa
   };
   return (
     <div className="max-w-xl mx-auto space-y-4">
-      <BackButton onClick={onBack} />
+      <BackButton to="Osusu" onClick={onBack} />
       <section className={`${card} space-y-5`}>
         <div>
           <h2 className="font-display text-xl font-bold text-ink">{group.name}</h2>
@@ -460,7 +417,7 @@ const OsusuPage: React.FC<{
 
   return (
     <div className="max-w-2xl mx-auto space-y-4">
-      <BackButton onClick={onBack} />
+      <BackButton to="Osusu" onClick={onBack} />
 
       <header>
         <h2 className="font-display text-2xl font-bold text-ink leading-tight">{g.name}</h2>
@@ -566,7 +523,7 @@ const OsusuPage: React.FC<{
           ) : (
             <>
               <button type="button" disabled={busy || short} onClick={pay} className={mainButton}>{busy ? 'One moment…' : `Pay ${formatSLE(g.amount)}`}</button>
-              {short && <p className="text-sm text-ink">Your wallet has {formatSLE(snapshot.user.balance)}. Add money on Home first.</p>}
+              {short && <p className="text-sm text-ink">Your wallet has {formatSLE(snapshot.user.balance)}. Add money in Accounts first.</p>}
               {!g.late && <p className="text-sm text-ink-muted">Or keep {formatSLE(g.amount)} in your wallet and we take it on the due day.</p>}
             </>
           )}

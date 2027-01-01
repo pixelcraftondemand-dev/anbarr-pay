@@ -31,6 +31,10 @@ export const EXPORT_TYPES = [
   'osusu_payment',
   'osusu_payout',
   'osusu_return',
+  'loan_given',
+  'loan_received',
+  'loan_payment',
+  'loan_repaid',
   'gateway_checkout',
 ] as const;
 

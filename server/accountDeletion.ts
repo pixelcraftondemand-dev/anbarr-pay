@@ -21,6 +21,8 @@ export interface DeletionBlocker {
     | 'FUNDRAISER_REVIEW'
     | 'OPEN_OSUSU'
     | 'OSUSU_DEBT'
+    | 'OPEN_LOAN'
+    | 'LOANS_GIVEN'
     | 'SHOP_RESERVE'
     | 'ADMIN_ACCOUNT';
   title: string;
@@ -115,6 +117,21 @@ export async function findDeletionBlockers(db: AnbarrDatabase, user: StoredUser)
       code: 'OPEN_OSUSU',
       title: `You are in an Osusu: ${openOsusu.name}`,
       fix: openOsusu.status === 'running' ? 'Other people are counting on your payments. Finish it first.' : 'Open it in Services and leave it or cancel it first.',
+    });
+  }
+  const loan = (await db.listLoans({ borrowerId: user.id })).find((l) => l.status === 'running' || l.status === 'waiting');
+  if (loan) {
+    blockers.push({
+      code: 'OPEN_LOAN',
+      title: loan.status === 'running' ? `You still owe ${money(fromMinor(toMinor(loan.amount) - toMinor(loan.paid)))} on a loan` : 'You have a loan request waiting',
+      fix: loan.status === 'running' ? 'Pay it back in Services, under Microfinance.' : 'Cancel it in Services, under Microfinance.',
+    });
+  }
+  if ((await db.listLoans({ lenderId: user.id, status: 'running' })).length > 0) {
+    blockers.push({
+      code: 'LOANS_GIVEN',
+      title: 'People are still paying you back',
+      fix: 'Their payments come to this wallet. Wait until the loans you gave are paid back.',
     });
   }
   // With a protected order open, the order above already explains the held money.

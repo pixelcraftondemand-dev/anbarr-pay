@@ -80,6 +80,11 @@ function txIconName(tx: LedgerTransaction): string {
     case 'osusu_payout':
     case 'osusu_return':
       return 'group';
+    case 'loan_given':
+    case 'loan_received':
+    case 'loan_payment':
+    case 'loan_repaid':
+      return 'payments';
     case 'card_load':
     case 'card_unload':
       return 'credit_card';

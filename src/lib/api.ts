@@ -11,6 +11,11 @@ import type {
   FundraiserDirectoryPage,
   FundraiserStatus,
   FundraiserUpdate,
+  BankCard,
+  BankCardPayment,
+  BankCardsInfo,
+  Loan,
+  LoansInfo,
   OsusuGroup,
   GatewayCheckoutSession,
   ShopApproval,
@@ -86,6 +91,10 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 function osusuPost(path: string, body: object = {}, headers: Record<string, string> = {}) {
   return request<{ group: OsusuGroup; snapshot: WorkspaceSnapshot }>(`/api/osusu${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
+}
+
+function loanPost(path: string, body: object = {}, headers: Record<string, string> = {}) {
+  return request<{ loan: Loan; snapshot: WorkspaceSnapshot }>(`/api/loans${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
 }
 
 export const api = {
@@ -712,6 +721,56 @@ export const api = {
     });
   },
 
+  // ---------------- bank cards the person already has ----------------
+
+  bankCards() {
+    return request<BankCardsInfo>('/api/bank-cards');
+  },
+
+  /** Starts a card payment; the answer carries the page where the card is typed. */
+  payByCard(payload: { amount: number; idempotencyKey: string }) {
+    return request<{ payment: BankCardPayment }>('/api/bank-cards/pay', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': payload.idempotencyKey },
+      body: JSON.stringify({ amount: payload.amount }),
+    });
+  },
+
+  cardPayment(id: string) {
+    return request<{ payment: BankCardPayment; cards?: BankCard[]; snapshot?: WorkspaceSnapshot }>(`/api/bank-cards/payments/${encodeURIComponent(id)}`);
+  },
+
+  removeBankCard(id: string) {
+    return request<{ cards: BankCard[] }>(`/api/bank-cards/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
+  // ---------------- microfinance ----------------
+
+  loans() {
+    return request<LoansInfo>('/api/loans');
+  },
+
+  askForLoan(body: { business: string; purpose: string; amount: number; every: Loan['every']; parts: number; scaToken: string }) {
+    return loanPost('', body);
+  },
+
+  cancelLoan(id: string) {
+    return loanPost(`/${encodeURIComponent(id)}/cancel`);
+  },
+
+  giveLoan(id: string, scaToken: string) {
+    return loanPost(`/${encodeURIComponent(id)}/approve`, { scaToken });
+  },
+
+  declineLoan(id: string, reason: string) {
+    return loanPost(`/${encodeURIComponent(id)}/decline`, { reason });
+  },
+
+  payLoan(id: string, payload: { amount: number; scaToken: string; idempotencyKey: string }) {
+    const { idempotencyKey, ...body } = payload;
+    return loanPost(`/${encodeURIComponent(id)}/pay`, body, { 'Idempotency-Key': idempotencyKey });
+  },
+
   // ---------------- osusu ----------------
 
   listOsusu() {
@@ -1288,6 +1347,8 @@ export function channelLabel(channel: PaymentChannel): string {
       return 'Bank Transfer';
     case 'mobile_money':
       return 'Mobile money';
+    case 'card':
+      return 'Bank card';
   }
 }
 
@@ -1319,6 +1380,14 @@ export function txTypeLabel(type: TransactionType): string {
       return 'Fundraiser';
     case 'fundraiser_payout':
       return 'Fundraiser payout';
+    case 'loan_given':
+      return 'Loan given';
+    case 'loan_received':
+      return 'Loan received';
+    case 'loan_payment':
+      return 'Loan payment';
+    case 'loan_repaid':
+      return 'Loan paid back';
     case 'osusu_payment':
       return 'Osusu payment';
     case 'osusu_payout':

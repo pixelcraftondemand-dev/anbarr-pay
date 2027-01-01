@@ -34,6 +34,8 @@ import { payOutRefundHolds, refundHoldSummary } from './server/refundHold.ts';
 import { runQuickJobs } from './server/backgroundJobs.ts';
 import { REFUND_HOLD_DAYS } from './src/lib/refundHold.ts';
 import { createFundraiserRouter, fundraiserAdmin, fundraiserIdFrom } from './server/fundraisers.ts';
+import { createBankCards } from './server/bankCards.ts';
+import { createLoans, loanAdmin } from './server/loans.ts';
 import { createOsusu } from './server/osusu.ts';
 import { loadIndexTemplate, renderFundraiserHtml } from './server/fundraiserShare.ts';
 import { createEmbeddedCheckout, embedAncestors, embedFrameHeaders, EmbedError } from './server/embeddedCheckout.ts';
@@ -144,7 +146,7 @@ export interface AppServerOptions {
   isProd?: boolean;
   attachVite?: boolean;
   disableWorker?: boolean;
-  /** For tests: the day an Osusu thinks it is (YYYY-MM-DD). */
+  /** For tests: the day an Osusu or a loan thinks it is (YYYY-MM-DD). */
   osusuToday?: () => string;
 }
 
@@ -3166,6 +3168,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
             : undefined,
         );
         resolution = ours ? name.split('.')[1] : 'unknown_reference';
+      } else if (name.startsWith('checkout_session.')) {
+        resolution = await bankCards.onWebhook(objectId);
       }
       // The event can overtake our own save of the reference. Ask for a retry while it is fresh;
       // after that it belongs to something else in the Space (a payment made outside Anbarr Pay).
@@ -3208,6 +3212,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
           isHeld: async (userId) => (monitorStore ? accountIsHeld(monitorStore, userId) : false),
         }),
       settleOsusu: () => osusu.settleDue(),
+      settleLoans: () => loans.settleDue(),
+      settleCards: () => bankCards.settleWaiting(),
       claimDueWebhookDeliveries: (limit) => db.claimDueWebhookDeliveries(limit),
       deliverWebhook: (d) => executeWebhookDeliveryAttempt(d),
       guardSweepIfDue: withGuard && guard ? () => guard.sweepIfDue() : undefined,
@@ -3743,6 +3749,38 @@ export async function createServerApp(options: AppServerOptions = {}) {
     today: options.osusuToday,
   });
   app.use('/api/osusu', osusu.router);
+
+  // ==================== MICROFINANCE ====================
+  const loans = createLoans({
+    db,
+    requireAuth,
+    idemp,
+    walletSensitiveLimiter,
+    consumeAndVerifySca,
+    checkOutflowLimits,
+    checkBalanceCap,
+    buildSnapshot,
+    newId,
+    isHeld: async (userId) => (monitorStore ? accountIsHeld(monitorStore, userId) : false),
+    today: options.osusuToday,
+  });
+  app.use('/api/loans', loans.router);
+
+  // ==================== BANK CARDS PEOPLE ALREADY HAVE ====================
+  const bankCards = createBankCards({
+    db,
+    rail: mobileMoneyRail,
+    mobileMoney,
+    mayUse: mayUseMobileMoney,
+    requireAuth,
+    walletSensitiveLimiter,
+    checkBalanceCap,
+    buildSnapshot,
+    recordSecurityEvent,
+    origin: siteOrigin,
+    newId,
+  });
+  app.use('/api/bank-cards', bankCards.router);
 
   // ==================== MARKETPLACE & ESCROW ====================
   app.get('/api/marketplace/listings', asyncHandler(async (req, res) => {
@@ -5763,6 +5801,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         },
         clientIp: extractClientIp,
         fundraisers: fundraiserAdmin(db),
+        loans: loanAdmin(db, options.osusuToday),
       }),
     );
   }

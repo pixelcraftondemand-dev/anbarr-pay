@@ -38,6 +38,24 @@ export interface PayoutRequest {
   idempotencyKey: string;
 }
 
+export interface CardPaymentRequest {
+  reference: string;
+  amountMinor: number;
+  currency: 'SLE';
+  idempotencyKey: string;
+  label: string;
+  returnUrl: string;
+  cancelUrl: string;
+}
+
+/** What the rail says about a card payment. The card is only its brand and last four digits. */
+export interface CardPaymentState {
+  status: 'processing' | 'completed' | 'failed';
+  amountMinor?: number;
+  currency?: string;
+  card?: { scheme: 'visa' | 'mastercard'; last4: string };
+}
+
 export interface PayoutResult {
   providerRef: string;
   status: 'processing' | 'completed' | 'failed';
@@ -61,6 +79,9 @@ export interface MobileMoneyRail {
   payout(req: PayoutRequest): Promise<PayoutResult>;
   /** Where a payout stands now, for when its webhook never came. */
   payoutStatus?(providerRef: string): Promise<PayoutResult>;
+  /** A page of the rail's own where the person types their card. We never see the number. */
+  startCardPayment?(req: CardPaymentRequest): Promise<{ providerRef: string; url: string }>;
+  cardPaymentState?(providerRef: string): Promise<CardPaymentState>;
   /** How long a payment code stays usable. */
   readonly codeTtlMs?: number;
   /** 'm17' → 'orange', for reading who paid an open code. */
@@ -255,17 +276,18 @@ export class MonimeRail implements MobileMoneyRail {
         return { status: 0, body: {} as { result?: unknown } };
       }
     };
-    const [momos, codes, payouts] = await Promise.all([
+    const [momos, codes, payouts, cards] = await Promise.all([
       get('/v1/momos?country=SL'),
       get('/v1/payment-codes?limit=1'),
       get('/v1/payouts?limit=1'),
+      get('/v1/checkout-sessions?limit=1'),
     ]);
     const list = Array.isArray(momos.body.result) ? (momos.body.result as Record<string, unknown>[]) : [];
     return {
       mode: this.live ? 'live' : 'test',
       configuredProviders: this.config.providerIds,
       providers: list.map((m) => ({ id: m.providerId ?? m.id, name: m.name })),
-      httpStatus: { providers: momos.status, paymentCodes: codes.status, payouts: payouts.status },
+      httpStatus: { providers: momos.status, paymentCodes: codes.status, payouts: payouts.status, cardPayments: cards.status },
     };
   }
 
@@ -327,6 +349,68 @@ export class MonimeRail implements MobileMoneyRail {
     const id = String(result.id ?? '');
     if (!id) throw new RailUnavailableError('Monime returned no payout id.');
     return payoutResult(id, result);
+  }
+
+  private async read(path: string): Promise<unknown> {
+    let res: Response;
+    try {
+      res = await this.fetchImpl(this.config.baseUrl + path, {
+        headers: {
+          Authorization: `Bearer ${this.config.accessToken}`,
+          'Monime-Space-Id': this.config.spaceId,
+          'Monime-Version': this.config.apiVersion,
+        },
+        signal: AbortSignal.timeout(this.config.timeoutMs),
+      });
+    } catch {
+      throw new RailUnavailableError('Monime could not be reached.');
+    }
+    if (!res.ok) throw new RailUnavailableError(`Monime could not answer (HTTP ${res.status}).`);
+    return ((await res.json().catch(() => ({}))) as { result?: unknown }).result;
+  }
+
+  /** A Monime checkout session that only takes cards. */
+  async startCardPayment(req: CardPaymentRequest): Promise<{ providerRef: string; url: string }> {
+    const off = { disable: true };
+    const result = await this.post('/v1/checkout-sessions', {
+      name: req.label.slice(0, 150),
+      reference: req.reference,
+      successUrl: req.returnUrl,
+      cancelUrl: req.cancelUrl,
+      lineItems: [{ type: 'custom', name: req.label.slice(0, 100), quantity: 1, price: { currency: req.currency, value: req.amountMinor } }],
+      paymentOptions: { card: { disable: false }, bank: off, momo: off, wallet: off },
+      metadata: { reference: req.reference },
+    }, req.idempotencyKey);
+    const id = String(result.id ?? '');
+    const url = String(result.redirectUrl ?? '');
+    if (!id || !url.startsWith('https://')) throw new RailUnavailableError('Monime returned no card page.');
+    return { providerRef: id, url };
+  }
+
+  async cardPaymentState(providerRef: string): Promise<CardPaymentState> {
+    const session = ((await this.read(`/v1/checkout-sessions/${encodeURIComponent(providerRef)}`)) ?? {}) as {
+      status?: string;
+      orderNumber?: string;
+      lineItems?: { data?: Array<{ quantity?: number; price?: { currency?: string; value?: number } }> };
+    };
+    if (session.status === 'cancelled' || session.status === 'expired') return { status: 'failed' };
+    if (session.status !== 'completed') return { status: 'processing' };
+    const state: CardPaymentState = { status: 'completed' };
+    const items = session.lineItems?.data;
+    if (items?.length && items.every((i) => Number.isFinite(i.price?.value))) {
+      state.amountMinor = items.reduce((sum, i) => sum + i.price!.value! * (i.quantity ?? 1), 0);
+      state.currency = items[0].price!.currency;
+    }
+    if (session.orderNumber) {
+      // Which card paid. Without it the money still arrives; the card is just not remembered.
+      const payments = await this.read(`/v1/payments?orderNumber=${encodeURIComponent(session.orderNumber)}&limit=10`).catch(() => []);
+      for (const p of (Array.isArray(payments) ? payments : []) as Array<{ status?: string; channel?: { scheme?: string; last4?: string } }>) {
+        const scheme = p.channel?.scheme;
+        const last4 = String(p.channel?.last4 ?? '');
+        if (p.status === 'completed' && (scheme === 'visa' || scheme === 'mastercard') && /^\d{4}$/.test(last4)) state.card = { scheme, last4 };
+      }
+    }
+    return state;
   }
 
   async payoutStatus(providerRef: string): Promise<PayoutResult> {

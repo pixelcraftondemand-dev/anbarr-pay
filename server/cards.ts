@@ -130,12 +130,11 @@ export function createCardsRouter(deps: CardDeps): Router {
   router.patch('/:id', deps.requireAuth, run(async (req, res) => {
     const user = res.locals.user as StoredUser;
     if (typeof req.body?.frozen !== 'boolean') throw new Refusal('Choose whether the card is on or paused.');
-    const card = await db.runInTransaction(async () => {
-      const card = await lockCard(cleanText(req.params.id, 48), user.id);
-      card.frozen = req.body.frozen;
-      await db.updateCard(card);
-      return card;
-    });
+    const id = cleanText(req.params.id, 48);
+    // Only the switch is written, so money moving on or off the card at the same moment stays right.
+    if (await db.getCardByIdForUser(id, user.id)) await db.updateCardSettings(id, user.id, { frozen: req.body.frozen });
+    const card = await db.getCardByIdForUser(id, user.id);
+    if (!card) throw new Refusal('We could not find that card.', 404);
     res.json({ card: publicCard(card), snapshot: await deps.buildSnapshot(user) });
   }));
 

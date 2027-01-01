@@ -5,6 +5,7 @@ import { api, getAuthToken } from '../../lib/api';
 import type { HelpMessage } from '../../types';
 import { showPhone } from '../FindPerson';
 import { Field, inputLook, MainButton, Notice, QuietButton, Waiting } from '../ui';
+import { CARD_HOLD_DAYS } from '../../lib/bankCards';
 import { REFUND_HOLD_DAYS } from '../../lib/refundHold';
 import { DELETION_KEEPS, DELETION_REMOVES, KEPT_FOR } from '../../lib/accountDeletion';
 import {
@@ -103,7 +104,8 @@ const QUESTIONS: Array<{ q: string; a: React.ReactNode }> = [
     a: (
       <>
         Yes, a Visa or Mastercard that is yours. Press <Strong>Add money</Strong>, then <Strong>Bank card</Strong>. Type
-        how much, and type your card on the payment page that opens. Next time your card is already there.
+        how much, and type your card on the payment page that opens. You can use the money {CARD_HOLD_DAYS} days after it
+        arrives. Next time your card is already there.
       </>
     ),
   },
@@ -424,7 +426,7 @@ const TermsPage: React.FC = () => (
       <List
         items={[
           'You can add money from Orange Money and Afrimoney, and from a bank card or bank account when the app offers it. You can cash out to mobile money or to a bank account. We reach them through a payment partner.',
-          'Only use a bank card that is yours. Your bank may refuse a payment or add its own charge.',
+          `Only use a bank card that is yours. Your bank may refuse a payment or add its own charge. Money from a bank card can be used ${CARD_HOLD_DAYS} days after it arrives.`,
           'Money arrives once the network or the bank confirms it. Mobile money sometimes takes a few minutes, a bank can take longer.',
           'Sending to another Anbarr Pay wallet is free. Cashing out to mobile money or a bank costs 1% of the amount. Every fee is shown before you confirm.',
           'An agent can take your cash and add it to your wallet, or give you cash from it. Count the cash before you leave, and only pay an agent when they have your cash ready.',

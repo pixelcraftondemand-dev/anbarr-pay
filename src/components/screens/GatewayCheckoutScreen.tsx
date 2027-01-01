@@ -1,6 +1,7 @@
 import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError, formatSLE, setAuthToken } from '../../lib/api';
 import { useBackSteps } from '../../lib/backButton';
+import { freeToUse } from '../../lib/bankCards';
 import { isNativeApp } from '../../lib/nativeApp';
 import { checkoutLink } from '../../lib/payLink';
 import { loadRememberedProfile, saveRememberedProfile, type RememberedUserProfile } from '../../lib/pinCrypto';
@@ -216,7 +217,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
     setNote(null);
     const known = opened ?? wallet;
     if (opened) setWallet(opened);
-    if (known && known.user.balance < session.amount) return;
+    if (known && freeToUse(known) < session.amount) return;
     try {
       const done = await api.payGatewaySession(session.id, scaToken);
       setWallet(done.snapshot);
@@ -234,7 +235,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
       const [now, mine] = await Promise.all([api.getGatewaySession(session.id).catch(() => null), api.me().catch(() => null)]);
       if (now) setSession(now.session);
       if (mine) setWallet(mine);
-      if (!mine || mine.user.balance >= session.amount) setError(err.message);
+      if (!mine || freeToUse(mine) >= session.amount) setError(err.message);
     }
   };
 
@@ -268,7 +269,8 @@ export const GatewayCheckoutScreen: React.FC = () => {
     );
   }
 
-  const short = session && wallet ? Math.round((session.amount - wallet.user.balance) * 100) / 100 : 0;
+  const free = wallet ? freeToUse(wallet) : 0;
+  const short = session && wallet ? Math.round((session.amount - free) * 100) / 100 : 0;
 
   const page = () => {
     if (problem) {
@@ -379,7 +381,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
           <div className="space-y-5">
             {person}
             <p className="text-center text-lg text-ink">
-              You have {formatSLE(wallet.user.balance)}. Add {formatSLE(short)} and you can pay.
+              {free < wallet.user.balance ? `You can use ${formatSLE(free)} now.` : `You have ${formatSLE(free)}.`} Add {formatSLE(short)} and you can pay.
             </p>
             {bad}
             <MainButton onClick={() => setAdding(true)}>Add {formatSLE(short)}</MainButton>

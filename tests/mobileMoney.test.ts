@@ -485,3 +485,79 @@ test('send to an Afrimoney number: paid through the rail, named as a payment, an
     await app.stop();
   }
 });
+
+/** A shop with a secret key, and a caller for the /api/v1 gateway. */
+async function shop(app: Awaited<ReturnType<typeof start>>) {
+  const merchant = await register(app.baseUrl, 'merchant');
+  const secret = 'sk_anbarr_' + 'r'.repeat(48);
+  await app.memDb.insertMerchantKey({
+    id: `KEY-${merchant.userId}`, ownerId: merchant.userId, label: 'Shop', publicKey: `pk_anbarr_${merchant.handle}`,
+    secretKeyHash: hashSha256(secret), secretKeyPrefix: secret.slice(0, 16), webhookSecret: 'whsec_test',
+    allowedOrigins: ['*'], active: true, createdAt: new Date().toISOString(),
+  });
+  const api = (path: string, body?: unknown, key = `k-${Math.random().toString(36).slice(2, 12)}`) =>
+    fetch(`${app.baseUrl}${path}`, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${secret}`, 'Idempotency-Key': key },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  return { merchant, api };
+}
+
+test('a refund the network refuses is held again on the checkout, and the shop can refund again', async () => {
+  const app = await start();
+  try {
+    const { merchant, api } = await shop(app);
+    const created = await api('/api/v1/checkout/sessions', { amount: 250, title: 'Order R-1', escrow: true });
+    const sessionId = ((await created.json()) as { session: { id: string } }).session.id;
+    assert.equal((await api(`/api/v1/checkout/sessions/${sessionId}/pay-mobile-money`, { network: 'africell', phone: '+23277123456' })).status, 202);
+    await monime(app.baseUrl, 'payment_code.completed', 'pmc-1', { amount: { currency: 'SLE', value: 25000 } });
+    assert.deepEqual(await balanceOf(app.memDb, merchant.userId), { balance: 0, reserved: 250 });
+
+    app.rail.payoutAnswer = 'refused';
+    const refused = await api('/api/v1/refunds', { sessionId, amount: 50, reason: 'Item missing' });
+    assert.equal(refused.status, 201, await refused.clone().text());
+    assert.equal(app.rail.payouts.length, 1);
+    // The customer got nothing, so the money is held for them again.
+    assert.deepEqual(await balanceOf(app.memDb, merchant.userId), { balance: 0, reserved: 250 });
+    const held = (await app.memDb.getCheckoutSessionById(sessionId))!;
+    assert.equal(held.status, 'paid');
+    assert.equal(held.escrowStatus, 'held');
+    assert.equal(held.refundedAmount, 0);
+    assert.equal(held.reservedAmount, 250);
+
+    app.rail.payoutAnswer = 'processing';
+    const again = await api('/api/v1/refunds', { sessionId, amount: 50, reason: 'Item missing' });
+    assert.equal(again.status, 201, await again.clone().text());
+    assert.equal(app.rail.payouts.length, 2);
+    assert.deepEqual(app.rail.payouts[1].to, { network: 'africell', phoneE164: '+23277123456' });
+    assert.deepEqual(await balanceOf(app.memDb, merchant.userId), { balance: 0, reserved: 200 });
+  } finally {
+    await app.stop();
+  }
+});
+
+test('a checkout paid twice pays the second payment back to the phone that made it', async () => {
+  const app = await start();
+  try {
+    const { api } = await shop(app);
+    const created = await api('/api/v1/checkout/sessions', { amount: 80, title: 'Order R-2' });
+    const sessionId = ((await created.json()) as { session: { id: string } }).session.id;
+    assert.equal((await api(`/api/v1/checkout/sessions/${sessionId}/pay-mobile-money`, { network: 'orange', phone: '076555444' })).status, 202);
+
+    // The buyer also paid from their wallet, and that landed first: the checkout has no payer phone.
+    const open = (await app.memDb.getCheckoutSessionById(sessionId))!;
+    await app.memDb.updateCheckoutSession({
+      ...open, status: 'paid', paidVia: 'wallet', payerPhone: undefined, payerNetwork: undefined,
+      paidAt: new Date().toISOString(), transactionId: 'TXN-WALLET',
+    });
+
+    await monime(app.baseUrl, 'payment_code.completed', 'pmc-1', { amount: { currency: 'SLE', value: 8000 } });
+    assert.equal(app.rail.payouts.length, 1, 'the phone payment is paid back');
+    assert.deepEqual(app.rail.payouts[0].to, { network: 'orange', phoneE164: '+23276555444' });
+    assert.equal(app.rail.payouts[0].amountMinor, 8000);
+    assert.equal((await app.memDb.getCheckoutSessionById(sessionId))!.status, 'paid');
+  } finally {
+    await app.stop();
+  }
+});

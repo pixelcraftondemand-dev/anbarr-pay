@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api, ApiError, formatSLE, roundSLE, ussdCodeIn, type MobileMoneyMovement } from '../../lib/api';
-import { CARD_MIN, cardTitle } from '../../lib/bankCards';
+import { CARD_HOLD_DAYS, CARD_MIN, cardTitle } from '../../lib/bankCards';
 import { cannotDialCodes, dialHref, isNativeApp } from '../../lib/nativeApp';
 import { NETWORK_NAMES } from '../../lib/networks';
 import type { BankCard, BankCardPayment, BankCardsInfo, WorkspaceSnapshot } from '../../types';
+import { longDay } from '../moneyUi';
 import {
   amountFrom,
   AmountInput,
@@ -77,7 +78,9 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({
   onAdded,
 }) => {
   const { user, open } = snapshot;
-  const oneWay = Boolean(from) || Boolean(card) || (!open.fromCard && !open.fromBank);
+  // Money from a card has to wait a few days, so it is no help to a payment that needs it now.
+  const takesCards = open.fromCard && !needed;
+  const oneWay = Boolean(from) || Boolean(card) || (!takesCards && !open.fromBank);
   const [way, setWay] = useState<Way | null>(card ? 'card' : oneWay ? 'mobile_money' : null);
   /** A card that was used here before. Its number is typed again, so this is only to call it by name. */
   const [known, setKnown] = useState<BankCard | null>(card && card !== 'new' ? card : null);
@@ -86,7 +89,7 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({
   const [busy, setBusy] = useState(Boolean(movementId) || Boolean(needed && oneWay));
   const [error, setError] = useState<string | null>(null);
   const [movement, setMovement] = useState<MobileMoneyMovement | null>(null);
-  const [added, setAdded] = useState<{ amount: number; balance: number } | null>(null);
+  const [added, setAdded] = useState<{ amount: number; balance: number; waitsUntil?: string } | null>(null);
   /** One key for each try, so a double tap or a weak connection gets the same code again. */
   const key = useRef<string | null>(null);
   const begun = useRef(false);
@@ -96,7 +99,7 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({
   const finish = (next: WorkspaceSnapshot, amount: number) => {
     calls.current.onUpdated(next);
     if (calls.current.onAdded) calls.current.onAdded();
-    else setAdded({ amount, balance: next.user.balance });
+    else setAdded({ amount, balance: next.user.balance, waitsUntil: movement?.network === 'card' ? next.cardHold?.until : undefined });
   };
 
   const start = async (chosen: Way, amount: number) => {
@@ -134,7 +137,7 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({
     }
   };
 
-  const offersCards = open.fromCard && !from && !movementId;
+  const offersCards = takesCards && !from && !movementId;
   useEffect(() => {
     if (offersCards) api.bankCards().then(setCards, () => {});
   }, [offersCards]);
@@ -191,7 +194,11 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({
   const page = () => {
     if (added) {
       return (
-        <Result tone="good" title={`${formatSLE(added.amount)} added`} detail={`You have ${formatSLE(added.balance)} now.`}>
+        <Result
+          tone="good"
+          title={`${formatSLE(added.amount)} added`}
+          detail={added.waitsUntil ? `You can use it from ${longDay(added.waitsUntil)}.` : `You have ${formatSLE(added.balance)} now.`}
+        >
           <MainButton onClick={onClose}>Done</MainButton>
         </Result>
       );
@@ -232,19 +239,18 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({
     if (!way) {
       const pick = (chosen: Way, one: BankCard | null = null) => {
         setKnown(one);
-        // A card payment has a smallest amount, and a payment can be short by less.
-        if (needed) void start(chosen, chosen === 'card' ? Math.max(needed, CARD_MIN) : needed);
+        if (needed) void start(chosen, needed);
         else setWay(chosen);
       };
       return (
         <Page title={title} hint="Where is the money now?" onBack={onClose}>
           <List>
             <Row icon="smartphone" title="Orange Money or Afrimoney" detail="Approve it on your phone" onClick={() => pick('mobile_money')} />
-            {open.fromCard &&
+            {takesCards &&
               cards?.cards.map((one) => (
                 <Row key={one.id} icon="credit_card" title={cardTitle(one)} detail="Your bank card" onClick={() => pick('card', one)} />
               ))}
-            {open.fromCard && (
+            {takesCards && (
               <Row
                 icon="add_card"
                 title={cards?.cards.length ? 'Another bank card' : 'Bank card'}
@@ -259,7 +265,7 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({
     }
 
     const byCard = way === 'card';
-    const amount = needed ? (byCard ? Math.max(needed, CARD_MIN) : needed) : amountFrom(text);
+    const amount = needed ?? amountFrom(text);
     const most = byCard && cards ? Math.max(cards.min, Math.min(cards.perTime, cards.leftToday)) : null;
     return (
       <Page
@@ -326,6 +332,7 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({
               />
             </>
           )}
+          {byCard && <Notice>You can use money from a card {CARD_HOLD_DAYS} days after it arrives.</Notice>}
           {error && <Notice tone="bad">{error}</Notice>}
           <MainButton
             type="submit"
@@ -334,7 +341,7 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({
                 ? 'Type how much.'
                 : byCard && amount < CARD_MIN
                   ? `The least from a card is ${roundSLE(CARD_MIN)}.`
-                  : most !== null && !needed && amount > most && `The most from a card now is ${roundSLE(most)}.`
+                  : most !== null && amount > most && `The most from a card now is ${roundSLE(most)}.`
             }
           >
             {error ? 'Try again' : 'Continue'}

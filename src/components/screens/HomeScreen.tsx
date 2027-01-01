@@ -7,6 +7,7 @@ import { payMeLink } from '../../lib/payLink';
 import { firstName, orderStanding } from '../../lib/safePay';
 import { phoneHasFingerprint } from '../../lib/webauthn';
 import type { OpenScreen, ShopApproval, WorkspaceSnapshot } from '../../types';
+import { longDay } from '../moneyUi';
 import { PaymentRow } from '../PaymentRow';
 import { QrCode } from '../QrCode';
 import { Empty, Face, Icon, List, Row, TextButton } from '../ui';
@@ -123,7 +124,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const somethingWaits =
     shopsAsking.length > 0 || snapshot.helpAnswered || topUpsOnTheWay > 0 || waitingOrders.length > 0 || idRefused || offerFingerprint;
   const last = snapshot.transactions.slice(0, 4);
-  const refundHold = snapshot.refundHold;
+  const { refundHold, cardHold } = snapshot;
 
   return (
     <div className="mx-auto w-full max-w-lg px-5 pt-4 pb-10 md:pt-8">
@@ -163,7 +164,12 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           {!hidden && refundHold && (
             <p className="mt-1 text-[15px] text-white/90">
               {formatSLE(refundHold.amount)} from your sales is kept back for refunds. {refundHold.nextAmount < refundHold.amount ? `${formatSLE(refundHold.nextAmount)} comes` : 'It comes'} on{' '}
-              {new Date(refundHold.nextPayoutAt).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' })}.
+              {longDay(refundHold.nextPayoutAt)}.
+            </p>
+          )}
+          {!hidden && cardHold && (
+            <p className="mt-1 text-[15px] text-white/90">
+              You can use {formatSLE(cardHold.amount)} of it, from your bank card, on {longDay(cardHold.until)}.
             </p>
           )}
         </div>

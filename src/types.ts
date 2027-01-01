@@ -661,6 +661,8 @@ export interface WorkspaceSnapshot {
   user: UserProfile;
   /** Shops only: the 15% of recent sales kept back for refunds, and when the next part is paid. */
   refundHold?: { amount: number; nextAmount: number; nextPayoutAt: string; days: number } | null;
+  /** Money added from a bank card that cannot be used yet, and when the last of it can. */
+  cardHold?: { amount: number; until: string } | null;
   kycSubmission: KycSubmissionSummary | null;
   /** An answer from the Help page that was not read yet. */
   helpAnswered: boolean;

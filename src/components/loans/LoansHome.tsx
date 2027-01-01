@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api, formatSLE, roundSLE } from '../../lib/api';
+import { freeToUse } from '../../lib/bankCards';
 import { LOAN_EVERY, LOAN_MAX, LOAN_MIN, LOAN_MIN_PARTS, loanPart, type LoanEvery } from '../../lib/loans';
 import type { Loan, LoansInfo, LoanToAnswer, ScreenProps, WorkspaceSnapshot } from '../../types';
 import { showPhone } from '../FindPerson';
@@ -135,7 +136,7 @@ export const LoansHome: React.FC<ScreenProps> = ({ snapshot, onOpen, onBack, onS
       <>
         <LoanRequest
           loan={request}
-          short={snapshot.user.balance < request.amount ? snapshot.user.balance : null}
+          short={freeToUse(snapshot) < request.amount ? freeToUse(snapshot) : null}
           busy={busy}
           problem={problem}
           onBack={() => go('start')}

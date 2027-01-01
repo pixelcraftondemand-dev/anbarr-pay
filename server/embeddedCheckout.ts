@@ -130,6 +130,8 @@ export interface EmbedDeps {
   recordSecurityEvent: (userId: string, type: SecurityEventType, method: SecurityMethod, outcome: 'success' | 'failure' | 'blocked', detail: string) => Promise<unknown>;
   /** Mobile-money top-ups for a short balance. Left out where mobile money is not wired in. */
   topUp?: EmbedTopUpDeps;
+  /** What of the balance can be spent now, when some of it has to wait (server/cardHold.ts). */
+  freeBalance?: (user: StoredUser) => Promise<number>;
   newId: (prefix: string) => string;
   now?: () => number;
   randomCode?: () => string;
@@ -400,6 +402,10 @@ export function createEmbeddedCheckout(deps: EmbedDeps) {
     return { token, payer: await payerWithTopUp(user, session) };
   }
 
+  /** The payer, with only the money they can spend now. */
+  const spender = async (user: StoredUser): Promise<StoredUser> =>
+    deps.freeBalance ? { ...user, balance: await deps.freeBalance(user) } : user;
+
   /**
    * Whether the buyer can add the difference here, and if not, why. Same checks as `startTopUp`,
    * so the page only offers a top-up that would be allowed.
@@ -407,7 +413,7 @@ export function createEmbeddedCheckout(deps: EmbedDeps) {
   async function topUpBlock(user: StoredUser, session: StoredCheckoutSession, missing: number): Promise<string | null> {
     const top = deps.topUp;
     if (!top || !top.available(user)) return 'Adding money here is not available right now. Add money in your Anbarr Pay app, then try again here.';
-    const limits = await top.checkOutflowLimits(user, session.amount);
+    const limits = await top.checkOutflowLimits({ ...user, balance: Math.round((user.balance + missing) * 100) / 100 }, session.amount);
     if (limits.ok === false) return `Your account cannot pay this order yet, so adding money would not help. ${limits.error}`;
     const cap = top.checkBalanceCap(user, missing);
     if (cap.ok === false) return `Adding ${sle(missing)} would take your wallet over its limit. ${cap.error}`;
@@ -418,7 +424,7 @@ export function createEmbeddedCheckout(deps: EmbedDeps) {
   }
 
   async function payerWithTopUp(user: StoredUser, session: StoredCheckoutSession) {
-    const view = payerView(user, session);
+    const view = payerView(await spender(user), session);
     if (view.enoughBalance) return { ...view, canTopUp: false, topUpBlocked: null as string | null };
     const blocked = await topUpBlock(user, session, view.shortBy);
     return { ...view, canTopUp: blocked === null, topUpBlocked: blocked };
@@ -457,7 +463,7 @@ export function createEmbeddedCheckout(deps: EmbedDeps) {
       }
     }
 
-    const missing = shortfall(user, session);
+    const missing = shortfall(await spender(user), session);
     if (missing === 0) throw new EmbedError('Your balance already covers this order. Enter your PIN to pay.', 409);
     if (slot > EMBED_TOP_UPS_PER_CODE) {
       throw new EmbedError('Too many top-up codes for this payment. Add money in your Anbarr Pay app, then try again here.', 429);

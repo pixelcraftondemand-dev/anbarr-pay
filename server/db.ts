@@ -984,28 +984,36 @@ export class AnbarrDatabase {
     }
   }
 
-  /** Payments a phone was asked for that have no final answer yet, oldest first. */
-  public async listWaitingCollections(opts: {
-    since: string;
-    limit: number;
-    userId?: string;
-    kinds?: RailMovementKind[];
-  }): Promise<StoredRailMovement[]> {
+  /**
+   * Payments a phone or a bank was asked for (top-ups, checkouts, gifts) that have no final answer
+   * yet, least recently asked about first so one that cannot be read never blocks the rest. One
+   * whose amount did not match waits for a person and is left out. Card payments have their own
+   * check (bankCards.settleWaiting).
+   */
+  public async listWaitingCollections(
+    beforeIso: string,
+    limit = 50,
+    where: { userId?: string; sessionId?: string; since?: string } = {},
+  ): Promise<StoredRailMovement[]> {
     try {
       const rows = await this.conn
         .select()
         .from(railMovements)
         .where(
           and(
-            inArray(railMovements.kind, opts.kinds ?? ['deposit', 'checkout_collection', 'fundraiser_donation']),
+            inArray(railMovements.kind, ['deposit', 'checkout_collection', 'fundraiser_donation']),
             eq(railMovements.status, 'processing'),
             isNotNull(railMovements.providerRef),
-            gte(railMovements.createdAt, opts.since),
-            opts.userId ? eq(railMovements.userId, opts.userId) : undefined,
+            isNull(railMovements.failureReason),
+            ne(railMovements.network, 'card'),
+            lt(railMovements.updatedAt, beforeIso),
+            where.since ? gte(railMovements.createdAt, where.since) : undefined,
+            where.userId ? eq(railMovements.userId, where.userId) : undefined,
+            where.sessionId ? eq(railMovements.sessionId, where.sessionId) : undefined,
           ),
         )
-        .orderBy(asc(railMovements.createdAt))
-        .limit(opts.limit);
+        .orderBy(asc(railMovements.updatedAt))
+        .limit(limit);
       return rows.map((r) => this.mapRailMovementRow(r));
     } catch (err) {
       this.wrapDbError('listWaitingCollections', err);
@@ -1024,7 +1032,7 @@ export class AnbarrDatabase {
           (SELECT t.id FROM transactions t WHERE t.user_id = u.id ORDER BY t.created_at DESC LIMIT 1) AS last_payment,
           (SELECT COUNT(*) FROM transactions t WHERE t.user_id = u.id AND t.status IN ('pending', 'in_escrow')) AS open_payments,
           (SELECT MAX(o.updated_at) FROM orders o WHERE o.buyer_id = u.id OR o.seller_id = u.id) AS last_order,
-          (SELECT MAX(m.updated_at) FROM rail_movements m WHERE m.user_id = u.id) AS last_phone_payment,
+          (SELECT MAX(m.updated_at) FROM rail_movements m WHERE m.user_id = u.id AND m.status <> 'processing') AS last_phone_payment,
           (SELECT a.updated_at FROM agents a WHERE a.user_id = u.id) AS agent_change,
           (SELECT COUNT(*) FROM help_messages h WHERE h.user_id = u.id AND h.status = 'answered' AND h.read_at IS NULL) AS answers,
           (SELECT COUNT(*) FROM rail_movements m WHERE m.user_id = u.id AND m.kind = 'deposit'
@@ -1040,6 +1048,33 @@ export class AnbarrDatabase {
       });
     } catch (err) {
       this.wrapDbError('getWalletPulse', err);
+    }
+  }
+
+  /** Marks a movement as just looked at, changing nothing else (so it cannot undo a status set meanwhile). */
+  public async touchRailMovement(id: string, at: string): Promise<void> {
+    try {
+      await this.conn.update(railMovements).set({ updatedAt: at }).where(eq(railMovements.id, id));
+    } catch (err) {
+      this.wrapDbError('touchRailMovement', err);
+    }
+  }
+
+  /**
+   * Records the rail's reference for a payout that has none yet, changing nothing else. Returns false
+   * when a reference was already there. A full-row write here could put back a status that the
+   * webhook or a status check set while the rail call was in flight.
+   */
+  public async setRailMovementProviderRef(id: string, providerRef: string, at: string): Promise<boolean> {
+    try {
+      const rows = await this.conn
+        .update(railMovements)
+        .set({ providerRef, updatedAt: at })
+        .where(and(eq(railMovements.id, id), isNull(railMovements.providerRef)))
+        .returning({ id: railMovements.id });
+      return rows.length > 0;
+    } catch (err) {
+      this.wrapDbError('setRailMovementProviderRef', err);
     }
   }
 
@@ -3343,6 +3378,26 @@ export class AnbarrDatabase {
     }
   }
 
+  /**
+   * Freeze or set the monthly limit of a card without writing its balance, so a settings change made
+   * while the card is loaded or unloaded cannot put an old balance back.
+   */
+  public async updateCardSettings(
+    cardId: string,
+    userId: string,
+    settings: { frozen?: boolean; monthlyLimit?: number },
+  ): Promise<void> {
+    const set: { frozen?: boolean; monthlyLimitMinor?: number } = {};
+    if (settings.frozen !== undefined) set.frozen = Boolean(settings.frozen);
+    if (settings.monthlyLimit !== undefined) set.monthlyLimitMinor = toMinor(settings.monthlyLimit);
+    if (!Object.keys(set).length) return;
+    try {
+      await this.conn.update(cards).set(set).where(and(eq(cards.id, cardId), eq(cards.userId, userId)));
+    } catch (err) {
+      this.wrapDbError('updateCardSettings', err);
+    }
+  }
+
   public async updateCard(card: StoredCard): Promise<void> {
     const balanceMinor = toMinor(card.balance);
     if (balanceMinor < 0) {
@@ -3704,6 +3759,38 @@ export class AnbarrDatabase {
         .where(eq(checkoutSessions.id, s.id));
     } catch (err) {
       this.wrapDbError('updateCheckoutSession', err);
+    }
+  }
+
+  /**
+   * Writes only the in-app approval fields of a checkout, and only while it is still open. A payment
+   * can land between reading the session and this write; a full-row write would then reopen a paid
+   * checkout and wipe its payer. Returns false when the checkout was no longer open.
+   */
+  public async updateCheckoutApproval(
+    id: string,
+    fields: {
+      approvalUserId?: string | null;
+      approvalRequestedAt?: string | null;
+      approvalRequests?: number;
+      approvalDeclined?: boolean;
+    },
+  ): Promise<boolean> {
+    const set: Partial<typeof checkoutSessions.$inferInsert> = {};
+    if (fields.approvalUserId !== undefined) set.approvalUserId = fields.approvalUserId;
+    if (fields.approvalRequestedAt !== undefined) set.approvalRequestedAt = fields.approvalRequestedAt;
+    if (fields.approvalRequests !== undefined) set.approvalRequests = fields.approvalRequests;
+    if (fields.approvalDeclined !== undefined) set.approvalDeclined = fields.approvalDeclined;
+    if (!Object.keys(set).length) return true;
+    try {
+      const rows = await this.conn
+        .update(checkoutSessions)
+        .set(set)
+        .where(and(eq(checkoutSessions.id, id), eq(checkoutSessions.status, 'open')))
+        .returning({ id: checkoutSessions.id });
+      return rows.length > 0;
+    } catch (err) {
+      this.wrapDbError('updateCheckoutApproval', err);
     }
   }
 

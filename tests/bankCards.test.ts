@@ -257,3 +257,42 @@ test('Monime: a card-only page, and the payment read back from Monime itself', a
   answers['GET /v1/checkout-sessions/cos-9'] = { status: 'pending' };
   assert.deepEqual(await rail.cardPaymentState('cos-9'), { status: 'processing' });
 });
+
+test('card money waits three days before it can leave the wallet', async () => {
+  const rail = new CardRail();
+  const t = await setUp(rail);
+  try {
+    const before = (await t.user('amie')).balance;
+    const theirs = (await t.user('bockarie')).balance;
+    const started = await t.pay('amie', 250);
+    rail.state = { status: 'completed', amountMinor: 25_000, currency: 'SLE', card: { scheme: 'visa', last4: '4242' } };
+    await t.call('amie', 'GET', `/api/bank-cards/payments/${started.body.payment.id}`);
+    assert.equal((await t.user('amie')).balance, before + 250);
+
+    assert.equal((await t.call('amie', 'POST', '/api/auth/pin', { pin: '4829' })).status, 200);
+    let n = 0;
+    const send = async (amount: number) => {
+      const sca = await t.call('amie', 'POST', '/api/auth/sca-authorize', { action: 'transfer', target: '@bockarie', amount, method: 'pin', pin: '4829' });
+      assert.equal(sca.status, 200, sca.body.error);
+      const token = (sca.body as unknown as { scaToken: string }).scaToken;
+      return t.call('amie', 'POST', '/api/transfers', { amount, channel: 'anbarr', recipient: '@bockarie', note: 'Card money', useEscrow: false, scaToken: token }, `card-hold-send-${(n += 1)}`);
+    };
+
+    // Straight after the top-up, the card money stays put and nothing moves.
+    const early = await send(250);
+    assert.equal(early.status, 400);
+    assert.match(early.body.error ?? '', /you added from a card/);
+    assert.equal((await t.user('amie')).balance, before + 250);
+    assert.equal((await t.user('bockarie')).balance, theirs);
+
+    // Three days after it arrived, it can go.
+    const m = (await t.db.getRailMovement(started.body.payment.id))!;
+    const past = new Date(Date.now() - 3 * 86_400_000 - 60_000).toISOString();
+    await t.db.updateRailMovement({ ...m, createdAt: past, updatedAt: past });
+    const later = await send(250);
+    assert.equal(later.status, 201, later.body.error);
+    assert.equal((await t.user('bockarie')).balance, theirs + 250);
+  } finally {
+    await t.done();
+  }
+});

@@ -92,7 +92,8 @@ async function start() {
 /** Lets the next look ask the network again, as a few seconds passing would. */
 async function makeOlder(memDb: MemoryAnbarrDatabase, id: string, ms: number) {
   const m = memDb.allRailMovements().find((x) => x.id === id)!;
-  await memDb.updateRailMovement({ ...m, createdAt: new Date(Date.parse(m.createdAt) - ms).toISOString() });
+  const earlier = (at: string) => new Date(Date.parse(at) - ms).toISOString();
+  await memDb.updateRailMovement({ ...m, createdAt: earlier(m.createdAt), updatedAt: earlier(m.updatedAt) });
 }
 
 test('a top-up shows up by itself, even when the network never sends its message', async () => {
@@ -152,6 +153,7 @@ test('an expired code ends the wait; money approved at the last second still lan
 
     const first = await topUp(15, 'live-wallet-exp-1');
     app.monime.codes.set('pmc-live-1', { id: 'pmc-live-1', status: 'expired', amount: { currency: 'SLE', value: 1500 } });
+    await makeOlder(app.memDb, first.id, 5_000);
     assert.equal((await look(first.id)).status, 'failed');
     assert.equal(await balance(), 0);
     assert.equal((await app.webhook('payment_code.completed', 'pmc-live-1', 1500)).resolution, 'succeeded');
@@ -161,6 +163,7 @@ test('an expired code ends the wait; money approved at the last second still lan
 
     const second = await topUp(20, 'live-wallet-exp-2');
     app.monime.codes.set('pmc-live-2', { id: 'pmc-live-2', status: 'completed', amount: { currency: 'SLE', value: 200 } });
+    await makeOlder(app.memDb, second.id, 5_000);
     assert.equal((await look(second.id)).status, 'processing', 'SLE 2 was paid for a SLE 20 code: held for a person to look at');
     assert.equal(await balance(), 15);
     const asked = app.monime.timesAsked();
@@ -205,10 +208,11 @@ test('the daily pass settles top-ups nobody came back to', async () => {
   process.env.CRON_SECRET = 'live-wallet-cron-secret-1';
   try {
     const { token } = await app.register('Kadija Jalloh', 'kadija_j', '077 505 606');
-    await app.call('/api/wallet/deposit', { amount: 12.5, channel: 'mobile_money' }, token, { 'Idempotency-Key': 'live-wallet-sweep-1' });
+    const made = await app.call('/api/wallet/deposit', { amount: 12.5, channel: 'mobile_money' }, token, { 'Idempotency-Key': 'live-wallet-sweep-1' });
+    await makeOlder(app.memDb, made.body.movement.id, 5_000);
     app.monime.codes.set('pmc-live-1', { id: 'pmc-live-1', status: 'completed', amount: { currency: 'SLE', value: 1250 } });
     const sweep = await app.call('/api/internal/rail-sweep', undefined, undefined, { Authorization: 'Bearer live-wallet-cron-secret-1' });
-    assert.equal(sweep.body.topUps, 1, JSON.stringify(sweep.body));
+    assert.equal(sweep.body.collections, 1, JSON.stringify(sweep.body));
     assert.equal((await app.call('/api/me/pulse', undefined, token)).body.balance, 12.5);
   } finally {
     delete process.env.CRON_SECRET;

@@ -1,5 +1,6 @@
 import React, { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { api, ApiError, formatSLE, NoConnectionError, roundSLE, type MobileMoneyMovement } from '../lib/api';
+import { freeToUse } from '../lib/bankCards';
 import type { LedgerTransaction, OpenScreen, WorkspaceSnapshot } from '../types';
 import { SecurityChallengeModal, type SecurityChallengeContext } from './SecurityChallengeModal';
 import {
@@ -119,7 +120,9 @@ export function PayFlow<R extends PaymentOutcome>({ plan, snapshot, onSnapshotUp
   const amount = amountFrom(text);
   const fee = amount ? (plan.feeFor?.(amount) ?? 0) : 0;
   const total = amount ? sum(amount, fee) : 0;
-  const short = amount ? sum(total, -user.balance) : 0;
+  const free = freeToUse(snapshot);
+  const have = free < user.balance ? `You can use ${formatSLE(free)} now` : `You have ${formatSLE(user.balance)}`;
+  const short = amount ? sum(total, -free) : 0;
   const leftToday = Math.max(0, sum(user.limits.dailyOutflowMax, -user.limits.dailyOutflowUsed));
   const most = Math.min(user.limits.perTransactionMax, leftToday);
   const overLimit = amount !== null && total > most;
@@ -286,7 +289,7 @@ export function PayFlow<R extends PaymentOutcome>({ plan, snapshot, onSnapshotUp
           }
           hint={
             <span className="flex flex-wrap justify-between gap-x-4 gap-y-1">
-              {!plan.chooseWallet && <span>You have {formatSLE(user.balance)}</span>}
+              {!plan.chooseWallet && <span>{have}</span>}
               <span>{feeWords}</span>
               {amount && plan.gives && <span className="w-full font-semibold text-ink">{plan.gives(amount)}</span>}
             </span>
@@ -323,7 +326,7 @@ export function PayFlow<R extends PaymentOutcome>({ plan, snapshot, onSnapshotUp
             value={wallet}
             onChange={(chosen) => setWallet(chosen as Wallet)}
             options={[
-              { value: 'anbarr', title: 'Anbarr Pay', detail: `You have ${formatSLE(user.balance)}` },
+              { value: 'anbarr', title: 'Anbarr Pay', detail: have },
               { value: 'orange', title: 'Orange Money' },
               { value: 'africell', title: 'Afrimoney' },
             ]}

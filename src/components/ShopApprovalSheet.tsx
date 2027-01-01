@@ -1,5 +1,6 @@
 import React, { lazy, Suspense, useState } from 'react';
 import { api, ApiError, formatSLE } from '../lib/api';
+import { freeToUse } from '../lib/bankCards';
 import type { ShopApproval, WorkspaceSnapshot } from '../types';
 import { SecurityChallengeModal, type SecurityChallengeContext } from './SecurityChallengeModal';
 import { MainButton, Notice, QuietButton, Sheet } from './ui';
@@ -29,7 +30,8 @@ export const ShopApprovalSheet: React.FC<ShopApprovalSheetProps> = ({ shop, snap
   const [challenge, setChallenge] = useState<SecurityChallengeContext | null>(null);
 
   const { user } = snapshot;
-  const short = Math.max(0, Math.round((shop.amount - user.balance) * 100) / 100);
+  const free = freeToUse(snapshot);
+  const short = Math.max(0, Math.round((shop.amount - free) * 100) / 100);
 
   const sayNo = async () => {
     setBusy(true);
@@ -78,7 +80,12 @@ export const ShopApprovalSheet: React.FC<ShopApprovalSheetProps> = ({ shop, snap
         </div>
         <div className="mt-6 space-y-3">
           {error && <Notice tone="bad">{error}</Notice>}
-          {short > 0 && <p className="text-center text-base text-ink">You have {formatSLE(user.balance)}.</p>}
+          {short > 0 && (
+            <p className="text-center text-base text-ink">
+              {free < user.balance ? 'You can use' : 'You have'} {formatSLE(free)}
+              {free < user.balance ? ' now' : ''}.
+            </p>
+          )}
           <MainButton disabled={busy} onClick={() => (short > 0 ? setAdding(short) : pay())}>
             {short > 0 ? `Add ${formatSLE(short)} first` : 'Pay now'}
           </MainButton>

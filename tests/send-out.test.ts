@@ -64,6 +64,7 @@ test('a top-up remembers which network and number paid it', async () => {
     assert.equal(asked.status, 202, JSON.stringify(asked.body));
     const [code] = [...app.monime.codes.values()];
     Object.assign(code, { status: 'completed', processedPaymentData: { amount: code.amount, channelData: { providerId: 'm18', accountId: '+23277444555' } } });
+    await app.db.touchRailMovement(asked.body.movement.id, new Date(Date.now() - 10_000).toISOString());
     const seen = await app.get(`/api/wallet/movements/${asked.body.movement.id}`, aminata);
     assert.equal(seen.body.movement.status, 'completed', JSON.stringify(seen.body));
     assert.equal(await app.balance(aminata), 40);

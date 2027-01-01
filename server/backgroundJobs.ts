@@ -20,8 +20,6 @@ export const WEBHOOK_BATCH = 50;
 export interface QuickJobsResult {
   skipped: boolean;
   settled: number;
-  /** Phone payments the network confirmed without telling us. */
-  topUps?: number;
   resent: number;
   refundHolds: { shops: number; amount: number } | null;
   webhooks: number;
@@ -31,14 +29,21 @@ export interface QuickJobsResult {
   loans?: number;
   /** Card payments that finished or ended. */
   cards?: number;
+  /** Phone payments (top-ups, checkouts, donations) that finished or ended. */
+  collections?: number;
+  /**
+   * Jobs that threw this run. The sweep routes answer 500 when this is not empty, so the scheduler
+   * (GitHub Actions, Vercel Cron) shows the run as failed instead of green.
+   */
+  failed?: string[];
 }
 
 export interface QuickJobsDeps<D> {
   /** Shared store with the guard_state table. Null runs the lease in this process only (tests, local dev). */
   lockStore: Queryable | null;
   checkWaitingPayouts: () => Promise<number>;
-  /** Top-ups, shop payments and gifts from a phone whose answer never reached us. */
-  checkWaitingTopUps?: () => Promise<number>;
+  /** Phone payments Monime has not reported finished, in case their webhook never came. */
+  checkWaitingCollections?: () => Promise<number>;
   sweepUnsentPayouts: () => Promise<number>;
   payOutRefundHolds: () => Promise<{ shops: number; amount: number }>;
   claimDueWebhookDeliveries: (limit: number) => Promise<D[]>;
@@ -91,54 +96,42 @@ export async function runQuickJobs<D>(deps: QuickJobsDeps<D>): Promise<QuickJobs
   const result: QuickJobsResult = { skipped: false, settled: 0, resent: 0, refundHolds: null, webhooks: 0 };
   const release = await claimJobLease(deps.lockStore, QUICK_JOBS_LEASE_KEY, QUICK_JOBS_LEASE_MS, deps.now);
   if (!release) return { ...result, skipped: true };
+  const failed: string[] = [];
+  // One job's error is logged and remembered, and the next job still runs.
+  const guarded = <T>(name: string, message: string, job: () => Promise<T>, fallback: T): Promise<T> =>
+    job().catch((err) => {
+      console.error(message, err);
+      failed.push(name);
+      return fallback;
+    });
   try {
-    // Ask about waiting payouts before resending, so one that went through is settled, not resent.
-    result.settled = await deps.checkWaitingPayouts().catch((err) => {
-      console.error('[jobs] waiting payouts could not be checked:', err);
-      return 0;
-    });
-    if (deps.checkWaitingTopUps) {
-      result.topUps = await deps.checkWaitingTopUps().catch((err) => {
-        console.error('[jobs] waiting phone payments could not be checked:', err);
-        return 0;
-      });
+    // Phone payments first: a customer whose money Monime already took is waiting for it.
+    if (deps.checkWaitingCollections) {
+      result.collections = await guarded('collections', '[jobs] waiting phone payments could not be checked:', deps.checkWaitingCollections, 0);
     }
-    result.resent = await deps.sweepUnsentPayouts().catch((err) => {
-      console.error('[jobs] unsent payouts could not be resent:', err);
-      return 0;
-    });
-    result.refundHolds = await deps.payOutRefundHolds().catch((err) => {
-      console.error('[refund-hold] payouts could not run:', err);
-      return null;
-    });
+    // Ask about waiting payouts before resending, so one that went through is settled, not resent.
+    result.settled = await guarded('payout_checks', '[jobs] waiting payouts could not be checked:', deps.checkWaitingPayouts, 0);
+    result.resent = await guarded('payout_resends', '[jobs] unsent payouts could not be resent:', deps.sweepUnsentPayouts, 0);
+    result.refundHolds = await guarded<{ shops: number; amount: number } | null>(
+      'refund_holds', '[refund-hold] payouts could not run:', deps.payOutRefundHolds, null);
     if (deps.settleOsusu) {
-      result.osusu = await deps.settleOsusu().catch((err) => {
-        console.error('[osusu] due payments could not run:', err);
-        return 0;
-      });
+      result.osusu = await guarded('osusu', '[osusu] due payments could not run:', deps.settleOsusu, 0);
     }
     // Card money first: it can pay a part that is due.
     if (deps.settleCards) {
-      result.cards = await deps.settleCards().catch((err) => {
-        console.error('[cards] waiting payments could not be checked:', err);
-        return 0;
-      });
+      result.cards = await guarded('cards', '[cards] waiting payments could not be checked:', deps.settleCards, 0);
     }
     if (deps.settleLoans) {
-      result.loans = await deps.settleLoans().catch((err) => {
-        console.error('[loans] due parts could not be taken:', err);
-        return 0;
-      });
+      result.loans = await guarded('loans', '[loans] due parts could not be taken:', deps.settleLoans, 0);
     }
-    const due = await deps.claimDueWebhookDeliveries(WEBHOOK_BATCH).catch((err) => {
-      console.error('[jobs] webhook retries could not be claimed:', err);
-      return [] as D[];
-    });
+    const due = await guarded('webhooks', '[jobs] webhook retries could not be claimed:',
+      () => deps.claimDueWebhookDeliveries(WEBHOOK_BATCH), [] as D[]);
     await Promise.all(
       due.map((d) => deps.deliverWebhook(d).catch((err) => console.error('Webhook retry delivery error:', err))),
     );
     result.webhooks = due.length;
-    await deps.guardSweepIfDue?.().catch((err) => console.error('[guard] money check failed:', err));
+    if (deps.guardSweepIfDue) await guarded('guard', '[guard] money check failed:', deps.guardSweepIfDue, undefined);
+    if (failed.length) result.failed = failed;
     return result;
   } finally {
     await release().catch((err) => console.error('[jobs] lease could not be freed:', err));

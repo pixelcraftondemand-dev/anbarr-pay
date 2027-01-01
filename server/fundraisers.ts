@@ -395,8 +395,9 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
         }
       : null;
     if (payPhone) {
-      // Said before anything moves, rather than after the money is already in the wallet.
-      const limits = await deps.checkOutflowLimits(user, amount);
+      // Said before anything moves, rather than after the money is already in the wallet. It goes
+      // through the wallet, so it counts as there: money that waits in the wallet does not stop it.
+      const limits = await deps.checkOutflowLimits({ ...user, balance: fromMinor(toMinor(user.balance) + toMinor(amount)) }, amount);
       if (limits.ok === false) throw new Refusal(limits.error, 403);
     }
     // The PIN approves this fundraiser, this amount and, for a phone, this number.

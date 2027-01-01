@@ -61,7 +61,8 @@ test('adding money from a bank account', async (t) => {
     const page = app.monime.pages.get('cos-2')!;
     assert.match(page.successUrl, /&app=1$/);
     page.status = 'cancelled';
-    // No message ever came: the app asks how it is doing, and we ask the company.
+    // No message ever came: the app asks how it is doing, and after a few seconds we ask the company.
+    await app.db.touchRailMovement(movement.id, new Date(Date.now() - 10_000).toISOString());
     const now = (await app.get(`/api/wallet/movements/${movement.id}`, aminata)).body.movement;
     assert.deepEqual([now.status, now.failureReason], ['failed', 'The payment was not finished.']);
     assert.equal(await app.balance(aminata), 85.5);

@@ -634,7 +634,7 @@ export function createGuard({ db, perPaymentMax, notify, now = Date.now }: Guard
 
   async function moneyController(): Promise<void> {
     const at = now();
-    const [negative, mismatch, stuck, failed, phones] = await Promise.all([
+    const [negative, mismatch, stuck, failed, phones, stuckIn] = await Promise.all([
       db.query(`SELECT id FROM users WHERE balance_minor < 0 OR reserved_balance_minor < 0 LIMIT 20`),
       // Every balance change also writes a transaction carrying the balance it left behind.
       db.query(
@@ -647,7 +647,7 @@ export function createGuard({ db, perPaymentMax, notify, now = Date.now }: Guard
       ),
       one(
         `SELECT COUNT(*) AS n, COALESCE(SUM(amount_minor), 0) AS total FROM rail_movements
-          WHERE status IN ('pending', 'processing') AND kind IN ('withdrawal', 'refund_payout') AND updated_at < $1`,
+          WHERE status IN ('pending', 'processing') AND kind IN ('withdrawal', 'refund_payout') AND created_at < $1`,
         [iso(at - 2 * HOUR)],
       ),
       one(
@@ -660,6 +660,14 @@ export function createGuard({ db, perPaymentMax, notify, now = Date.now }: Guard
           WHERE kind = 'withdrawal' AND status <> 'failed' AND created_at >= $1
           GROUP BY phone HAVING COUNT(DISTINCT user_id) >= 3 LIMIT 20`,
         [iso(at - 7 * DAY)],
+      ),
+      // Phone payments in: a payment code lives 10 minutes, so one still open after 30 means
+      // nobody has told us how it ended (no webhook, and the check could not reach Monime).
+      one(
+        `SELECT COUNT(*) AS n, COALESCE(SUM(amount_minor), 0) AS total FROM rail_movements
+          WHERE status = 'processing' AND kind IN ('deposit', 'checkout_collection', 'fundraiser_donation')
+            AND created_at < $1 AND created_at >= $2`,
+        [iso(at - 30 * 60_000), iso(at - 7 * DAY)],
       ),
     ]);
 
@@ -691,11 +699,23 @@ export function createGuard({ db, perPaymentMax, notify, now = Date.now }: Guard
       await raise({
         unit: 'money',
         rule: 'stuck_payouts',
-        severity: 'medium',
+        // High, so it is emailed: someone's money has left their wallet and not reached their phone.
+        severity: 'high',
         subject: 'payouts',
         title: 'Payouts waiting too long',
         detail: `${n(stuck.n)} payout${n(stuck.n) === 1 ? '' : 's'} worth ${sle(n(stuck.total))} unconfirmed for over 2 hours.`,
         advice: 'Look them up in Monime. Do not pay by hand until Monime shows the payout failed.',
+      });
+    }
+    if (n(stuckIn.n) > 0) {
+      await raise({
+        unit: 'money',
+        rule: 'stuck_collections',
+        severity: 'high',
+        subject: 'collections',
+        title: 'Phone payments in are not finishing',
+        detail: `${n(stuckIn.n)} top-up, checkout or donation payment${n(stuckIn.n) === 1 ? '' : 's'} worth ${sle(n(stuckIn.total))} still waiting after 30 minutes.`,
+        advice: 'Look each one up in Monime. If the phone paid, the customer is waiting for the money: check that the background jobs run and that Monime webhooks are on.',
       });
     }
     if (n(failed.n) >= 5) {

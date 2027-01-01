@@ -871,6 +871,44 @@ export class AnbarrDatabase {
     }
   }
 
+  /**
+   * Phone collections (top-ups, checkouts, donations) that Monime accepted but has not reported
+   * finished, least recently checked first so one that cannot be read never blocks the rest.
+   * Card payments have their own check (bankCards.settleWaiting).
+   */
+  public async listWaitingCollections(beforeIso: string, limit = 50, where: { userId?: string; sessionId?: string } = {}): Promise<StoredRailMovement[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(railMovements)
+        .where(
+          and(
+            inArray(railMovements.kind, ['deposit', 'checkout_collection', 'fundraiser_donation']),
+            eq(railMovements.status, 'processing'),
+            isNotNull(railMovements.providerRef),
+            ne(railMovements.network, 'card'),
+            lt(railMovements.updatedAt, beforeIso),
+            where.userId ? eq(railMovements.userId, where.userId) : undefined,
+            where.sessionId ? eq(railMovements.sessionId, where.sessionId) : undefined,
+          ),
+        )
+        .orderBy(asc(railMovements.updatedAt))
+        .limit(limit);
+      return rows.map((r) => this.mapRailMovementRow(r));
+    } catch (err) {
+      this.wrapDbError('listWaitingCollections', err);
+    }
+  }
+
+  /** Marks a movement as just looked at, changing nothing else (so it cannot undo a status set meanwhile). */
+  public async touchRailMovement(id: string, at: string): Promise<void> {
+    try {
+      await this.conn.update(railMovements).set({ updatedAt: at }).where(eq(railMovements.id, id));
+    } catch (err) {
+      this.wrapDbError('touchRailMovement', err);
+    }
+  }
+
   // ---------------- merchant wallet links ----------------
 
   private mapWalletLinkRow(row: typeof merchantWalletLinks.$inferSelect): StoredWalletLink {

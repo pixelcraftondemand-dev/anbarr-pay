@@ -790,12 +790,14 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
   }
 
   /**
-   * One customer's unfinished cash-outs, checked when they open the app instead of waiting for the
-   * next background run: asks Monime about accepted ones, and re-sends unanswered ones with the same key
+   * One customer's unfinished top-ups and cash-outs, checked when they open the app instead of waiting
+   * for the next background run: asks Monime about waiting top-ups and accepted cash-outs, and re-sends unanswered ones with the same key
    * (so a payout that did go through is never paid twice).
    */
   async function refreshPayoutsFor(userId: string): Promise<void> {
     if (!deps.rail) return;
+    // Top-ups first: they are what the customer is usually waiting to see.
+    await checkWaitingCollections({ userId, limit: 5, budgetMs: 3_000 });
     for (const m of await db.listWaitingPayouts(10, userId)) await checkWaitingPayouts(m);
     const before = new Date(Date.now() - 5 * 60_000).toISOString();
     for (const m of await db.listUnsentPayouts(before, 10, userId)) {
@@ -819,6 +821,52 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     return settled;
   }
 
+  /**
+   * Asks Monime about phone payments still waiting (top-ups, checkouts, donations), in case the
+   * webhook never came, and finishes them exactly as the webhook would: resolveCollection locks the
+   * movement and only acts while it is still processing, so a webhook and a check can never both
+   * credit. Each movement is looked at no more than once every {@code olderThanMs}, and a run stops
+   * after {@code budgetMs} so it cannot outlive the request or job that started it.
+   */
+  async function checkWaitingCollections(opts: {
+    only?: StoredRailMovement;
+    userId?: string;
+    sessionId?: string;
+    olderThanMs?: number;
+    limit?: number;
+    budgetMs?: number;
+  } = {}): Promise<number> {
+    const rail = deps.rail;
+    if (!rail?.collectionStatus) return 0;
+    const started = Date.now();
+    const olderThanMs = opts.olderThanMs ?? 15_000;
+    const before = new Date(Date.now() - olderThanMs).toISOString();
+    const list = opts.only
+      ? (opts.only.updatedAt < before ? [opts.only] : [])
+      : await db.listWaitingCollections(before, opts.limit ?? 50, { userId: opts.userId, sessionId: opts.sessionId });
+    let finished = 0;
+    for (const m of list) {
+      if (Date.now() - started > (opts.budgetMs ?? 90_000)) break;
+      if (m.status !== 'processing' || !m.providerRef || m.network === CARD_NETWORK) continue;
+      try {
+        const state = await rail.collectionStatus(m.providerRef);
+        if (state.providerId && state.accountId) {
+          await notePayer(m.providerRef, state.providerId, state.accountId);
+        }
+        if (SUCCESS.has(state.status) || FAILURE.has(state.status)) {
+          const result = await resolveCollection(m.providerRef, state.status, state.amountMinor ?? -1, state.currency ?? '');
+          if (result === 'succeeded' || result === 'failed' || result === 'duplicate') finished += 1;
+        } else {
+          await db.touchRailMovement(m.id, now());
+        }
+      } catch (err) {
+        console.warn(`[mobile-money] could not check payment ${m.id}:`, err instanceof Error ? err.message : err);
+        await db.touchRailMovement(m.id, now()).catch(() => {});
+      }
+    }
+    return finished;
+  }
+
   return {
     available: () => Boolean(deps.rail),
     live: () => Boolean(deps.rail?.live),
@@ -834,6 +882,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     startRefundPayout,
     sweepUnsentPayouts,
     checkWaitingPayouts,
+    checkWaitingCollections,
     refreshPayoutsFor,
     idempotencyKeyFrom: (raw: unknown) => {
       const key = String(raw ?? '').trim();

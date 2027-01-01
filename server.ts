@@ -3118,6 +3118,10 @@ export async function createServerApp(options: AppServerOptions = {}) {
     if (m.kind === 'withdrawal' && m.status === 'processing' && (await mobileMoney.checkWaitingPayouts(m)) > 0) {
       m = (await db.getRailMovement(id))!;
     }
+    // A top-up the phone already approved finishes here even when Monime's webhook never comes.
+    if (m.kind === 'deposit' && m.status === 'processing' && (await mobileMoney.checkWaitingCollections({ only: m, budgetMs: 5_000 })) > 0) {
+      m = (await db.getRailMovement(id))!;
+    }
     res.json({ movement: publicMovement(m) });
   }));
 
@@ -3204,6 +3208,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
   const quickJobs = (withGuard: boolean) =>
     runQuickJobs({
       lockStore: monitorStore,
+      checkWaitingCollections: () => mobileMoney.checkWaitingCollections(),
       checkWaitingPayouts: () => mobileMoney.checkWaitingPayouts(),
       sweepUnsentPayouts: () => mobileMoney.sweepUnsentPayouts(),
       payOutRefundHolds: () =>
@@ -3219,17 +3224,22 @@ export async function createServerApp(options: AppServerOptions = {}) {
       guardSweepIfDue: withGuard && guard ? () => guard.sweepIfDue() : undefined,
     });
   // Every few minutes from a scheduler (docs/BACKGROUND_JOBS.md), with Authorization: Bearer $CRON_SECRET.
+  // A run where any job threw answers 500, so the scheduler shows it failed and emails about it.
   app.all('/api/internal/frequent-sweep', requireCronSecret, asyncHandler(async (_req, res) => {
-    res.json(await quickJobs(true));
+    const quick = await quickJobs(true);
+    res.status(quick.failed?.length ? 500 : 200).json(quick);
   }));
   // Once a day from Vercel Cron: the same jobs, plus the full money check and removing old ID photos.
   app.all('/api/internal/rail-sweep', requireCronSecret, asyncHandler(async (_req, res) => {
     const quick = await quickJobs(false);
-    await guard?.sweep().catch((err) => console.error('[guard] daily check failed:', err));
+    await guard?.sweep().catch((err) => {
+      console.error('[guard] daily check failed:', err);
+      quick.failed = [...(quick.failed ?? []), 'guard_daily'];
+    });
     if (monitorStore) {
       await purgeKycMedia(monitorStore, Date.now()).catch((err) => console.error('[kyc] old ID photos could not be removed:', err));
     }
-    res.json(quick);
+    res.status(quick.failed?.length ? 500 : 200).json(quick);
   }));
   // Operator check of the Monime connection. Never returns the token, Space id or secret.
   app.get('/api/internal/rail-status', requireCronSecret, asyncHandler(async (_req, res) => {
@@ -4980,6 +4990,21 @@ export async function createServerApp(options: AppServerOptions = {}) {
     });
   }));
 
+  /**
+   * While the buyer or the shop waits on an open checkout, asks Monime whether its phone payment
+   * finished, so it is marked paid even when the webhook never comes (and before it can expire).
+   */
+  async function finishWaitingPhonePayment(session: StoredCheckoutSession): Promise<StoredCheckoutSession> {
+    if (session.status !== 'open' || !mobileMoney.available()) return session;
+    const finished = await mobileMoney
+      .checkWaitingCollections({ sessionId: session.id, limit: 3, budgetMs: 5_000 })
+      .catch((err) => {
+        console.warn('[mobile-money] checkout payment check failed:', err);
+        return 0;
+      });
+    return finished > 0 ? ((await db.getCheckoutSessionById(session.id)) ?? session) : session;
+  }
+
   app.get('/api/v1/checkout/sessions/:sessionId', requireSecretApiKey, asyncHandler(async (req, res) => {
     const merchant = res.locals.merchantUser as StoredUser;
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
@@ -4988,6 +5013,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.status(404).json({ error: 'Checkout session not found.' });
       return;
     }
+    sessionRecord = await finishWaitingPhonePayment(sessionRecord);
     if (sessionRecord.status === 'open' && Date.now() > Date.parse(sessionRecord.expiresAt)) {
       sessionRecord = (await closeOpenSession(cleanId, true)).session ?? sessionRecord;
     }
@@ -5316,6 +5342,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.status(404).json({ error: 'Checkout session not found.' });
       return;
     }
+    sessionRecord = await finishWaitingPhonePayment(sessionRecord);
     if (sessionRecord.status === 'open' && Date.now() > Date.parse(sessionRecord.expiresAt)) {
       sessionRecord = (await closeOpenSession(cleanId, true)).session ?? sessionRecord;
     }

@@ -654,9 +654,13 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
 
   /** Where a phone donation stands, for the page that waits for the donor to approve it. */
   router.get('/:id/donations/:movementId', run(async (req, res) => {
-    const m = await db.getRailMovement(sanitizeText(req.params.movementId, 48).toUpperCase());
+    let m = await db.getRailMovement(sanitizeText(req.params.movementId, 48).toUpperCase());
     if (!m || m.kind !== 'fundraiser_donation' || m.sessionId !== fundraiserIdFrom(req.params.id)) {
       throw new FundraiserError('Not found.', 404);
+    }
+    // The donor's phone may have paid while Monime's webhook never came: ask, at most every 15 seconds.
+    if (m.status === 'processing' && (await deps.mobileMoney.checkWaitingCollections({ only: m, budgetMs: 5_000 })) > 0) {
+      m = (await db.getRailMovement(m.id)) ?? m;
     }
     res.setHeader('Cache-Control', 'no-store');
     res.json({ movement: publicMovement(m) });

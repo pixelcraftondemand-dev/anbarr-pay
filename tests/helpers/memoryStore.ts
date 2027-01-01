@@ -236,6 +236,28 @@ export class MemoryAnbarrDatabase {
       .map((m) => clone(m));
   }
 
+  public async listWaitingCollections(beforeIso: string, limit = 50, where: { userId?: string; sessionId?: string } = {}): Promise<StoredRailMovement[]> {
+    return Array.from(this.railMovements.values())
+      .filter(
+        (m) =>
+          (m.kind === 'deposit' || m.kind === 'checkout_collection' || m.kind === 'fundraiser_donation') &&
+          m.status === 'processing' &&
+          m.providerRef &&
+          m.network !== 'card' &&
+          m.updatedAt < beforeIso &&
+          (!where.userId || m.userId === where.userId) &&
+          (!where.sessionId || m.sessionId === where.sessionId),
+      )
+      .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
+      .slice(0, limit)
+      .map((m) => clone(m));
+  }
+
+  public async touchRailMovement(id: string, at: string): Promise<void> {
+    const m = this.railMovements.get(id);
+    if (m) m.updatedAt = at;
+  }
+
   public async claimRailWebhookEvent(provider: string, eventId: string): Promise<boolean> {
     const key = `${provider}:${eventId}`;
     if (this.railEvents.has(key)) return false;

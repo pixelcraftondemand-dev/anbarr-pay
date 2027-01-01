@@ -3331,13 +3331,15 @@ export async function createServerApp(options: AppServerOptions = {}) {
     requireInboundRailSignature,
     inboundFundingIdempotency,
     asyncHandler(async (req, res) => {
-      const idemKey = sanitizeText(req.headers['idempotency-key'], 128);
       const identifier = sanitizeText(req.body?.handle || req.body?.email, 120).toLowerCase();
       const amount = parsePositiveAmount(req.body?.amount, 5_000_000);
       const channel = typeof req.body?.channel === 'string' ? req.body.channel : 'orange';
-      const providerRef = sanitizeText(req.body?.providerRef, 80) || idemKey;
+      // The provider's own reference is inside the signed body, so it is what makes a payment
+      // one payment. The Idempotency-Key header is not signed: a copied request with a new key
+      // must not credit the wallet again.
+      const providerRef = sanitizeText(req.body?.providerRef, 80);
 
-      if (!identifier || amount === null || !VALID_CHANNELS.has(channel) || channel === 'anbarr') {
+      if (!identifier || amount === null || !providerRef || !VALID_CHANNELS.has(channel) || channel === 'anbarr') {
         res.status(400).json({ error: 'Invalid inbound funding payload.' });
         return;
       }
@@ -3350,6 +3352,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
       try {
         const tx = await db.runInTransaction(async () => {
+          if (!(await db.claimRailWebhookEvent('inbound-funding', `${channel}:${providerRef}`))) return null;
           const fresh = (await db.getUserById(target.id, { forUpdate: true }))!;
           const capCheck = checkBalanceCap(fresh, amount);
           if (capCheck.ok === false) throw new Error(capCheck.error);
@@ -3372,6 +3375,10 @@ export async function createServerApp(options: AppServerOptions = {}) {
           await db.insertTransaction(newTx);
           return newTx;
         });
+        if (!tx) {
+          res.status(200).json({ ok: true, duplicate: true });
+          return;
+        }
         res.status(201).json({ ok: true, transactionId: tx.id });
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : 'Funding rejected.' });

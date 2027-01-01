@@ -1,4 +1,4 @@
-import { relations } from 'drizzle-orm';
+import { relations, sql } from 'drizzle-orm';
 import {
   bigint,
   boolean,
@@ -514,6 +514,54 @@ export const railWebhookEvents = pgTable(
  * Fundraisers: a person raises money for a cause. Donations are held on the fundraiser
  * (balance_minor) until the organiser withdraws them to their own wallet.
  */
+export const osusuGroups = pgTable('osusu_groups', {
+  id: text('id').primaryKey(),
+  code: text('code').notNull().unique(),
+  organiserId: text('organiser_id').notNull().references(() => users.id),
+  name: text('name').notNull(),
+  amountMinor: bigint('amount_minor', { mode: 'number' }).notNull(),
+  every: text('every').notNull(),
+  size: integer('size').notNull(),
+  startsOn: text('starts_on').notNull(),
+  keepBack: integer('keep_back').notNull().default(0),
+  status: text('status').notNull(),
+  round: integer('round').notNull().default(0),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const osusuMembers = pgTable(
+  'osusu_members',
+  {
+    groupId: text('group_id').notNull().references(() => osusuGroups.id),
+    userId: text('user_id').notNull().references(() => users.id),
+    name: text('name').notNull(),
+    handle: text('handle').notNull(),
+    turn: integer('turn'),
+    joinedAt: text('joined_at').notNull(),
+    receivedAt: text('received_at'),
+    keptMinor: bigint('kept_minor', { mode: 'number' }).notNull().default(0),
+  },
+  (table) => [primaryKey({ columns: [table.groupId, table.userId] }), index('idx_osusu_members_user').on(table.userId)],
+);
+
+export const osusuPayments = pgTable(
+  'osusu_payments',
+  {
+    id: text('id').primaryKey(),
+    groupId: text('group_id').notNull().references(() => osusuGroups.id),
+    round: integer('round').notNull(),
+    userId: text('user_id').notNull().references(() => users.id),
+    amountMinor: bigint('amount_minor', { mode: 'number' }).notNull(),
+    status: text('status').notNull(),
+    transactionId: text('transaction_id').notNull(),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('uq_osusu_payment_round').on(table.groupId, table.round, table.userId).where(sql`status <> 'returned'`),
+  ],
+);
+
 export const fundraisers = pgTable(
   'fundraisers',
   {

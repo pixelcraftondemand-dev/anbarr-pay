@@ -23,6 +23,8 @@ export interface QuickJobsResult {
   resent: number;
   refundHolds: { shops: number; amount: number } | null;
   webhooks: number;
+  /** Osusu groups where money moved. */
+  osusu?: number;
 }
 
 export interface QuickJobsDeps<D> {
@@ -33,6 +35,8 @@ export interface QuickJobsDeps<D> {
   payOutRefundHolds: () => Promise<{ shops: number; amount: number }>;
   claimDueWebhookDeliveries: (limit: number) => Promise<D[]>;
   deliverWebhook: (delivery: D) => Promise<unknown>;
+  /** Osusu payments and pots that are due, and what people owe each other. */
+  settleOsusu?: () => Promise<number>;
   /** The guard's money check, run only when its own 15-minute turn has come. */
   guardSweepIfDue?: () => Promise<unknown>;
   now?: () => number;
@@ -89,6 +93,12 @@ export async function runQuickJobs<D>(deps: QuickJobsDeps<D>): Promise<QuickJobs
       console.error('[refund-hold] payouts could not run:', err);
       return null;
     });
+    if (deps.settleOsusu) {
+      result.osusu = await deps.settleOsusu().catch((err) => {
+        console.error('[osusu] due payments could not run:', err);
+        return 0;
+      });
+    }
     const due = await deps.claimDueWebhookDeliveries(WEBHOOK_BATCH).catch((err) => {
       console.error('[jobs] webhook retries could not be claimed:', err);
       return [] as D[];

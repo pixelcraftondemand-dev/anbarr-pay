@@ -9,9 +9,10 @@ import {
   type StoredUser,
 } from './db.ts';
 import { KYC_TIER_LIMITS } from './kyc.ts';
-import { publicMovement, type MobileMoney } from './mobileMoney.ts';
+import { MobileMoneyError, publicMovement, type MobileMoney } from './mobileMoney.ts';
 import { createRateLimiter, sanitizeText } from './security.ts';
 import { parseDirectoryQuery, storySnippet } from './fundraiserDirectory.ts';
+import { phonePayout } from '../src/lib/fundraiserPayout.ts';
 
 /**
  * Fundraisers (GoFundMe-style). Anyone signed in starts one; it gets a public page at /f/:id.
@@ -21,8 +22,8 @@ import { parseDirectoryQuery, storySnippet } from './fundraiserDirectory.ts';
  * Money: a donation from a wallet debits the donor and adds to the fundraiser's held balance in
  * one database transaction; a donation from a phone (Orange Money / Afrimoney through the rail)
  * is added once the rail confirms it (server/mobileMoney.ts). Only the organiser can move the
- * held balance into their own wallet, within their account limits. Cashing out from the wallet to
- * Orange Money or Afrimoney then costs the normal 1% cash-out fee.
+ * held balance: into their own wallet, or through it straight to an Orange Money or Afrimoney
+ * phone. Both stay within their account limits; a phone costs the normal 1% cash-out fee.
  */
 
 export const FUNDRAISER_CATEGORIES = ['Medical', 'Education', 'Emergency', 'Community', 'Business', 'Faith', 'Funeral', 'Other'] as const;
@@ -163,7 +164,7 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
   const run =
     (fn: (req: Request, res: Response) => Promise<unknown>) => (req: Request, res: Response, next: NextFunction) => {
       fn(req, res).catch((err) => {
-        if (err instanceof FundraiserError) {
+        if (err instanceof FundraiserError || err instanceof MobileMoneyError) {
           res.status(err.status).json({ error: err.message });
           return;
         }
@@ -423,7 +424,11 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
     res.status(201).json({ update: { id: update.id, body: update.body, createdAt: update.createdAt } });
   }));
 
-  /** Moves held donations into the organiser's own wallet. */
+  /**
+   * Moves held donations to the organiser: into their wallet, or with `phone` on through the wallet
+   * to that Orange Money or Afrimoney number. The phone step is the ordinary cash-out, so if it is
+   * refused the money stays in the wallet.
+   */
   router.post('/:id/withdraw', deps.walletSensitiveLimiter, requireAuth, deps.idemp('fundraiser:withdraw'), run(async (req, res) => {
     const { user, f } = await ownFundraiser(req, res);
     const amount = parseAmount(req.body?.amount, MAX_GOAL);
@@ -431,11 +436,25 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
     if (f.status === 'taken_down') {
       throw new FundraiserError('Withdrawals are stopped while Anbarr Pay reviews this fundraiser. Contact support.', 409);
     }
+    const phoneDigits = String(req.body?.phone ?? '').replace(/\D/g, '');
+    const payPhone = phoneDigits
+      ? {
+          ...deps.mobileMoney.checkPayoutPhone(user, { channel: req.body?.channel, phone: req.body.phone }),
+          ...phonePayout(amount),
+          key: `fundraiser:${deps.mobileMoney.idempotencyKeyFrom(req.headers['idempotency-key'])}`,
+        }
+      : null;
+    if (payPhone) {
+      // Said before anything moves, rather than after the money is already in the wallet.
+      const limits = await deps.checkOutflowLimits(user, amount);
+      if (limits.ok === false) throw new FundraiserError(limits.error, 403);
+    }
+    // The PIN approves this fundraiser, this amount and, for a phone, this number.
     const sca = await deps.consumeAndVerifySca(
       user.id,
       sanitizeText(req.body?.scaToken, 128),
       'withdraw',
-      `fundraiser:${f.id.toLowerCase()}`,
+      `fundraiser:${f.id.toLowerCase()}${payPhone ? `:${phoneDigits}` : ''}`,
       toMinor(amount),
     );
     if (sca.ok === false) throw new FundraiserError(sca.error, 403);
@@ -488,10 +507,29 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
       await db.insertTransaction(tx);
       return { tx, fresh, organiser };
     });
+
+    let movement: ReturnType<typeof publicMovement> | undefined;
+    let phoneError: string | undefined;
+    if (payPhone) {
+      try {
+        movement = publicMovement(await deps.mobileMoney.startWithdrawal(result.organiser, {
+          channel: payPhone.network,
+          phone: payPhone.phone,
+          amount: payPhone.received,
+          fee: payPhone.fee,
+          idempotencyKey: payPhone.key,
+        }));
+      } catch (err) {
+        // The first half is done and stays done, so this is not an error: say where the money is.
+        if (!(err instanceof MobileMoneyError)) console.error('[fundraisers] payout to phone failed:', err);
+        phoneError = err instanceof MobileMoneyError ? err.message : 'We could not confirm the payment to your phone. Check your transactions before you try again.';
+      }
+    }
     res.status(201).json({
       transaction: result.tx,
       campaign: toPublicCampaign(result.fresh, user.id),
-      snapshot: await deps.buildSnapshot(result.organiser),
+      ...(payPhone ? { movement, phoneError } : {}),
+      snapshot: await deps.buildSnapshot((await db.getUserById(user.id)) ?? result.organiser),
     });
   }));
 

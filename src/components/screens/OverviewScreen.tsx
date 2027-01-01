@@ -17,6 +17,7 @@ import {
   txTypeLabel,
 } from '../../lib/api';
 import { registerBiometricCredential } from '../../lib/biometrics';
+import { FEATURES } from '../../lib/features';
 import { isPlatformBiometricsSupported } from '../../lib/webauthn';
 import {
   LedgerTransaction,
@@ -48,6 +49,10 @@ interface OverviewScreenProps {
   onLogout: () => void;
   onOpenAdmin: () => void;
   onNavigate: (screen: ScreenId) => void;
+  /** Open one of their own fundraisers to take money out. */
+  onWithdrawFundraiser: (id: string) => void;
+  /** Open Services on the fundraisers. */
+  onFindFundraiser: () => void;
   onSelectTransaction: (tx: LedgerTransaction) => void;
 }
 
@@ -71,6 +76,10 @@ function txIconName(tx: LedgerTransaction): string {
     case 'fundraiser_contribution':
     case 'fundraiser_payout':
       return 'volunteer_activism';
+    case 'osusu_payment':
+    case 'osusu_payout':
+    case 'osusu_return':
+      return 'group';
     case 'card_load':
     case 'card_unload':
       return 'credit_card';
@@ -101,6 +110,8 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
   onLogout,
   onOpenAdmin,
   onNavigate,
+  onWithdrawFundraiser,
+  onFindFundraiser,
   onSelectTransaction,
 }) => {
   const [balanceHidden, setBalanceHidden] = useState(false);
@@ -835,6 +846,22 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
               )}
             </div>
           </section>
+
+          {FEATURES.fundraisers && (
+            <button
+              type="button"
+              onClick={onFindFundraiser}
+              className="mt-4 w-full flex items-center justify-between gap-3 rounded-2xl border border-border bg-surface-card px-4 py-3 min-h-[56px] text-left text-sm text-ink hover:bg-surface-muted cursor-pointer"
+            >
+              <span>
+                <span className="block font-semibold">Looking for a fundraiser?</span>
+                <span className="block text-xs text-ink-muted">Find a cause to give to, or start your own.</span>
+              </span>
+              <span className="material-symbols-outlined text-[20px] text-ink-muted" aria-hidden="true">
+                arrow_forward
+              </span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -1341,6 +1368,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
             linkedBankAccounts={snapshot.linkedBankAccounts}
             onClose={() => setModalType(null)}
             onUpdated={(next, msg) => onSnapshotUpdate(next, msg)}
+            onWithdrawFundraiser={onWithdrawFundraiser}
           />
         </Suspense>
       )}

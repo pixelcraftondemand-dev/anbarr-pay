@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import { WorkspaceSnapshot } from '../../types';
 import { FintechAuthFlow } from '../FintechAuthFlow';
-import { FEATURES } from '../../lib/features';
 
 const LAST_HANDLE_STORAGE_KEY = 'anbarr_last_identifier';
 
@@ -102,21 +101,6 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ pendingPayCode
             <LockIcon className="w-3.5 h-3.5 mt-0.5 shrink-0" />
             Anbarr Pay staff will never ask for your PIN, password or a sign-in code by phone, SMS or WhatsApp.
           </p>
-
-          {FEATURES.fundraisers && (
-            <a
-              href="/fundraisers"
-              className="mt-4 flex items-center justify-between gap-3 rounded-2xl border border-border bg-surface-card px-4 py-3 text-sm text-ink hover:bg-surface-muted"
-            >
-              <span>
-                <span className="block font-semibold">Looking for a fundraiser?</span>
-                <span className="block text-xs text-ink-muted">Search causes people are raising money for. No account needed.</span>
-              </span>
-              <span className="material-symbols-outlined text-[20px] text-ink-muted" aria-hidden="true">
-                arrow_forward
-              </span>
-            </a>
-          )}
         </main>
 
         <footer className="py-6 px-4 text-center text-xs text-ink-subtle">

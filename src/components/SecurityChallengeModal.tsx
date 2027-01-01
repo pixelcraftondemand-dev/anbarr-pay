@@ -76,6 +76,12 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const resolvedRef = useRef(false);
+  // Callers pass a new onClose each time they redraw. Reading it from here keeps a redraw behind
+  // this box from wiping the digits already typed, or restarting the fingerprint check.
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   const stopBiometricListener = useCallback(() => {
     if (abortControllerRef.current) {
@@ -111,7 +117,7 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({
         });
         resolvedRef.current = true;
         await context.onAuthorized(sca.scaToken);
-        onClose();
+        onCloseRef.current();
       } else if (context.mode === 'action-sca') {
         const assertion = await captureBiometricAssertion(context.identifier, controller.signal);
         if (controller.signal.aborted || resolvedRef.current) return;
@@ -125,14 +131,14 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({
         });
         resolvedRef.current = true;
         await context.onAuthorized(sca.scaToken);
-        onClose();
+        onCloseRef.current();
       } else {
         const res = await signInWithDeviceBiometric(context.identifier, controller.signal);
         if (controller.signal.aborted || resolvedRef.current) return;
         resolvedRef.current = true;
         setAuthToken(res.token);
         context.onVerified(res.snapshot);
-        onClose();
+        onCloseRef.current();
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -151,7 +157,7 @@ export const SecurityChallengeModal: React.FC<SecurityChallengeModalProps> = ({
       }
       setBusy(false);
     }
-  }, [open, context, stopBiometricListener, onClose]);
+  }, [open, context, stopBiometricListener]);
 
   useEffect(() => {
     if (!open || !context) {

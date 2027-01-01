@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { formatSLE } from '../../lib/api';
 import { shareSheet } from '../../lib/nativeApp';
 import type { FundraiserCampaign, FundraiserCategory } from '../../types';
@@ -259,3 +259,39 @@ export const fieldClass =
   'w-full min-h-[48px] px-4 rounded-xl border border-border-strong bg-surface-card text-base text-ink placeholder:text-ink-subtle focus:outline-none focus:ring-2 focus:ring-primary focus:border-primary';
 
 export { formatSLE };
+
+export const newKey = (prefix: string) =>
+  `${prefix}-${typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
+
+/** A window that slides up on phones and sits in the middle on wider screens. */
+export const Sheet: React.FC<{ title: string; onClose: () => void; children: React.ReactNode }> = ({ title, onClose, children }) => {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    window.addEventListener('keydown', onKey);
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      document.body.style.overflow = overflow;
+    };
+  }, [onClose]);
+  return (
+    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center" role="dialog" aria-modal="true" aria-label={title}>
+      <button type="button" aria-label="Close" onClick={onClose} className="absolute inset-0 bg-black/55 cursor-default" />
+      <div className="relative w-full sm:max-w-md max-h-[92svh] overflow-y-auto bg-surface-card rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 shadow-2xl">
+        <div className="flex items-center justify-between gap-3 mb-4">
+          <h2 className="font-display text-lg font-bold text-ink">{title}</h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="w-10 h-10 rounded-full hover:bg-surface-muted flex items-center justify-center text-ink-muted cursor-pointer"
+          >
+            <Icon name="close" />
+          </button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+};

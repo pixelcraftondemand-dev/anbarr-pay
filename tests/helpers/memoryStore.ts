@@ -8,6 +8,9 @@ import type {
   StoredFundraiserDonation,
   StoredFundraiserReport,
   StoredFundraiserUpdate,
+  StoredOsusuGroup,
+  StoredOsusuMember,
+  StoredOsusuPayment,
   StoredListing,
   StoredMerchantKey,
   StoredMerchantPayout,
@@ -99,6 +102,8 @@ export class MemoryAnbarrDatabase {
   private fundraiserReports: StoredFundraiserReport[] = [];
   private fundraiserPhotos = new Map<string, { mime: string; dataBase64: string }>();
 
+  private osusu = { groups: [] as StoredOsusuGroup[], members: [] as StoredOsusuMember[], payments: [] as StoredOsusuPayment[] };
+
   private closedAccounts = new Map<string, ClosedAccount>();
 
   private txQueue: Promise<void> = Promise.resolve();
@@ -122,6 +127,7 @@ export class MemoryAnbarrDatabase {
       walletLinks: clone(Array.from(this.walletLinks.entries())),
       fundraisers: clone(Array.from(this.fundraisers.entries())),
       fundraiserDonations: clone(Array.from(this.fundraiserDonations.entries())),
+      osusu: clone(this.osusu),
       scaAuths: clone(Array.from(this.scaAuths.entries())),
       pinResetOtps: clone(Array.from(this.pinResetOtps.entries())),
       pinResetTokens: clone(Array.from(this.pinResetTokens.entries())),
@@ -142,6 +148,7 @@ export class MemoryAnbarrDatabase {
     this.walletLinks = new Map(snap.walletLinks);
     this.fundraisers = new Map(snap.fundraisers);
     this.fundraiserDonations = new Map(snap.fundraiserDonations);
+    this.osusu = snap.osusu;
     this.scaAuths = new Map(snap.scaAuths);
     this.pinResetOtps = new Map(snap.pinResetOtps);
     this.pinResetTokens = new Map(snap.pinResetTokens);
@@ -338,6 +345,67 @@ export class MemoryAnbarrDatabase {
   /** Test helper: every rail movement. */
   public allRailMovements(): StoredRailMovement[] {
     return Array.from(this.railMovements.values()).map((m) => clone(m));
+  }
+
+  // ---------------- osusu ----------------
+
+  public async insertOsusuGroup(g: StoredOsusuGroup): Promise<void> {
+    this.osusu.groups.unshift(clone(g));
+  }
+
+  public async updateOsusuGroup(g: StoredOsusuGroup): Promise<void> {
+    this.osusu.groups = this.osusu.groups.map((x) => (x.id === g.id ? clone(g) : x));
+  }
+
+  public async getOsusuGroup(where: { id: string } | { code: string }): Promise<StoredOsusuGroup | null> {
+    const g = this.osusu.groups.find((x) => ('id' in where ? x.id === where.id : x.code === where.code));
+    return g ? clone(g) : null;
+  }
+
+  public async listOsusuGroupsFor(userId: string): Promise<StoredOsusuGroup[]> {
+    return clone(this.osusu.groups.filter((g) => this.osusu.members.some((m) => m.groupId === g.id && m.userId === userId)));
+  }
+
+  public async insertOsusuMember(m: StoredOsusuMember): Promise<void> {
+    if (this.osusu.members.some((x) => x.groupId === m.groupId && x.userId === m.userId)) throw new Error('duplicate member');
+    this.osusu.members.push(clone(m));
+  }
+
+  public async updateOsusuMember(m: StoredOsusuMember): Promise<void> {
+    this.osusu.members = this.osusu.members.map((x) => (x.groupId === m.groupId && x.userId === m.userId ? clone(m) : x));
+  }
+
+  public async deleteOsusuMember(groupId: string, userId: string): Promise<void> {
+    this.osusu.members = this.osusu.members.filter((x) => x.groupId !== groupId || x.userId !== userId);
+  }
+
+  public async listOsusuMembers(groupId: string): Promise<StoredOsusuMember[]> {
+    return clone(this.osusu.members.filter((m) => m.groupId === groupId));
+  }
+
+  public async insertOsusuPayment(p: StoredOsusuPayment): Promise<void> {
+    if (this.osusu.payments.some((x) => x.groupId === p.groupId && x.round === p.round && x.userId === p.userId && x.status !== 'returned')) throw new Error('duplicate payment');
+    this.osusu.payments.push(clone(p));
+  }
+
+  public async listOsusuPayments(groupId: string): Promise<StoredOsusuPayment[]> {
+    return clone(this.osusu.payments.filter((p) => p.groupId === groupId));
+  }
+
+  public async settleOsusuPayments(groupId: string, round: number, status: 'paid_out' | 'returned'): Promise<void> {
+    for (const p of this.osusu.payments) if (p.groupId === groupId && p.round === round && p.status === 'held') p.status = status;
+  }
+
+  public async clearOsusuDebt(id: string): Promise<void> {
+    for (const p of this.osusu.payments) if (p.id === id && p.status === 'owed') p.status = 'paid_out';
+  }
+
+  public async getOsusuDebt(userId: string): Promise<number> {
+    return this.osusu.payments.filter((p) => p.userId === userId && p.status === 'owed').reduce((sum, p) => sum + p.amount, 0);
+  }
+
+  public async listOsusuToSettle(): Promise<StoredOsusuGroup[]> {
+    return clone(this.osusu.groups.filter((g) => g.status === 'running' || this.osusu.payments.some((p) => p.groupId === g.id && p.status === 'owed')));
   }
 
   // ---------------- fundraisers ----------------

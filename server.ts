@@ -34,6 +34,7 @@ import { payOutRefundHolds, refundHoldSummary } from './server/refundHold.ts';
 import { runQuickJobs } from './server/backgroundJobs.ts';
 import { REFUND_HOLD_DAYS } from './src/lib/refundHold.ts';
 import { createFundraiserRouter, fundraiserAdmin, fundraiserIdFrom } from './server/fundraisers.ts';
+import { createOsusu } from './server/osusu.ts';
 import { loadIndexTemplate, renderFundraiserHtml } from './server/fundraiserShare.ts';
 import { createEmbeddedCheckout, embedAncestors, embedFrameHeaders, EmbedError } from './server/embeddedCheckout.ts';
 import { decideIdCheck, getIdCheck, readIdCheckDetails, saveIdCheck, toSubmissionSummary } from './server/idChecks.ts';
@@ -143,6 +144,8 @@ export interface AppServerOptions {
   isProd?: boolean;
   attachVite?: boolean;
   disableWorker?: boolean;
+  /** For tests: the day an Osusu thinks it is (YYYY-MM-DD). */
+  osusuToday?: () => string;
 }
 
 function roundMoney(n: number): number {
@@ -3204,6 +3207,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
           newId,
           isHeld: async (userId) => (monitorStore ? accountIsHeld(monitorStore, userId) : false),
         }),
+      settleOsusu: () => osusu.settleDue(),
       claimDueWebhookDeliveries: (limit) => db.claimDueWebhookDeliveries(limit),
       deliverWebhook: (d) => executeWebhookDeliveryAttempt(d),
       guardSweepIfDue: withGuard && guard ? () => guard.sweepIfDue() : undefined,
@@ -3723,6 +3727,22 @@ export async function createServerApp(options: AppServerOptions = {}) {
     newId,
     sendMobileMoneyError,
   }));
+
+  // ==================== OSUSU ====================
+  const osusu = createOsusu({
+    db,
+    requireAuth,
+    idemp,
+    walletSensitiveLimiter,
+    consumeAndVerifySca,
+    checkOutflowLimits,
+    checkBalanceCap,
+    buildSnapshot,
+    newId,
+    isHeld: async (userId) => (monitorStore ? accountIsHeld(monitorStore, userId) : false),
+    today: options.osusuToday,
+  });
+  app.use('/api/osusu', osusu.router);
 
   // ==================== MARKETPLACE & ESCROW ====================
   app.get('/api/marketplace/listings', asyncHandler(async (req, res) => {

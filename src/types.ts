@@ -77,6 +77,9 @@ export type TransactionType =
   | 'bill_payment'
   | 'fundraiser_contribution'
   | 'fundraiser_payout'
+  | 'osusu_payment'
+  | 'osusu_payout'
+  | 'osusu_return'
   | 'gateway_checkout';
 
 export type TransactionStatus = 'completed' | 'in_escrow' | 'refunded' | 'pending' | 'failed';
@@ -498,6 +501,51 @@ export interface FundraiserCampaign {
   takedownReason?: string | null;
   /** Only for the organiser: shown in the public fundraiser list. */
   listed?: boolean;
+}
+
+export interface OsusuPerson {
+  name: string;
+  handle: string;
+  /** The round whose pot is theirs; null until the group starts. */
+  turn: number | null;
+  turnOn: string | null;
+  isMe: boolean;
+  isOrganiser: boolean;
+  /** Has paid the round that is open now. */
+  paid: boolean;
+  received: boolean;
+  /** Missed payments they still owe the people whose pots went out short. */
+  owes: number;
+}
+
+/** An Osusu savings group, as one person sees it (server/osusu.ts). */
+export interface OsusuGroup {
+  id: string;
+  name: string;
+  code: string;
+  amount: number;
+  every: 'day' | 'week' | 'month';
+  size: number;
+  startsOn: string;
+  status: 'gathering' | 'running' | 'finished' | 'stopped';
+  round: number;
+  pot: number;
+  /** Percent of what the receiver still has to pay that is kept back from their pot. */
+  keepBack: number;
+  keptThisRound: number;
+  waitsUntil: string | null;
+  iOwe: number;
+  myKept: number;
+  dueOn: string | null;
+  late: boolean;
+  isOrganiser: boolean;
+  isMember: boolean;
+  myTurn: number | null;
+  myTurnOn: string | null;
+  iPaid: boolean;
+  canCollect: boolean;
+  canCancel: boolean;
+  members: OsusuPerson[];
 }
 
 /** One page of the public fundraiser list (GET /api/fundraisers/browse). */

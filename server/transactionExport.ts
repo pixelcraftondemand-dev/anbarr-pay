@@ -28,6 +28,9 @@ export const EXPORT_TYPES = [
   'bill_payment',
   'fundraiser_contribution',
   'fundraiser_payout',
+  'osusu_payment',
+  'osusu_payout',
+  'osusu_return',
   'gateway_checkout',
 ] as const;
 

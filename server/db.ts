@@ -39,6 +39,9 @@ import {
   fundraiserPhotos,
   fundraiserReports,
   fundraiserUpdates,
+  osusuGroups,
+  osusuMembers,
+  osusuPayments,
   recipients,
   sandboxWebhookInbox,
   scaAuthorizations,
@@ -52,6 +55,7 @@ import {
 } from '../src/db/schema.ts';
 import { decryptAtRest, encryptAtRest, hashSha256 } from './security.ts';
 import { likePattern, type DirectoryQuery } from './fundraiserDirectory.ts';
+import type { OsusuEvery } from '../src/lib/osusu.ts';
 
 export function toMinor(amount: number): number {
   return Math.round(amount * 100);
@@ -151,7 +155,10 @@ export interface StoredTransaction {
     | 'gateway_checkout'
     | 'reserve_release'
     | 'fundraiser_contribution'
-    | 'fundraiser_payout';
+    | 'fundraiser_payout'
+    | 'osusu_payment'
+    | 'osusu_payout'
+    | 'osusu_return';
   /** pending: a withdrawal sent to the rail and not yet confirmed; failed: it was reversed. */
   status: 'completed' | 'in_escrow' | 'refunded' | 'pending' | 'failed';
   amount: number;
@@ -459,6 +466,51 @@ export interface StoredEmbedChallenge {
   expiresAt: string;
   verifiedAt?: string;
   usedAt?: string;
+}
+
+/** An Osusu savings group (server/osusu.ts). `round` is 0 until it starts. */
+export interface StoredOsusuGroup {
+  id: string;
+  code: string;
+  organiserId: string;
+  name: string;
+  /** What each person pays every round. */
+  amount: number;
+  every: OsusuEvery;
+  size: number;
+  /** The day round 1 is due, YYYY-MM-DD. */
+  startsOn: string;
+  /** Percent of what the receiver still has to pay that is kept back from their pot. */
+  keepBack: number;
+  status: 'gathering' | 'running' | 'finished' | 'stopped';
+  round: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StoredOsusuMember {
+  groupId: string;
+  userId: string;
+  name: string;
+  handle: string;
+  /** The round whose pot is theirs; set when the group starts. */
+  turn: number | null;
+  joinedAt: string;
+  receivedAt?: string;
+  /** Kept back from their pot: it pays the rounds they miss, and the rest is theirs at the end. */
+  kept: number;
+}
+
+export interface StoredOsusuPayment {
+  id: string;
+  groupId: string;
+  round: number;
+  userId: string;
+  amount: number;
+  /** 'owed': the pot went out without this payment, so it is due to that round's receiver. */
+  status: 'held' | 'paid_out' | 'returned' | 'owed';
+  transactionId: string;
+  createdAt: string;
 }
 
 export type FundraiserStatus = 'active' | 'paused' | 'completed' | 'taken_down';
@@ -1139,6 +1191,155 @@ export class AnbarrDatabase {
         .where(and(eq(railWebhookEvents.provider, provider), eq(railWebhookEvents.eventId, eventId)));
     } catch (err) {
       this.wrapDbError('releaseRailWebhookEvent', err);
+    }
+  }
+
+  // ---------------- osusu ----------------
+
+  private mapOsusuGroup({ amountMinor, ...row }: typeof osusuGroups.$inferSelect): StoredOsusuGroup {
+    return { ...row, amount: fromMinor(amountMinor), every: row.every as OsusuEvery, status: row.status as StoredOsusuGroup['status'] };
+  }
+
+  public async insertOsusuGroup({ amount, ...g }: StoredOsusuGroup): Promise<void> {
+    try {
+      await this.conn.insert(osusuGroups).values({ ...g, amountMinor: toMinor(amount) });
+    } catch (err) {
+      this.wrapDbError('insertOsusuGroup', err);
+    }
+  }
+
+  public async updateOsusuGroup(g: StoredOsusuGroup): Promise<void> {
+    try {
+      await this.conn
+        .update(osusuGroups)
+        .set({ status: g.status, round: g.round, size: g.size, startsOn: g.startsOn, updatedAt: g.updatedAt })
+        .where(eq(osusuGroups.id, g.id));
+    } catch (err) {
+      this.wrapDbError('updateOsusuGroup', err);
+    }
+  }
+
+  public async getOsusuGroup(where: { id: string } | { code: string }, opts: { forUpdate?: boolean } = {}): Promise<StoredOsusuGroup | null> {
+    try {
+      const base = this.conn.select().from(osusuGroups).where('id' in where ? eq(osusuGroups.id, where.id) : eq(osusuGroups.code, where.code));
+      const rows = opts.forUpdate && this.txStorage.getStore() ? await base.for('update') : await base;
+      return rows[0] ? this.mapOsusuGroup(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getOsusuGroup', err);
+    }
+  }
+
+  /** The groups one person is in, newest first. */
+  public async listOsusuGroupsFor(userId: string): Promise<StoredOsusuGroup[]> {
+    try {
+      const mine = this.conn.select({ id: osusuMembers.groupId }).from(osusuMembers).where(eq(osusuMembers.userId, userId));
+      const rows = await this.conn.select().from(osusuGroups).where(inArray(osusuGroups.id, mine)).orderBy(desc(osusuGroups.createdAt)).limit(50);
+      return rows.map((r) => this.mapOsusuGroup(r));
+    } catch (err) {
+      this.wrapDbError('listOsusuGroupsFor', err);
+    }
+  }
+
+  public async insertOsusuMember({ kept, ...m }: StoredOsusuMember): Promise<void> {
+    try {
+      await this.conn.insert(osusuMembers).values({ ...m, keptMinor: toMinor(kept) });
+    } catch (err) {
+      this.wrapDbError('insertOsusuMember', err);
+    }
+  }
+
+  public async updateOsusuMember(m: StoredOsusuMember): Promise<void> {
+    try {
+      await this.conn
+        .update(osusuMembers)
+        .set({ turn: m.turn, receivedAt: m.receivedAt ?? null, keptMinor: toMinor(m.kept) })
+        .where(and(eq(osusuMembers.groupId, m.groupId), eq(osusuMembers.userId, m.userId)));
+    } catch (err) {
+      this.wrapDbError('updateOsusuMember', err);
+    }
+  }
+
+  public async deleteOsusuMember(groupId: string, userId: string): Promise<void> {
+    try {
+      await this.conn.delete(osusuMembers).where(and(eq(osusuMembers.groupId, groupId), eq(osusuMembers.userId, userId)));
+    } catch (err) {
+      this.wrapDbError('deleteOsusuMember', err);
+    }
+  }
+
+  public async listOsusuMembers(groupId: string): Promise<StoredOsusuMember[]> {
+    try {
+      const rows = await this.conn.select().from(osusuMembers).where(eq(osusuMembers.groupId, groupId)).orderBy(asc(osusuMembers.joinedAt));
+      return rows.map(({ keptMinor, ...r }) => ({ ...r, receivedAt: r.receivedAt ?? undefined, kept: fromMinor(keptMinor) }));
+    } catch (err) {
+      this.wrapDbError('listOsusuMembers', err);
+    }
+  }
+
+  public async insertOsusuPayment({ amount, ...p }: StoredOsusuPayment): Promise<void> {
+    try {
+      await this.conn.insert(osusuPayments).values({ ...p, amountMinor: toMinor(amount) });
+    } catch (err) {
+      this.wrapDbError('insertOsusuPayment', err);
+    }
+  }
+
+  public async listOsusuPayments(groupId: string): Promise<StoredOsusuPayment[]> {
+    try {
+      const rows = await this.conn.select().from(osusuPayments).where(eq(osusuPayments.groupId, groupId)).orderBy(asc(osusuPayments.createdAt));
+      return rows.map(({ amountMinor, ...r }) => ({ ...r, amount: fromMinor(amountMinor), status: r.status as StoredOsusuPayment['status'] }));
+    } catch (err) {
+      this.wrapDbError('listOsusuPayments', err);
+    }
+  }
+
+  /** Marks a round's held payments as handed over or given back. */
+  public async settleOsusuPayments(groupId: string, round: number, status: 'paid_out' | 'returned'): Promise<void> {
+    try {
+      await this.conn
+        .update(osusuPayments)
+        .set({ status })
+        .where(and(eq(osusuPayments.groupId, groupId), eq(osusuPayments.round, round), eq(osusuPayments.status, 'held')));
+    } catch (err) {
+      this.wrapDbError('settleOsusuPayments', err);
+    }
+  }
+
+  /** An owed payment reached the person it was owed to. */
+  public async clearOsusuDebt(id: string): Promise<void> {
+    try {
+      await this.conn.update(osusuPayments).set({ status: 'paid_out' }).where(and(eq(osusuPayments.id, id), eq(osusuPayments.status, 'owed')));
+    } catch (err) {
+      this.wrapDbError('clearOsusuDebt', err);
+    }
+  }
+
+  /** What one person owes other Osusu members, over all their groups. */
+  public async getOsusuDebt(userId: string): Promise<number> {
+    try {
+      const rows = await this.conn
+        .select({ total: sql<number>`coalesce(sum(${osusuPayments.amountMinor}), 0)` })
+        .from(osusuPayments)
+        .where(and(eq(osusuPayments.userId, userId), eq(osusuPayments.status, 'owed')));
+      return fromMinor(Number(rows[0]?.total ?? 0));
+    } catch (err) {
+      this.wrapDbError('getOsusuDebt', err);
+    }
+  }
+
+  /** Groups the timed job looks at: running ones, and any where someone still owes. */
+  public async listOsusuToSettle(limit = 500): Promise<StoredOsusuGroup[]> {
+    try {
+      const owing = this.conn.select({ id: osusuPayments.groupId }).from(osusuPayments).where(eq(osusuPayments.status, 'owed'));
+      const rows = await this.conn
+        .select()
+        .from(osusuGroups)
+        .where(or(eq(osusuGroups.status, 'running'), inArray(osusuGroups.id, owing)))
+        .orderBy(asc(osusuGroups.updatedAt))
+        .limit(limit);
+      return rows.map((r) => this.mapOsusuGroup(r));
+    } catch (err) {
+      this.wrapDbError('listOsusuToSettle', err);
     }
   }
 
@@ -1936,6 +2137,9 @@ export class AnbarrDatabase {
             sql`strpos(${idempotencyKeys.cacheKey}, ${`:merchant:${id}:`}) > 0`,
           ),
         );
+
+      // Finished Osusu groups keep their payments; the person's name goes.
+      await this.conn.update(osusuMembers).set({ name: shell.name, handle: `@${shell.handle}` }).where(eq(osusuMembers.userId, id));
 
       // Fundraisers: the money trail stays, the public page and the story go.
       const mine = this.conn.select({ id: fundraisers.id }).from(fundraisers).where(eq(fundraisers.organiserId, id));

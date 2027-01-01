@@ -1289,7 +1289,7 @@ const PayoutMerchants: React.FC<{ call: Call }> = ({ call }) => {
 const EXPORT_TYPES = [
   'deposit', 'withdrawal', 'transfer_out', 'transfer_in', 'escrow_hold', 'escrow_release', 'reserve_release',
   'escrow_refund', 'card_load', 'card_unload', 'bill_payment', 'fundraiser_contribution', 'fundraiser_payout',
-  'gateway_checkout',
+  'osusu_payment', 'osusu_payout', 'osusu_return', 'gateway_checkout',
 ] as const;
 
 /** Every transaction as a spreadsheet file (CSV) for Excel or Google Sheets. */

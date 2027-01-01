@@ -24,6 +24,7 @@ import {
 const FundraisersHome = lazy(() =>
   import('../fundraisers/FundraisersHome').then((m) => ({ default: m.FundraisersHome })),
 );
+const OsusuHome = lazy(() => import('../osusu/OsusuHome').then((m) => ({ default: m.OsusuHome })));
 const WalletActionModal = lazy(() =>
   import('../modals/WalletActionModal').then((m) => ({ default: m.WalletActionModal })),
 );
@@ -40,16 +41,21 @@ interface ServicesScreenProps {
   onClearPayCode: () => void;
   /** A fundraiser to open (the person followed its link and signed in to give). */
   pendingFundraiserId?: string | null;
+  /** That fundraiser is their own and they came to take money out. */
+  pendingFundraiserWithdraw?: boolean;
   /** Open on the Fundraisers tab (from "Start a fundraiser" on the public list). */
   openFundraisers?: boolean;
   onClearFundraiser?: () => void;
+  /** An Osusu the person was invited to by link. */
+  pendingOsusuCode?: string | null;
+  onClearOsusu?: () => void;
   onAuthSuccess: (snapshot: WorkspaceSnapshot) => void;
   onSnapshotUpdate: (snapshot: WorkspaceSnapshot, toast?: string) => void;
   onNavigate: (screen: ScreenId) => void;
   onSelectTransaction: (tx: LedgerTransaction) => void;
 }
 
-type ServiceTab = 'bills' | 'fundraisers' | 'banking' | 'links' | 'escrow' | 'gateway';
+type ServiceTab = 'bills' | 'fundraisers' | 'osusu' | 'microfinance' | 'insurance' | 'banking' | 'links' | 'escrow' | 'gateway';
 
 const TOPUP_CARRIERS: Array<{ id: MobileTopUpCarrier; label: string; hint: string }> = [
   { id: 'Orange', label: 'Orange', hint: 'Airtime & Data' },
@@ -64,15 +70,18 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
   pendingPayCode,
   onClearPayCode,
   pendingFundraiserId = null,
+  pendingFundraiserWithdraw = false,
   openFundraisers = false,
   onClearFundraiser,
+  pendingOsusuCode = null,
+  onClearOsusu,
   onAuthSuccess,
   onSnapshotUpdate,
   onNavigate,
   onSelectTransaction,
 }) => {
   const [tab, setTab] = useState<ServiceTab>(
-    pendingPayCode ? 'links' : (pendingFundraiserId || openFundraisers) && FEATURES.fundraisers ? 'fundraisers' : 'bills',
+    pendingPayCode ? 'links' : pendingOsusuCode ? 'osusu' : (pendingFundraiserId || openFundraisers) && FEATURES.fundraisers ? 'fundraisers' : 'bills',
   );
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [walletModal, setWalletModal] = useState<WalletModalType>(null);
@@ -750,11 +759,14 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
       </div>
 
       {/* Services: one icon tile each, with a short label under it. */}
-      <nav aria-label="Services" className="grid grid-cols-3 sm:grid-cols-6 gap-2.5 sm:gap-3">
+      <nav aria-label="Services" className="grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-9 gap-2.5 sm:gap-3">
         {(
           [
             { id: 'bills', icon: 'receipt_long', label: 'Bills', soon: !FEATURES.billPayments && !FEATURES.airtimeTopUp, count: 0 },
             { id: 'fundraisers', icon: 'volunteer_activism', label: 'Fundraisers', soon: !FEATURES.fundraisers, count: 0 },
+            { id: 'osusu', icon: 'group', label: 'Osusu', soon: !FEATURES.osusu, count: 0 },
+            { id: 'microfinance', icon: 'storefront', label: 'Microfinance', soon: !FEATURES.microfinance, count: 0 },
+            { id: 'insurance', icon: 'health_and_safety', label: 'Insurance', soon: !FEATURES.insurance, count: 0 },
             { id: 'banking', icon: 'account_balance', label: 'Bank & ID', soon: false, count: 0 },
             { id: 'links', icon: 'link', label: 'Pay links', soon: false, count: snapshot?.paymentRequests.length ?? 0 },
             { id: 'escrow', icon: 'handshake', label: 'Escrow', soon: false, count: snapshot?.orders.length ?? 0 },
@@ -1167,12 +1179,37 @@ export const ServicesScreen: React.FC<ServicesScreenProps> = ({
         <FundraisersHome
           snapshot={snapshot}
           initialFundraiserId={pendingFundraiserId}
+          initialWithdraw={pendingFundraiserWithdraw}
           onInitialOpened={onClearFundraiser}
           onSnapshotUpdate={onSnapshotUpdate}
           onSelectTransaction={onSelectTransaction}
           onSignIn={() => setShowAuthModal(true)}
         />
         </Suspense>
+      )}
+
+      {tab === 'osusu' && (
+        <Suspense fallback={<div className="h-64 rounded-3xl bg-surface-muted animate-pulse" />}>
+          <OsusuHome
+            snapshot={snapshot}
+            initialCode={pendingOsusuCode}
+            onInitialOpened={onClearOsusu}
+            onSnapshotUpdate={onSnapshotUpdate}
+            onSignIn={() => setShowAuthModal(true)}
+          />
+        </Suspense>
+      )}
+
+      {tab === 'microfinance' && !FEATURES.microfinance && (
+        <ComingSoon title="Microfinance" icon="storefront">
+          Buy stock or tools for your business now and pay back in small parts, with no interest. It opens when a licensed lender joins Anbarr Pay.
+        </ComingSoon>
+      )}
+
+      {tab === 'insurance' && !FEATURES.insurance && (
+        <ComingSoon title="Insurance" icon="health_and_safety">
+          Cover for your health, your phone or your shop, paid in small amounts from your wallet. It opens when a licensed insurer joins Anbarr Pay.
+        </ComingSoon>
       )}
 
       {/* TAB: Banking & Identity Verification (Moved from Home Page) */}

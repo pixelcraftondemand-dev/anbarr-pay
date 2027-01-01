@@ -221,6 +221,14 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
 
   // ---------------- withdrawal ----------------
 
+  /** Whether this number can be paid right now; throws the reason if not. Moves nothing. */
+  function checkPayoutPhone(user: StoredUser, input: { channel?: unknown; phone: unknown }): { phone: string; network: Network } {
+    const phone = sierraLeonePhone(input.phone);
+    const network = networkFor(input.channel, phone);
+    requireRail(network, user);
+    return { phone, network };
+  }
+
   async function startWithdrawal(user: StoredUser, input: {
     channel?: unknown; phone: unknown; amount: number; fee: number; idempotencyKey: string;
     /** Set when it is a payment to someone else (Send) rather than the user's own cash-out. */
@@ -811,6 +819,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     available: () => Boolean(deps.rail),
     live: () => Boolean(deps.rail?.live),
     startDeposit,
+    checkPayoutPhone,
     startWithdrawal,
     startSessionCollection,
     startFundraiserDonation,

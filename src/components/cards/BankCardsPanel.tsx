@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../../lib/api';
-import { cardTitle } from '../../lib/bankCards';
+import { CARD_HOLD_DAYS, cardTitle } from '../../lib/bankCards';
 import type { BankCard, BankCardsInfo, WorkspaceSnapshot } from '../../types';
 import { AddMoneyFlow } from '../modals/AddMoneyFlow';
 import { ErrorNote, mainButton, messageOf, quietButton } from '../moneyUi';
@@ -31,7 +31,7 @@ export const BankCardsPanel: React.FC<{ snapshot: WorkspaceSnapshot; onSnapshotU
     <section aria-labelledby="bank-cards" className="bg-surface-card border border-border rounded-3xl p-5 space-y-4">
       <div>
         <h2 id="bank-cards" className="font-display text-lg font-bold text-ink">Your bank cards</h2>
-        <p className="text-sm text-ink-muted">Add money from a Visa or Mastercard you already have, then spend it anywhere Anbarr Pay is taken.</p>
+        <p className="text-sm text-ink-muted">Add money from a Visa or Mastercard you already have, then spend it anywhere Anbarr Pay is taken. It can be spent, sent or cashed out {CARD_HOLD_DAYS} days after it arrives.</p>
       </div>
       {error && <ErrorNote>{error}</ErrorNote>}
       {info && info.cards.length > 0 && (

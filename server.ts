@@ -35,6 +35,7 @@ import { runQuickJobs } from './server/backgroundJobs.ts';
 import { REFUND_HOLD_DAYS } from './src/lib/refundHold.ts';
 import { createFundraiserRouter, fundraiserAdmin, fundraiserIdFrom } from './server/fundraisers.ts';
 import { createBankCards } from './server/bankCards.ts';
+import { checkCardHold } from './server/cardHold.ts';
 import { createLoans, loanAdmin } from './server/loans.ts';
 import { createOsusu } from './server/osusu.ts';
 import { loadIndexTemplate, renderFundraiserHtml } from './server/fundraiserShare.ts';
@@ -936,6 +937,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
     if (res.ok === false) {
       return { ok: false, error: res.error };
     }
+    // Money added from a card waits a few days before it can leave the wallet (server/cardHold.ts).
+    const hold = await checkCardHold(db, user, totalOutflowAmount);
+    if (hold.ok === false) return hold;
     return { ok: true };
   }
 

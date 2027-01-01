@@ -484,6 +484,12 @@ export interface StoredBankCard {
   last4: string;
   createdAt: string;
   lastUsedAt: string;
+  /** Set when the card is saved with the card company (server/dlocal.ts) and can be charged again. */
+  vault?: 'dlocal';
+  /** The card company's ID for the saved card. Never a card number. */
+  vaultCardId?: string;
+  expMonth?: number;
+  expYear?: number;
 }
 
 /** An interest-free loan (server/loans.ts). `startsOn` is the day the first part is due. */
@@ -1416,19 +1422,31 @@ export class AnbarrDatabase {
   public async listBankCards(userId: string): Promise<StoredBankCard[]> {
     try {
       const rows = await this.conn.select().from(bankCards).where(eq(bankCards.userId, userId)).orderBy(desc(bankCards.lastUsedAt));
-      return rows.map((r) => ({ ...r, scheme: r.scheme as StoredBankCard['scheme'] }));
+      return rows.map((r) => ({
+        id: r.id,
+        userId: r.userId,
+        scheme: r.scheme as StoredBankCard['scheme'],
+        last4: r.last4,
+        createdAt: r.createdAt,
+        lastUsedAt: r.lastUsedAt,
+        ...(r.vault && r.vaultCardId ? { vault: r.vault as 'dlocal', vaultCardId: r.vaultCardId, expMonth: r.expMonth ?? undefined, expYear: r.expYear ?? undefined } : {}),
+      }));
     } catch (err) {
       this.wrapDbError('listBankCards', err);
     }
   }
 
-  /** Adds the card, or moves it to the top when it is already there. */
+  /**
+   * Adds the card, or moves it to the top when it is already there. A card saved with the card
+   * company also keeps its card ID; a later payment that only knows brand and last four keeps it too.
+   */
   public async saveBankCard(c: StoredBankCard): Promise<void> {
     try {
+      const saved = c.vault && c.vaultCardId ? { vault: c.vault, vaultCardId: c.vaultCardId, expMonth: c.expMonth ?? null, expYear: c.expYear ?? null } : {};
       await this.conn
         .insert(bankCards)
-        .values(c)
-        .onConflictDoUpdate({ target: [bankCards.userId, bankCards.scheme, bankCards.last4], set: { lastUsedAt: c.lastUsedAt } });
+        .values({ ...c, ...saved })
+        .onConflictDoUpdate({ target: [bankCards.userId, bankCards.scheme, bankCards.last4], set: { lastUsedAt: c.lastUsedAt, ...saved } });
     } catch (err) {
       this.wrapDbError('saveBankCard', err);
     }

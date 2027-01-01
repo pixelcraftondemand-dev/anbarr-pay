@@ -263,6 +263,11 @@ export const MOBILE_MONEY_SCHEMA = [
   `CREATE INDEX IF NOT EXISTS idx_loans_status ON loans (status)`,
   `CREATE INDEX IF NOT EXISTS idx_loans_lender ON loans (lender_id)`,
   `ALTER TABLE bank_cards ENABLE ROW LEVEL SECURITY`,
+  // Saved cards (server/dlocal.ts): the card company's card ID and the expiry, never the number.
+  `ALTER TABLE bank_cards ADD COLUMN IF NOT EXISTS vault TEXT`,
+  `ALTER TABLE bank_cards ADD COLUMN IF NOT EXISTS vault_card_id TEXT`,
+  `ALTER TABLE bank_cards ADD COLUMN IF NOT EXISTS exp_month INTEGER CHECK (exp_month BETWEEN 1 AND 12)`,
+  `ALTER TABLE bank_cards ADD COLUMN IF NOT EXISTS exp_year INTEGER`,
   `ALTER TABLE loan_lenders ENABLE ROW LEVEL SECURITY`,
   `ALTER TABLE loans ENABLE ROW LEVEL SECURITY`,
 ];

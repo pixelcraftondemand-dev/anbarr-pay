@@ -157,7 +157,7 @@ export const ShopApprovalSheet: React.FC<ShopApprovalSheetProps> = ({ snapshot, 
           {short > 0 ? (
             <div className="space-y-3">
               <div role="status" className="p-3.5 rounded-xl bg-warning-soft text-xs font-medium text-ink leading-relaxed">
-                You have {formatSLE(balance)}. Add {formatSLE(short)} from Orange Money or Afrimoney, then approve.
+                You have {formatSLE(balance)}. Add {formatSLE(short)} from Orange Money, Afrimoney or your bank card, then approve.
               </div>
               <button
                 type="button"

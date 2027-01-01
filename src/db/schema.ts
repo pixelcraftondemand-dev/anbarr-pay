@@ -571,6 +571,10 @@ export const bankCards = pgTable(
     last4: text('last4').notNull(),
     createdAt: text('created_at').notNull(),
     lastUsedAt: text('last_used_at').notNull(),
+    vault: text('vault'),
+    vaultCardId: text('vault_card_id'),
+    expMonth: integer('exp_month'),
+    expYear: integer('exp_year'),
   },
   (table) => [uniqueIndex('uq_bank_card').on(table.userId, table.scheme, table.last4)],
 );

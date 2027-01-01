@@ -3,6 +3,7 @@ import { api, formatSLE, ussdCodeIn, type MobileMoneyMovement } from '../../lib/
 import { cannotDialCodes, dialHref } from '../../lib/nativeApp';
 import { cardTitle } from '../../lib/bankCards';
 import type { BankCard, BankCardPayment, BankCardsInfo, UserProfile, WorkspaceSnapshot } from '../../types';
+import { SecurityChallengeModal, type SecurityChallengeContext } from '../SecurityChallengeModal';
 
 type Step = 'choose' | 'amount' | 'code' | 'card' | 'done';
 /** Where the money comes from: a phone, a card that is kept here, or a card not seen before. */
@@ -36,6 +37,11 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalan
   const [busy, setBusy] = useState(false);
   const [movement, setMovement] = useState<MobileMoneyMovement | null>(null);
   const attemptKey = useRef<string | null>(null);
+  const [sca, setSca] = useState<SecurityChallengeContext | null>(null);
+  // A card the card company keeps: charged after the PIN, with no card page.
+  const fromSaved = typeof source === 'object' && Boolean(source.saved) && Boolean(cards?.canSave);
+  // Monime's card page, where the card is typed each time. Off when only saved cards are on.
+  const payOnPage = cards ? cards.payOnPage ?? cards.available : false;
 
   const numeric = Number(amount.replace(/,/g, '').trim());
   const amountOk = Number.isFinite(numeric) && numeric > 0;
@@ -74,6 +80,49 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalan
     } finally {
       setBusy(false);
     }
+  };
+
+  const startSaved = () => {
+    if (!amountOk || busy || typeof source !== 'object') return;
+    setError(null);
+    const card = source;
+    const amountNow = numeric;
+    setSca({
+      mode: 'action-sca',
+      identifier: user?.handle ?? '',
+      displayName: user?.name ?? '',
+      biometricsEnrolled: Boolean(user?.biometricsEnabled),
+      action: 'transfer',
+      target: `card:${card.id.toLowerCase()}:topup`,
+      amount: amountNow,
+      title: `Add ${formatSLE(amountNow)}`,
+      subtitle: `From ${cardTitle(card)}`,
+      onAuthorized: async (scaToken) => {
+        setSca(null);
+        setBusy(true);
+        attemptKey.current ??= crypto.randomUUID();
+        try {
+          const res = await api.payBySavedCard(card.id, { amount: amountNow, scaToken, idempotencyKey: attemptKey.current });
+          attemptKey.current = null;
+          if (res.payment.status === 'completed' && res.snapshot) {
+            onUpdated(res.snapshot, `Added ${formatSLE(res.payment.amount)} to your wallet`);
+            setAdded({ amount: res.payment.amount, note: `It's in your wallet now, from ${cardTitle(card)}.` });
+            setStep('done');
+          } else if (res.payment.status === 'failed') {
+            setError(res.payment.failureReason || 'The card payment did not go through. Nothing was added.');
+          } else {
+            // The bank wants its own check first; this waits for it like a card page.
+            setPayment(res.payment);
+            setStep('card');
+          }
+        } catch (err) {
+          attemptKey.current = null;
+          setError(err instanceof Error ? err.message : 'The card payment did not go through. Try again.');
+        } finally {
+          setBusy(false);
+        }
+      },
+    });
   };
 
   // Kept in a ref so a redraw of the screen behind never restarts the waiting below.
@@ -199,9 +248,9 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalan
               onClick={() => pick('mobile')}
             />
             {cards?.available && cards.cards.map((c) => (
-              <SourceOption key={c.id} icon="credit_card" title={cardTitle(c)} detail="Your bank card" onClick={() => pick(c)} />
+              <SourceOption key={c.id} icon="credit_card" title={cardTitle(c)} detail={c.saved && cards.canSave ? 'Saved card, confirm with your PIN' : 'Your bank card'} onClick={() => pick(c)} />
             ))}
-            {cards?.available ? (
+            {payOnPage && cards ? (
               <SourceOption
                 icon="add_card"
                 title={cards.cards.length ? 'Use another card' : 'Add from a bank card'}
@@ -240,7 +289,7 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalan
             className="flex-1 flex flex-col"
             onSubmit={(e) => {
               e.preventDefault();
-              void (byCard ? startCard() : startCode());
+              void (fromSaved ? startSaved() : byCard ? startCard() : startCode());
             }}
           >
             <h1 id="add-money-heading" className="font-display text-[1.75rem] leading-tight font-bold text-ink mt-2">
@@ -248,7 +297,9 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalan
             </h1>
             {byCard && (
               <p className="mt-2 text-sm text-ink-muted">
-                {source === 'new-card' ? 'You type your Visa or Mastercard on the next page. Once it is paid, the card is kept in Cards.' : 'You type your card on the next page. Your phone can fill it in for you.'}
+                {fromSaved
+                  ? 'We take it from your saved card once you confirm with your PIN or fingerprint.'
+                  : source === 'new-card' ? 'You type your Visa or Mastercard on the next page. Once it is paid, the card is kept in Cards.' : 'You type your card on the next page. Your phone can fill it in for you.'}
               </p>
             )}
 
@@ -290,7 +341,7 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalan
               </p>
             )}
 
-            {initialAmount && cards?.available && (
+            {initialAmount && cards?.available && (payOnPage || cards.cards.length > 0) && (
               <button type="button" onClick={() => pick(byCard ? 'mobile' : cards.cards[0] ?? 'new-card')} className="mt-4 self-start min-h-[44px] text-sm font-semibold text-primary hover:underline cursor-pointer">
                 {byCard ? 'Use mobile money instead' : 'Use a bank card instead'}
               </button>
@@ -322,16 +373,18 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalan
         {step === 'card' && payment?.url && (
           <div className="flex-1 flex flex-col pt-2">
             <h1 id="add-money-heading" className="font-display text-[1.75rem] leading-tight font-bold text-ink">
-              Pay {formatSLE(payment.amount)} with your card
+              {fromSaved ? 'Your bank wants to check it is you' : `Pay ${formatSLE(payment.amount)} with your card`}
             </h1>
-            <p className="mt-2 text-base text-ink-muted">The card page opens in a new window. Pay there, then come back here.</p>
+            <p className="mt-2 text-base text-ink-muted">
+              {fromSaved ? `Your bank's page opens in a new window. Confirm the ${formatSLE(payment.amount)} there, then come back here.` : 'The card page opens in a new window. Pay there, then come back here.'}
+            </p>
             <a
               href={payment.url}
               target="_blank"
               rel="noopener noreferrer"
               className="mt-6 w-full h-14 rounded-full bg-primary hover:bg-primary-hover text-on-primary text-base font-semibold inline-flex items-center justify-center"
             >
-              Open the card page
+              {fromSaved ? "Open your bank's page" : 'Open the card page'}
             </a>
             <p className="mt-5 flex items-center gap-2.5 text-sm text-ink-muted" role="status">
               <span className="w-2.5 h-2.5 rounded-full bg-primary animate-pulse motion-reduce:animate-none" aria-hidden="true" />
@@ -360,6 +413,7 @@ export const AddMoneyFlow: React.FC<AddMoneyFlowProps> = ({ user, availableBalan
           </div>
         )}
       </div>
+      <SecurityChallengeModal open={Boolean(sca)} context={sca} onClose={() => setSca(null)} />
     </div>
   );
 };

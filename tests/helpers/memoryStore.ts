@@ -368,8 +368,10 @@ export class MemoryAnbarrDatabase {
 
   public async saveBankCard(c: StoredBankCard): Promise<void> {
     const had = this.lending.cards.find((x) => x.userId === c.userId && x.scheme === c.scheme && x.last4 === c.last4);
-    if (had) had.lastUsedAt = c.lastUsedAt;
-    else this.lending.cards.push(clone(c));
+    if (had) {
+      had.lastUsedAt = c.lastUsedAt;
+      if (c.vault && c.vaultCardId) Object.assign(had, { vault: c.vault, vaultCardId: c.vaultCardId, expMonth: c.expMonth, expYear: c.expYear });
+    } else this.lending.cards.push(clone(c));
   }
 
   public async deleteBankCard(userId: string, id: string): Promise<void> {

@@ -35,6 +35,7 @@ import { runQuickJobs } from './server/backgroundJobs.ts';
 import { REFUND_HOLD_DAYS } from './src/lib/refundHold.ts';
 import { createFundraiserRouter, fundraiserAdmin, fundraiserIdFrom } from './server/fundraisers.ts';
 import { createBankCards } from './server/bankCards.ts';
+import { DlocalVault, dlocalConfigFromEnv, type CardVault } from './server/dlocal.ts';
 import { createLoans, loanAdmin } from './server/loans.ts';
 import { createOsusu } from './server/osusu.ts';
 import { loadIndexTemplate, renderFundraiserHtml } from './server/fundraiserShare.ts';
@@ -141,6 +142,8 @@ export interface AppServerOptions {
   db?: AnbarrDatabase;
   /** Mobile-money rail. Omitted: Monime from MONIME_* env vars, or none. Null: none. */
   mobileMoneyRail?: MobileMoneyRail | null;
+  /** The card company that keeps saved cards. Omitted: dLocal from DLOCAL_* env vars, or none. Null: none. */
+  cardVault?: CardVault | null;
   /** Where monitoring and the admin console keep their data. Omitted with a custom db: both are off. */
   monitorStore?: Queryable | null;
   isProd?: boolean;
@@ -3767,6 +3770,21 @@ export async function createServerApp(options: AppServerOptions = {}) {
   app.use('/api/loans', loans.router);
 
   // ==================== BANK CARDS PEOPLE ALREADY HAVE ====================
+  const vaultFromEnv = (): CardVault | null => {
+    try {
+      const config = dlocalConfigFromEnv();
+      return config ? new DlocalVault(config) : null;
+    } catch (err) {
+      // A half-finished dLocal setup turns saved cards off; it must not take down the whole API.
+      console.error('[dlocal] saved cards are off:', err instanceof Error ? err.message : err);
+      return null;
+    }
+  };
+  const cardVault = options.cardVault === undefined ? vaultFromEnv() : options.cardVault;
+  // While saved cards are tried out in production, only these accounts may use them.
+  const mayUseSavedCards = (user: StoredUser) =>
+    !IS_PROD || process.env.SAVED_CARDS_OPEN_TO_ALL?.trim() === 'true' ||
+    (Boolean(user.email) && (process.env.SAVED_CARDS_ALLOWED_USERS || '').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean).includes(user.email.toLowerCase()));
   const bankCards = createBankCards({
     db,
     rail: mobileMoneyRail,
@@ -3779,8 +3797,27 @@ export async function createServerApp(options: AppServerOptions = {}) {
     recordSecurityEvent,
     origin: siteOrigin,
     newId,
+    vault: cardVault,
+    mayUseVault: mayUseSavedCards,
+    consumeAndVerifySca,
   });
   app.use('/api/bank-cards', bankCards.router);
+
+  // dLocal's notifications for saved-card top-ups. Signed like its API; even a good one only makes
+  // us ask dLocal how the payment stands, so an old or forged one can change nothing.
+  app.post('/api/webhooks/dlocal', asyncHandler(async (req, res) => {
+    if (!cardVault) {
+      res.status(404).json({ error: 'Not found.' });
+      return;
+    }
+    const rawBody = (req as unknown as { rawBody?: string }).rawBody ?? '';
+    if (!cardVault.verifyNotification(rawBody, { date: req.get('x-date'), authorization: req.get('authorization') })) {
+      res.status(401).json({ error: 'invalid_signature' });
+      return;
+    }
+    const resolution = await bankCards.onVaultNotice(sanitizeText(req.body?.id, 80), typeof req.body?.order_id === 'string' ? req.body.order_id : undefined);
+    res.json({ ok: true, resolution });
+  }));
 
   // ==================== MARKETPLACE & ESCROW ====================
   app.get('/api/marketplace/listings', asyncHandler(async (req, res) => {

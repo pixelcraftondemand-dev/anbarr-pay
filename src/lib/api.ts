@@ -740,6 +740,23 @@ export const api = {
     return request<{ payment: BankCardPayment; cards?: BankCard[]; snapshot?: WorkspaceSnapshot }>(`/api/bank-cards/payments/${encodeURIComponent(id)}`);
   },
 
+  /** Saves a card from the one-time token the card company's field gave. The number never comes here. */
+  saveBankCard(payload: { token: string; holderName: string }) {
+    return request<{ card: BankCard; cards: BankCard[] }>('/api/bank-cards/save', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** Tops up from a saved card, after the PIN or fingerprint check for this card and amount. */
+  payBySavedCard(id: string, payload: { amount: number; scaToken: string; idempotencyKey: string }) {
+    return request<{ payment: BankCardPayment; cards?: BankCard[]; snapshot?: WorkspaceSnapshot }>(`/api/bank-cards/${encodeURIComponent(id)}/pay`, {
+      method: 'POST',
+      headers: { 'Idempotency-Key': payload.idempotencyKey },
+      body: JSON.stringify({ amount: payload.amount, scaToken: payload.scaToken }),
+    });
+  },
+
   removeBankCard(id: string) {
     return request<{ cards: BankCard[] }>(`/api/bank-cards/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },

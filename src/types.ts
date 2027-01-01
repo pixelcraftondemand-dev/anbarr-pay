@@ -513,10 +513,20 @@ export interface BankCard {
   scheme: 'visa' | 'mastercard';
   last4: string;
   lastUsedAt: string;
+  /** Kept by the card company, so a top-up needs only the amount and the PIN. */
+  saved?: boolean;
+  /** MM/YY, for saved cards. */
+  expires?: string;
 }
 
 export interface BankCardsInfo {
   available: boolean;
+  /** Whether a card can be typed on the payment company's page for one top-up. */
+  payOnPage?: boolean;
+  /** Whether a card can be saved here once (typed into the card company's own field). */
+  canSave?: boolean;
+  /** What the browser needs to draw the card company's card field. */
+  cardField?: { key: string; script: string } | null;
   cards: BankCard[];
   min: number;
   perTime: number;

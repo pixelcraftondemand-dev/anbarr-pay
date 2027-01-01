@@ -312,12 +312,9 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
         currency: 'SLE',
         idempotencyKey: `${m.kind}-${m.id}-${m.attempt}`,
       });
-      const fresh = (await db.getRailMovement(m.id))!;
-      if (!fresh.providerRef) {
-        fresh.providerRef = result.providerRef;
-        fresh.updatedAt = now();
-        await db.updateRailMovement(fresh);
-      }
+      // Only the reference and the time: the webhook or a status check may have settled this payout
+      // while the call was in flight, and a full-row write would put its old status back.
+      await db.setRailMovementProviderRef(m.id, result.providerRef, now());
       if (result.status !== 'processing') {
         await settlePayout(result.providerRef, result.status, result.failureReason);
       }
@@ -332,9 +329,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
         );
         return;
       }
-      const fresh = (await db.getRailMovement(m.id))!;
-      fresh.updatedAt = now();
-      await db.updateRailMovement(fresh);
+      await db.touchRailMovement(m.id, now());
       console.warn(`[mobile-money] payout ${m.id} not sent yet: ${err.message}`);
     }
   }

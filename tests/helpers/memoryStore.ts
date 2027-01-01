@@ -185,6 +185,14 @@ export class MemoryAnbarrDatabase {
     this.railMovements.set(m.id, clone(m));
   }
 
+  public async setRailMovementProviderRef(id: string, providerRef: string, at: string): Promise<boolean> {
+    const m = this.railMovements.get(id);
+    if (!m || m.providerRef) return false;
+    m.providerRef = providerRef;
+    m.updatedAt = at;
+    return true;
+  }
+
   public async getRailMovement(id: string): Promise<StoredRailMovement | null> {
     const m = this.railMovements.get(id);
     return m ? clone(m) : null;
@@ -1053,6 +1061,17 @@ export class MemoryAnbarrDatabase {
     this.cards.set(card.id, clone(card));
   }
 
+  public async updateCardSettings(
+    cardId: string,
+    userId: string,
+    settings: { frozen?: boolean; monthlyLimit?: number },
+  ): Promise<void> {
+    const card = this.cards.get(cardId);
+    if (!card || card.userId !== userId) return;
+    if (settings.frozen !== undefined) card.frozen = Boolean(settings.frozen);
+    if (settings.monthlyLimit !== undefined) card.monthlyLimit = settings.monthlyLimit;
+  }
+
   public async updateCard(card: StoredCard): Promise<void> {
     this.cards.set(card.id, clone(card));
   }
@@ -1134,6 +1153,24 @@ export class MemoryAnbarrDatabase {
 
   public async insertCheckoutSession(s: StoredCheckoutSession): Promise<void> {
     this.checkoutSessions.set(s.id, clone(s));
+  }
+
+  public async updateCheckoutApproval(
+    id: string,
+    fields: {
+      approvalUserId?: string | null;
+      approvalRequestedAt?: string | null;
+      approvalRequests?: number;
+      approvalDeclined?: boolean;
+    },
+  ): Promise<boolean> {
+    const s = this.checkoutSessions.get(id);
+    if (!s || s.status !== 'open') return false;
+    if (fields.approvalUserId !== undefined) s.approvalUserId = fields.approvalUserId ?? undefined;
+    if (fields.approvalRequestedAt !== undefined) s.approvalRequestedAt = fields.approvalRequestedAt ?? undefined;
+    if (fields.approvalRequests !== undefined) s.approvalRequests = fields.approvalRequests;
+    if (fields.approvalDeclined !== undefined) s.approvalDeclined = fields.approvalDeclined;
+    return true;
   }
 
   public async updateCheckoutSession(s: StoredCheckoutSession): Promise<void> {

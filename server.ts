@@ -4444,8 +4444,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.status(404).json({ error: 'Card not found.' });
       return;
     }
+    const settings: { frozen?: boolean; monthlyLimit?: number } = {};
     if (typeof req.body?.frozen === 'boolean') {
-      card.frozen = req.body.frozen;
+      settings.frozen = req.body.frozen;
     }
     if (req.body?.monthlyLimit !== undefined) {
       const nextLimit = parsePositiveAmount(req.body.monthlyLimit, 1_000_000);
@@ -4453,10 +4454,13 @@ export async function createServerApp(options: AppServerOptions = {}) {
         res.status(400).json({ error: 'Invalid monthly limit.' });
         return;
       }
-      card.monthlyLimit = nextLimit;
+      settings.monthlyLimit = nextLimit;
     }
-    await db.updateCard(card);
-    res.json({ card: toPublicCard(card), snapshot: await buildSnapshot(user) });
+    // Settings only: writing the whole card here could put back a balance that a load or unload
+    // changed in the meantime, making or losing money.
+    await db.updateCardSettings(card.id, user.id, settings);
+    const updated = (await db.getCardByIdForUser(card.id, user.id)) ?? card;
+    res.json({ card: toPublicCard(updated), snapshot: await buildSnapshot(user) });
   }));
 
   app.post('/api/recipients', requireAuth, asyncHandler(async (req, res) => {
@@ -5719,14 +5723,20 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
 
     const payer = await findAccountByPhone(phone);
-    sessionRecord.approvalRequests = (sessionRecord.approvalRequests ?? 0) + 1;
     // Each request replaces the one before, answer included. A number without an account clears
     // it just the same, so the checkout never shows whether a number has one.
     const known = Boolean(payer && payer.id !== sessionRecord.merchantId);
-    sessionRecord.approvalUserId = known ? payer!.id : undefined;
-    sessionRecord.approvalRequestedAt = known ? new Date().toISOString() : undefined;
-    sessionRecord.approvalDeclined = false;
-    await db.updateCheckoutSession(sessionRecord);
+    // Only the approval fields, and only while the checkout is open: it may have been paid since it
+    // was read, and writing the whole row back would reopen it.
+    const stillOpen = await db.updateCheckoutApproval(sessionRecord.id, {
+      approvalRequests: (sessionRecord.approvalRequests ?? 0) + 1,
+      approvalUserId: known ? payer!.id : null,
+      approvalRequestedAt: known ? new Date().toISOString() : null,
+      approvalDeclined: false,
+    });
+    if (!stillOpen) {
+      return { status: 400, body: { error: 'This checkout is no longer open. Go back to the shop and start again.' } };
+    }
     return { status: 200, body: { sent: true, expiresAt: sessionRecord.expiresAt } };
   };
 
@@ -5803,8 +5813,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
       return;
     }
     if (sessionRecord.status === 'open') {
-      sessionRecord.approvalDeclined = true;
-      await db.updateCheckoutSession(sessionRecord);
+      // A no-op if it was paid in the meantime, instead of reopening it.
+      await db.updateCheckoutApproval(sessionRecord.id, { approvalDeclined: true });
     }
     res.json({ declined: true });
   }));

@@ -5,11 +5,12 @@ import { isNativeApp } from '../../lib/nativeApp';
 import { checkoutLink } from '../../lib/payLink';
 import { loadRememberedProfile, saveRememberedProfile, type RememberedUserProfile } from '../../lib/pinCrypto';
 import type { GatewayCheckoutSession, WorkspaceSnapshot } from '../../types';
+import { CheckoutHead, CheckoutState, OrderAmount, whoHasIt } from '../checkoutParts';
 import { FintechAuthFlow } from '../FintechAuthFlow';
 import { LockScreen } from '../lock/LockScreen';
 import { QrCode } from '../QrCode';
 import { ConfirmPad } from '../SecurityChallengeModal';
-import { Face, Field, Icon, inputLook, MainButton, MainLink, Notice, QuietButton, TextButton, Waiting } from '../ui';
+import { Face, Field, inputLook, MainButton, MainLink, Notice, QuietButton, TextButton, Waiting } from '../ui';
 
 const AddMoneyFlow = lazy(() => import('../modals/AddMoneyFlow').then((m) => ({ default: m.AddMoneyFlow })));
 
@@ -272,9 +273,9 @@ export const GatewayCheckoutScreen: React.FC = () => {
   const page = () => {
     if (problem) {
       return (
-        <State icon="error" tone="bad" title="We could not open this payment" detail={`${problem} No money was taken. Go back to the shop and try again.`}>
+        <CheckoutState icon="error" tone="bad" title="We could not open this payment" detail={`${problem} No money was taken. Go back to the shop and try again.`}>
           <MainButton onClick={leave}>Go back</MainButton>
-        </State>
+        </CheckoutState>
       );
     }
     if (!session) {
@@ -288,16 +289,16 @@ export const GatewayCheckoutScreen: React.FC = () => {
 
     if (session.status === 'paid') {
       return (
-        <State
+        <CheckoutState
           icon="check"
           tone="good"
           title={`${formatSLE(session.amount)} paid`}
           detail={
             link.scanned
-              ? `${shop} has it. You can go back to your computer.`
+              ? `${whoHasIt(session)} You can go back to your computer.`
               : backToShop && !embedded
-                ? `${shop} has it. We are taking you back there.`
-                : `${shop} has it.`
+                ? `${whoHasIt(session)} We are taking you back to ${shop}.`
+                : whoHasIt(session)
           }
         >
           {backToShop ? (
@@ -306,32 +307,25 @@ export const GatewayCheckoutScreen: React.FC = () => {
             <MainButton onClick={() => (embedded ? tellShop('anbarr:payment.close', undefined, session) : window.location.assign('/'))}>Done</MainButton>
           )}
           {backToShop && isNativeApp() && <QuietButton onClick={() => window.location.assign('/')}>Open my wallet</QuietButton>}
-        </State>
+        </CheckoutState>
       );
     }
     if (session.status !== 'open') {
       return (
-        <State
+        <CheckoutState
           icon={session.status === 'refunded' ? 'undo' : 'schedule'}
           tone="waiting"
           title={session.status === 'refunded' ? 'This was paid back' : 'This payment ran out of time'}
           detail={session.status === 'refunded' ? `${shop} sent the money back.` : `Nothing was taken. Go back to ${shop} to start again.`}
         >
           <MainButton onClick={leave}>Go back</MainButton>
-        </State>
+        </CheckoutState>
       );
     }
 
     return (
       <>
-        <div className="pt-2 short:pt-0 text-center">
-          <p className="text-lg text-ink-muted">Pay {shop}</p>
-          <h1 className="font-display text-[2.5rem] short:text-[2rem] leading-tight font-bold text-ink tabular-nums">{formatSLE(session.amount)}</h1>
-          <p className="mt-0.5 text-base text-ink-muted">
-            {session.title}
-            {session.reference && !session.title.includes(session.reference) && ` · ${session.reference}`}
-          </p>
-        </div>
+        <OrderAmount order={session} />
         <div className="mt-4 border-t border-border pt-4 sm:mt-5 sm:pt-5 short:mt-2.5 short:pt-2.5">{todo(session)}</div>
       </>
     );
@@ -489,31 +483,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
   return (
     <div className="min-h-dvh pt-phone pb-phone bg-surface-card text-ink sm:bg-surface sm:py-10">
       <main className="mx-auto w-full max-w-md bg-surface-card sm:rounded-3xl sm:border sm:border-border">
-        <header className="flex h-16 short:h-12 items-center justify-between pr-2 pl-5">
-          <span className="inline-flex items-center gap-2.5 font-display text-base font-semibold text-ink">
-            {open && step === 'app' ? (
-              <button
-                type="button"
-                aria-label="Back"
-                onClick={() => go('number')}
-                className="-ml-3 flex h-12 w-12 items-center justify-center rounded-full hover:bg-surface-muted cursor-pointer"
-              >
-                <Icon name="arrow_back" className="text-[26px]" />
-              </button>
-            ) : (
-              <img src="/icon.svg" alt="" className="h-8 w-8 rounded-lg" />
-            )}
-            Anbarr Pay
-          </span>
-          <button
-            type="button"
-            aria-label="Close and go back to the shop"
-            onClick={leave}
-            className="flex h-12 w-12 items-center justify-center rounded-full text-ink-muted hover:bg-surface-muted cursor-pointer"
-          >
-            <Icon name="close" />
-          </button>
-        </header>
+        <CheckoutHead onBack={open && step === 'app' ? () => go('number') : undefined} onClose={leave} />
         <div className="px-5 pb-3 sm:pb-8">{page()}</div>
       </main>
 
@@ -534,29 +504,3 @@ export const GatewayCheckoutScreen: React.FC = () => {
     </div>
   );
 };
-
-const LOOK = {
-  good: 'bg-success-soft text-success',
-  waiting: 'bg-warning-soft text-warning',
-  bad: 'bg-danger-soft text-danger',
-} as const;
-
-/** The whole page when there is nothing left to pay: what happened, and the way out. */
-const State: React.FC<{ icon: string; tone: keyof typeof LOOK; title: string; detail: string; children: React.ReactNode }> = ({
-  icon,
-  tone,
-  title,
-  detail,
-  children,
-}) => (
-  <div className="pt-6 text-center">
-    <div role={tone === 'bad' ? 'alert' : 'status'}>
-      <span className={`mx-auto flex h-20 w-20 items-center justify-center rounded-full ${LOOK[tone]}`}>
-        <Icon name={icon} className="text-[44px]" />
-      </span>
-      <h1 className="mt-5 font-display text-[1.75rem] leading-tight font-bold text-ink">{title}</h1>
-      <p className="mt-2 text-base text-ink-muted">{detail}</p>
-    </div>
-    <div className="mt-8 space-y-3">{children}</div>
-  </div>
-);

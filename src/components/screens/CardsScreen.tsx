@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api, formatCardMoney, formatSLE } from '../../lib/api';
 import type { CardCurrency, ScreenProps, VirtualCard, WorkspaceSnapshot } from '../../types';
+import { BankCardsPanel } from '../cards/BankCardsPanel';
 import { PayFlow } from '../PayFlow';
 import { SecurityChallengeModal, type SecurityChallengeContext } from '../SecurityChallengeModal';
 import { amountFrom, AmountInput, CopyButton, Field, List, MainButton, Notice, Page, QuietButton, Row, Sheet, Switch, TextButton } from '../ui';
@@ -10,7 +11,7 @@ const KINDS: Array<{ currency: CardCurrency; title: string; detail: string }> = 
   { currency: 'USD', title: 'Make a dollar card', detail: 'To pay in dollars on foreign websites' },
 ];
 
-/** Up to two prepaid cards, one in Leones and one in dollars. Money moves between them and the wallet. */
+/** The bank cards somebody adds money from, and up to two prepaid cards: one in Leones and one in dollars. */
 export const CardsScreen: React.FC<ScreenProps & { onTab: boolean }> = ({ onTab, ...props }) => {
   const { snapshot, onBack, onSnapshotUpdate } = props;
   const [openId, setOpenId] = useState<string | null>(null);
@@ -42,10 +43,16 @@ export const CardsScreen: React.FC<ScreenProps & { onTab: boolean }> = ({ onTab,
   return (
     <Page
       title="Cards"
-      hint={cards.length > 0 ? undefined : 'Pay online with a card you fill from your wallet. Take the money back whenever you want.'}
       onBack={onTab ? undefined : onBack}
     >
       <div className="space-y-5">
+        <BankCardsPanel {...props} />
+        <div className="pt-3">
+          <h2 className="font-display text-base font-semibold text-ink">Anbarr Pay cards</h2>
+          {cards.length === 0 && (
+            <p className="mt-1 text-[15px] text-ink-muted">Pay online with a card you fill from your wallet. Take the money back whenever you want.</p>
+          )}
+        </div>
         {cards.map((one) => (
           <button key={one.id} type="button" onClick={() => setOpenId(one.id)} className="block w-full cursor-pointer text-left">
             <CardFace card={one} />
@@ -69,7 +76,7 @@ export const CardsScreen: React.FC<ScreenProps & { onTab: boolean }> = ({ onTab,
           <Notice>
             {cards.length > 0
               ? 'You cannot put money on cards right now. You can take off what is on them.'
-              : 'Cards are not open yet. You will be able to have two: one in Leones and one in dollars.'}
+              : 'These are not open yet. You will be able to have two: one in Leones and one in dollars.'}
           </Notice>
         )}
       </div>

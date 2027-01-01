@@ -439,8 +439,8 @@ export const Sheet: React.FC<SheetProps> = ({ title, onClose, children }) => {
     className="fixed inset-0 z-50 flex items-end justify-center bg-black/55 sm:items-center sm:p-4"
   >
     <div className="max-h-[92dvh] w-full max-w-lg overflow-y-auto rounded-t-3xl bg-surface-card px-5 pt-3 pb-safe sm:rounded-3xl sm:pb-5">
-      <div className="mb-2 flex h-12 items-center justify-between gap-3">
-        <h2 className="font-display text-xl font-bold text-ink">{title}</h2>
+      <div className="mb-2 flex min-h-12 items-center justify-between gap-3">
+        <h2 className="font-display text-xl leading-snug font-bold text-ink">{title}</h2>
         <button type="button" aria-label="Close" onClick={onClose} className={`${roundButton} -mr-3`}>
           <Icon name="close" />
         </button>

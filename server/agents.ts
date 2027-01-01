@@ -76,7 +76,7 @@ export function createAgents(deps: FeatureDeps) {
       if (deps.checkBalanceCap(payee, amount).ok === false) {
         throw new Refusal(
           way === 'in'
-            ? 'That is more than this customer’s wallet can hold. They can show their ID on their Account page to hold more.'
+            ? 'That is more than this customer’s wallet can hold. They can show their ID in My account to hold more.'
             : 'That is more than this agent’s wallet can hold. Try a smaller amount or another agent.',
         );
       }
@@ -103,7 +103,7 @@ export function createAgents(deps: FeatureDeps) {
 
   router.post('/apply', run(async (req, res) => {
     const user = res.locals.user as StoredUser;
-    if (user.kycTier !== 'verified') throw new Refusal('First show us your ID, on your Account page. Agents handle other people’s money.', 403);
+    if (user.kycTier !== 'verified') throw new Refusal('First show us your ID, in My account. Agents handle other people’s money.', 403);
     const before = await db.getAgent(user.id);
     if (before?.status === 'approved') throw new Refusal('You are already an agent.', 409);
     if (before?.status === 'paused') throw new Refusal('Your agent desk is paused. Contact us from the Help page.', 409);

@@ -37,7 +37,7 @@ export type KycDocumentType = 'nin' | 'passport' | 'drivers_license' | 'business
 
 const VALID_ID_REFERENCE_RE = /^[A-Z0-9-]{6,32}$/;
 // Shops' systems look for the word "limit" in these answers.
-const more = (tier: KycTier) => (tier === 'standard' ? ' Show your ID on your Account page to send more.' : '');
+const more = (tier: KycTier) => (tier === 'standard' ? ' Show your ID in My account to send more.' : '');
 const VALID_DOC_TYPES = new Set<KycDocumentType>([
   'nin',
   'passport',
@@ -129,7 +129,7 @@ export function validateUserKycStatus(
         ok: false,
         status: 403,
         code: 'INCOMPLETE_KYC_RECORD',
-        error: 'We need your ID again. Send it from your Account page.',
+        error: 'We need your ID again. Send it from My account.',
       };
     }
   }
@@ -139,7 +139,7 @@ export function validateUserKycStatus(
       ok: false,
       status: 403,
       code: 'KYC_TIER_INSUFFICIENT',
-      error: 'Show us your ID first, on your Account page.',
+      error: 'Show us your ID first, in My account.',
     };
   }
 
@@ -358,7 +358,7 @@ export function checkWalletBalanceCap(
   if (toMinor(user.balance) + toMinor(incomingAmount) > toMinor(policy.maxWalletBalance)) {
     return {
       ok: false,
-      error: `The limit is SLE ${policy.maxWalletBalance.toLocaleString('en-US')} in your wallet.${tier === 'standard' ? ' Show your ID on your Account page to hold more.' : ''}`,
+      error: `The limit is SLE ${policy.maxWalletBalance.toLocaleString('en-US')} in your wallet.${tier === 'standard' ? ' Show your ID in My account to hold more.' : ''}`,
     };
   }
 

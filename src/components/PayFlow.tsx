@@ -336,7 +336,7 @@ export function PayFlow<R extends PaymentOutcome>({ plan, snapshot, onSnapshotUp
               ? `You can send ${formatSLE(leftToday)} more today.`
               : `The most you can send at one time is ${roundSLE(user.limits.perTransactionMax)}.`}
             {user.kycTier === 'standard' && (
-              <TextButton className="-ml-2 block" onClick={() => onOpen('account')}>
+              <TextButton className="-ml-2 block" onClick={() => onOpen('account', { showId: true })}>
                 Show my ID to send more
               </TextButton>
             )}

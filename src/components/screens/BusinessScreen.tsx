@@ -133,6 +133,12 @@ export const BusinessScreen: React.FC<ScreenProps> = ({ snapshot, onBack, onSnap
                 setSecrets({ title: 'Your new secret key', items: [{ label: 'Secret key', text: made.secretKey }] });
               })
             }
+            onSites={(allowedOrigins) =>
+              withPin('Change the websites', key.label, key.id, async (scaToken) => {
+                await api.updateGatewayKey(key.id, { allowedOrigins, scaToken });
+                return { said: 'Websites changed' };
+              })
+            }
             onDelete={() =>
               withPin('Delete this key', `${key.label}. Your website can no longer take payments with it.`, key.id, async (scaToken) => {
                 await api.revokeGatewayKey(key.id, scaToken);
@@ -376,6 +382,28 @@ export const BusinessScreen: React.FC<ScreenProps> = ({ snapshot, onBack, onSnap
   );
 };
 
+/** Addresses with a space or a comma between them. None at all means any website. */
+const sitesIn = (text: string) => {
+  const sites = text.split(/[\s,]+/).filter(Boolean);
+  return sites.length ? sites : ['*'];
+};
+
+const Sites: React.FC<{ value: string; onChange: (text: string) => void }> = ({ value, onChange }) => (
+  <Field id="key-site" label="Address of your website" hint="Only this website can use the key. Leave it empty to allow any.">
+    <input
+      id="key-site"
+      type="text"
+      inputMode="url"
+      autoCapitalize="none"
+      spellCheck={false}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      placeholder="https://myshop.sl"
+      className={inputLook}
+    />
+  </Field>
+);
+
 const NewKey: React.FC<{
   name: string;
   problem: React.ReactNode;
@@ -385,32 +413,19 @@ const NewKey: React.FC<{
 }> = ({ name, problem, busy, onBack, onMake }) => {
   const [label, setLabel] = useState(`${name} website`.slice(0, 60));
   const [site, setSite] = useState('');
-  const origins = site.split(/[\s,]+/).filter(Boolean);
   return (
     <Page title="Make a key" onBack={onBack} inner>
       <form
         className="space-y-6"
         onSubmit={(e) => {
           e.preventDefault();
-          onMake(label.trim(), origins.length ? origins : ['*']);
+          onMake(label.trim(), sitesIn(site));
         }}
       >
         <Field id="key-label" label="Which website is it for?" hint={`Only you see this. Customers see “Pay ${name}”.`}>
           <input id="key-label" type="text" maxLength={60} value={label} onChange={(e) => setLabel(e.target.value)} className={inputLook} />
         </Field>
-        <Field id="key-site" label="Address of your website" hint="Only this website can use the key. Leave it empty to allow any.">
-          <input
-            id="key-site"
-            type="text"
-            inputMode="url"
-            autoCapitalize="none"
-            spellCheck={false}
-            value={site}
-            onChange={(e) => setSite(e.target.value)}
-            placeholder="https://myshop.sl"
-            className={inputLook}
-          />
-        </Field>
+        <Sites value={site} onChange={setSite} />
         {problem}
         <MainButton type="submit" missing={label.trim().length < 2 && 'Type which website it is for.'} busy={busy && 'One moment…'}>
           Make the key
@@ -476,12 +491,16 @@ const KeyPage: React.FC<{
   onTested: () => void;
   onProblem: (message: string) => void;
   onNewSecret: () => void;
+  onSites: (allowedOrigins: string[]) => void;
   onDelete: () => void;
-}> = ({ of: key, problem, busy, onBack, onTested, onProblem, onNewSecret, onDelete }) => {
+}> = ({ of: key, problem, busy, onBack, onTested, onProblem, onNewSecret, onSites, onDelete }) => {
   const [kind, setKind] = useState('page');
+  const any = key.allowedOrigins.includes('*');
+  /** The addresses while they are being changed. */
+  const [sites, setSites] = useState<string | null>(null);
   const code = codeFor(kind, key.publicKey);
   return (
-    <Page title={key.label} hint={key.allowedOrigins.includes('*') ? 'Any website can use this key' : key.allowedOrigins.join(', ')} onBack={onBack} inner>
+    <Page title={key.label} onBack={onBack} inner>
       <div className="space-y-6">
         {problem}
         <List>
@@ -521,10 +540,31 @@ const KeyPage: React.FC<{
           <CopyButton text={code} what="the code" />
         </div>
         <List>
+          <Row
+            icon="public"
+            title={any ? 'Any website can use it' : 'Where it works'}
+            detail={any ? 'Choose the websites that may' : <span className="break-all">{key.allowedOrigins.join(', ')}</span>}
+            onClick={() => setSites(any ? '' : key.allowedOrigins.join(' '))}
+          />
           <Row icon="autorenew" title={busy ? 'One moment…' : 'Make a new secret key'} detail="The old one stops working at once" onClick={onNewSecret} />
           <Row icon="delete" title="Delete this key" danger onClick={onDelete} />
         </List>
       </div>
+      {sites !== null && (
+        <Sheet title="Where does it work?" onClose={() => setSites(null)}>
+          <form
+            className="space-y-6"
+            onSubmit={(e) => {
+              e.preventDefault();
+              onSites(sitesIn(sites));
+              setSites(null);
+            }}
+          >
+            <Sites value={sites} onChange={setSites} />
+            <MainButton type="submit">Save</MainButton>
+          </form>
+        </Sheet>
+      )}
     </Page>
   );
 };

@@ -39,12 +39,9 @@ export interface CollectionRequest {
   label: string;
 }
 
-/** What Monime's own payment page can take. */
-export type PageWay = 'card' | 'bank';
-
+/** A page of Monime's own where a bank account pays. Cards have their own request below. */
 export interface PageRequest {
   reference: string;
-  way: PageWay;
   amountMinor: number;
   currency: 'SLE';
   idempotencyKey: string;
@@ -59,6 +56,24 @@ export interface PayoutRequest {
   amountMinor: number;
   currency: 'SLE';
   idempotencyKey: string;
+}
+
+export interface CardPaymentRequest {
+  reference: string;
+  amountMinor: number;
+  currency: 'SLE';
+  idempotencyKey: string;
+  label: string;
+  returnUrl: string;
+  cancelUrl: string;
+}
+
+/** What the rail says about a card payment. The card is only its brand and last four digits. */
+export interface CardPaymentState {
+  status: 'processing' | 'completed' | 'failed';
+  amountMinor?: number;
+  currency?: string;
+  card?: { scheme: 'visa' | 'mastercard'; last4: string };
 }
 
 export interface PayoutResult {
@@ -96,14 +111,17 @@ export interface MobileMoneyRail {
   payout(req: PayoutRequest): Promise<PayoutResult>;
   /** Where a payout stands now, for when its webhook never came. */
   payoutStatus?(providerRef: string): Promise<PayoutResult>;
-  /** The same for money coming in: from a code, or from a payment page. */
+  /** The same for money coming in: from a code, or from a bank's page. */
   collectionStatus?(providerRef: string, onPage?: boolean): Promise<CollectionStatus>;
-  /** Makes a page where a card or bank account pays this amount. */
+  /** Makes a page where a bank account pays this amount. */
   openPage?(req: PageRequest): Promise<{ providerRef: string; url: string }>;
   /** The banks that can be paid right now. */
   banks?(): Promise<Bank[]>;
   /** The name on the account or number, or null when the network does not say. */
   holderName?(to: PayoutTo): Promise<string | null>;
+  /** A page of the rail's own where the person types their card. We never see the number. */
+  startCardPayment?(req: CardPaymentRequest): Promise<{ providerRef: string; url: string }>;
+  cardPaymentState?(providerRef: string): Promise<CardPaymentState>;
   /** How long a payment code stays usable. */
   readonly codeTtlMs?: number;
   /** 'm17' → 'orange', for reading who paid an open code. */
@@ -303,17 +321,18 @@ export class MonimeRail implements MobileMoneyRail {
   /** Read-only connection check: which providers the ids mean, and whether the token may use the Space. */
   async diagnose() {
     const get = (path: string) => this.get(path).catch(() => ({ status: 0, result: undefined as unknown }));
-    const [momos, codes, payouts] = await Promise.all([
+    const [momos, codes, payouts, cards] = await Promise.all([
       get('/v1/momos?country=SL'),
       get('/v1/payment-codes?limit=1'),
       get('/v1/payouts?limit=1'),
+      get('/v1/checkout-sessions?limit=1'),
     ]);
     const list = Array.isArray(momos.result) ? (momos.result as Record<string, unknown>[]) : [];
     return {
       mode: this.live ? 'live' : 'test',
       configuredProviders: this.config.providerIds,
       providers: list.map((m) => ({ id: m.providerId ?? m.id, name: m.name })),
-      httpStatus: { providers: momos.status, paymentCodes: codes.status, payouts: payouts.status },
+      httpStatus: { providers: momos.status, paymentCodes: codes.status, payouts: payouts.status, cardPayments: cards.status },
     };
   }
 
@@ -364,8 +383,8 @@ export class MonimeRail implements MobileMoneyRail {
       name: label,
       lineItems: [{ type: 'custom', name: label, quantity: 1, price: { currency: req.currency, value: req.amountMinor } }],
       paymentOptions: {
-        card: { disable: req.way !== 'card' },
-        bank: { disable: req.way !== 'bank' },
+        card: { disable: true },
+        bank: { disable: false },
         momo: { disable: true },
         wallet: { disable: true },
       },
@@ -420,6 +439,57 @@ export class MonimeRail implements MobileMoneyRail {
     const { status, result } = await this.get(`/v1/provider-kyc/${encodeURIComponent(provider)}?accountId=${encodeURIComponent(account)}`);
     if (status !== 200) return null;
     return (result as { account?: { holderName?: string } } | null)?.account?.holderName?.trim() || null;
+  }
+
+  /** The same as `get`, for answers that must be there. */
+  private async read(path: string): Promise<unknown> {
+    const { status, result } = await this.get(path);
+    if (status < 200 || status > 299) throw new RailUnavailableError(`Monime could not answer (HTTP ${status}).`);
+    return result;
+  }
+
+  /** A Monime checkout session that only takes cards. */
+  async startCardPayment(req: CardPaymentRequest): Promise<{ providerRef: string; url: string }> {
+    const off = { disable: true };
+    const result = await this.post('/v1/checkout-sessions', {
+      name: req.label.slice(0, 150),
+      reference: req.reference,
+      successUrl: req.returnUrl,
+      cancelUrl: req.cancelUrl,
+      lineItems: [{ type: 'custom', name: req.label.slice(0, 100), quantity: 1, price: { currency: req.currency, value: req.amountMinor } }],
+      paymentOptions: { card: { disable: false }, bank: off, momo: off, wallet: off },
+      metadata: { reference: req.reference },
+    }, req.idempotencyKey);
+    const id = String(result.id ?? '');
+    const url = String(result.redirectUrl ?? '');
+    if (!id || !url.startsWith('https://')) throw new RailUnavailableError('Monime returned no card page.');
+    return { providerRef: id, url };
+  }
+
+  async cardPaymentState(providerRef: string): Promise<CardPaymentState> {
+    const session = ((await this.read(`/v1/checkout-sessions/${encodeURIComponent(providerRef)}`)) ?? {}) as {
+      status?: string;
+      orderNumber?: string;
+      lineItems?: { data?: Array<{ quantity?: number; price?: { currency?: string; value?: number } }> };
+    };
+    if (session.status === 'cancelled' || session.status === 'expired') return { status: 'failed' };
+    if (session.status !== 'completed') return { status: 'processing' };
+    const state: CardPaymentState = { status: 'completed' };
+    const items = session.lineItems?.data;
+    if (items?.length && items.every((i) => Number.isFinite(i.price?.value))) {
+      state.amountMinor = items.reduce((sum, i) => sum + i.price!.value! * (i.quantity ?? 1), 0);
+      state.currency = items[0].price!.currency;
+    }
+    if (session.orderNumber) {
+      // Which card paid. Without it the money still arrives; the card is just not remembered.
+      const payments = await this.read(`/v1/payments?orderNumber=${encodeURIComponent(session.orderNumber)}&limit=10`).catch(() => []);
+      for (const p of (Array.isArray(payments) ? payments : []) as Array<{ status?: string; channel?: { scheme?: string; last4?: string } }>) {
+        const scheme = p.channel?.scheme;
+        const last4 = String(p.channel?.last4 ?? '');
+        if (p.status === 'completed' && (scheme === 'visa' || scheme === 'mastercard') && /^\d{4}$/.test(last4)) state.card = { scheme, last4 };
+      }
+    }
+    return state;
   }
 
   async payoutStatus(providerRef: string): Promise<PayoutResult> {

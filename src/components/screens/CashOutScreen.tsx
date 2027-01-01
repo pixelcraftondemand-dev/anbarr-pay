@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { api, formatSLE, type Bank } from '../../lib/api';
 import { cashOutFee } from '../../lib/fees';
 import { isCompleteNumber, networkFromStart, NETWORK_NAMES, type MobileNetwork } from '../../lib/networks';
-import type { ScreenProps } from '../../types';
+import type { FundraiserCampaign, ScreenProps } from '../../types';
 import { showPhone } from '../FindPerson';
 import { NetworkFromNumber } from '../NetworkFromNumber';
 import { PayFlow } from '../PayFlow';
@@ -46,6 +46,17 @@ export const CashOutScreen: React.FC<ScreenProps> = ({ snapshot, openWith, onOpe
     const network = (networkFromStart(phone) ?? picked) as 'orange' | 'africell';
     return check({ channel: network, destination: phone.trim(), shown: showPhone(phone), where: NETWORK_NAMES[network] });
   };
+
+  /** What people gave to their own fundraisers waits there until they take it out. */
+  const [raised, setRaised] = useState<FundraiserCampaign[]>([]);
+  useEffect(() => {
+    if (step !== 'start') return;
+    api.listFundraisers().then(
+      ({ myCampaigns }) => setRaised(myCampaigns.filter((one) => one.status !== 'taken_down' && (one.availableBalance ?? 0) > 0)),
+      () => {},
+    );
+    // Only when it opens.
+  }, []);
 
   const begun = useRef(false);
   useEffect(() => {
@@ -152,6 +163,19 @@ export const CashOutScreen: React.FC<ScreenProps> = ({ snapshot, openWith, onOpe
           <Row icon="storefront" title="Cash at an agent" detail="No fee" onClick={() => onOpen('agents')} />
         </List>
         <p className="text-base text-ink-muted">Phones and banks cost 1%. You see the fee before you agree.</p>
+        {raised.length > 0 && (
+          <List title="From your fundraisers">
+            {raised.map((one) => (
+              <Row
+                key={one.id}
+                icon="volunteer_activism"
+                title={one.title}
+                detail={`${formatSLE(one.availableBalance ?? 0)} to take out`}
+                onClick={() => onOpen('fundraisers', { fundraiserId: one.id, takeOut: true })}
+              />
+            ))}
+          </List>
+        )}
       </div>
     </Page>
   );

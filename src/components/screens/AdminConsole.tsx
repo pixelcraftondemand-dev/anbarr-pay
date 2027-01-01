@@ -2,7 +2,9 @@ import { ArrowLeft, ChevronRight, CircleAlert, Info, ShieldCheck, Siren, Triangl
 import React, { useCallback, useEffect, useState } from 'react';
 import { formatSLE, getAuthToken } from '../../lib/api';
 import { AgentsTab, BillsTab, HeldTab, MessagesTab, SwitchesTab } from '../admin/Desks';
-import { type Call, card, dangerButton, Empty, primaryButton, quietButton, useLoaded, when } from '../admin/kit';
+import { type Evidence, IdEvidence } from '../admin/IdEvidence';
+import { type Call, card, dangerButton, Empty, type GetFile, primaryButton, quietButton, useLoaded, when, words } from '../admin/kit';
+import { ExportPayments, LoansTab, PayoutMerchants } from '../admin/Money';
 
 /** The owner's console. It only draws what the server sends; the server decides who may see it. */
 
@@ -84,6 +86,8 @@ interface Overview {
 }
 
 interface AccountDetail {
+  /** May give loans from their wallet. */
+  lender: boolean;
   account: Account;
   idCheck?: { status: 'pending' | 'verified' | 'rejected'; note: string | null; submittedAt: number } | null;
   payments: Payment[];
@@ -101,7 +105,7 @@ interface LogEntry {
 }
 
 const TABS = [
-  'Overview', 'Messages', 'Airtime and electricity', 'Agents', 'Held money', 'On and off', 'Alerts', 'Accounts', 'Payments', 'Fundraisers', 'Log',
+  'Overview', 'Messages', 'Airtime and electricity', 'Agents', 'Held money', 'On and off', 'Alerts', 'Accounts', 'Payments', 'Fundraisers', 'Loans', 'Log',
 ] as const;
 type Tab = (typeof TABS)[number];
 
@@ -111,8 +115,6 @@ const SEVERITY: Record<Severity, { label: string; icon: LucideIcon; tone: string
   medium: { label: 'Medium', icon: CircleAlert, tone: 'bg-warning-soft text-warning' },
   low: { label: 'Low', icon: Info, tone: 'bg-surface-muted text-ink-muted' },
 };
-
-const words = (value: string) => value.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase());
 
 // ---------------- charts ----------------
 
@@ -528,7 +530,7 @@ const Accounts: React.FC<{ call: Call; onOpenAccount: (id: string) => void }> = 
 
 const AccountView: React.FC<{ call: Call; id: string; onBack: () => void }> = ({ call, id, onBack }) => {
   const { data, error, reload } = useLoaded<AccountDetail>(call, `/accounts/${encodeURIComponent(id)}`);
-  const [asking, setAsking] = useState<'hold' | 'limits' | null>(null);
+  const [asking, setAsking] = useState<'hold' | 'limits' | 'lender' | null>(null);
   const [reason, setReason] = useState('');
   const [problem, setProblem] = useState('');
   const [busy, setBusy] = useState(false);
@@ -557,6 +559,7 @@ const AccountView: React.FC<{ call: Call; id: string; onBack: () => void }> = ({
     ['Phone', a.phone || 'None'],
     ['Email', a.email],
     ['Limits', a.tier === 'verified' ? 'Verified' : 'Standard'],
+    ['Lender', data.lender ? 'Yes' : 'No'],
     ['ID number given', a.idReference ?? 'None'],
     ['ID check', !data.idCheck ? 'None sent' : data.idCheck.status === 'pending' ? 'Waiting for you'
       : data.idCheck.status === 'verified' ? 'Approved' : `Declined${data.idCheck.note ? `: ${data.idCheck.note}` : ''}`],
@@ -597,6 +600,9 @@ const AccountView: React.FC<{ call: Call; id: string; onBack: () => void }> = ({
           {a.tier === 'verified' && (
             <button type="button" className={quietButton} onClick={() => setAsking('limits')}>Return to standard limits</button>
           )}
+          {(data.lender || a.tier === 'verified') && (
+            <button type="button" className={quietButton} onClick={() => setAsking('lender')}>{data.lender ? 'Stop as lender' : 'Make a lender'}</button>
+          )}
         </div>
         {asking === 'hold' && (
           <form
@@ -622,6 +628,26 @@ const AccountView: React.FC<{ call: Call; id: string; onBack: () => void }> = ({
               <button type="button" className={quietButton} onClick={() => setAsking(null)}>Cancel</button>
             </div>
           </form>
+        )}
+        {asking === 'lender' && (
+          <div className="mt-4 space-y-3 rounded-xl bg-surface-muted p-4">
+            <p className="text-sm text-ink">
+              {data.lender
+                ? `${a.handle} will not see loan requests any more. Loans they already gave are still paid back to them.`
+                : `${a.handle} will see the name, phone number and request of everyone who asks for a loan, and can lend from their own wallet. Only do this for a lender the Bank of Sierra Leone has licensed.`}
+            </p>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                className={data.lender ? dangerButton : primaryButton}
+                onClick={() => act('/lender', data.lender ? 'DELETE' : 'POST')}
+              >
+                {data.lender ? 'Stop as lender' : 'Make a lender'}
+              </button>
+              <button type="button" className={quietButton} onClick={() => setAsking(null)}>Cancel</button>
+            </div>
+          </div>
         )}
         {asking === 'limits' && (
           <div className="mt-4 space-y-3 rounded-xl bg-surface-muted p-4">
@@ -667,7 +693,7 @@ const AccountView: React.FC<{ call: Call; id: string; onBack: () => void }> = ({
 
 // ---------------- overview ----------------
 
-const OverviewTab: React.FC<{ call: Call; onTab: (tab: Tab) => void }> = ({ call, onTab }) => {
+const OverviewTab: React.FC<{ call: Call; getFile: GetFile; onTab: (tab: Tab) => void }> = ({ call, getFile, onTab }) => {
   const { data, error, reload } = useLoaded<Overview>(call, '/overview');
   const [checking, setChecking] = useState(false);
   const [problem, setProblem] = useState('');
@@ -788,7 +814,7 @@ const OverviewTab: React.FC<{ call: Call; onTab: (tab: Tab) => void }> = ({ call
         </ul>
       </section>
 
-      <IdChecks call={call} onChange={reload} />
+      <IdChecks call={call} getFile={getFile} onChange={reload} />
 
       <ShutOut call={call} />
     </div>
@@ -826,7 +852,7 @@ const ForYou: React.FC<{ data: Overview; onTab: (tab: Tab) => void }> = ({ data,
   );
 };
 
-interface IdCheck {
+interface IdCheck extends Evidence {
   userId: string;
   handle: string | null;
   email: string | null;
@@ -848,7 +874,7 @@ const DOCUMENT_NAMES: Record<string, string> = {
 };
 
 /** IDs customers sent for higher limits. Nothing goes up until an admin approves here. */
-const IdChecks: React.FC<{ call: Call; onChange: () => void }> = ({ call, onChange }) => {
+const IdChecks: React.FC<{ call: Call; getFile: GetFile; onChange: () => void }> = ({ call, getFile, onChange }) => {
   const { data, error, reload } = useLoaded<{ checks: IdCheck[] }>(call, '/id-checks');
   const [declining, setDeclining] = useState('');
   const [reason, setReason] = useState('');
@@ -906,6 +932,7 @@ const IdChecks: React.FC<{ call: Call; onChange: () => void }> = ({ call, onChan
                 </div>
               ))}
             </dl>
+            <IdEvidence userId={c.userId} evidence={c} getFile={getFile} />
             {declining === c.userId ? (
               <form
                 className="flex flex-col gap-2 sm:flex-row"
@@ -1104,6 +1131,25 @@ export const AdminConsole: React.FC<{ onExit: () => void }> = ({ onExit }) => {
     [pass],
   );
 
+  const getFile = useCallback<GetFile>(
+    async (path) => {
+      const res = await fetch(`/api/admin${path}`, {
+        cache: 'no-store',
+        headers: { Authorization: `Bearer ${getAuthToken() ?? ''}`, ...(pass ? { 'X-Console-Pass': pass } : {}) },
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        if (data.locked) setPass('');
+        throw new Error(data.error || 'That did not work. Please try again.');
+      }
+      const file = await res.blob().catch(() => {
+        throw new Error('It stopped before it finished. Please try again.');
+      });
+      return { file, name: /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') ?? '')?.[1] ?? null };
+    },
+    [pass],
+  );
+
   const unlock = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
@@ -1192,7 +1238,7 @@ export const AdminConsole: React.FC<{ onExit: () => void }> = ({ onExit }) => {
         </div>
       </nav>
       <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6 lg:px-8">
-        {tab === 'Overview' && <OverviewTab call={call} onTab={setTab} />}
+        {tab === 'Overview' && <OverviewTab call={call} getFile={getFile} onTab={setTab} />}
         {tab === 'Messages' && <MessagesTab call={call} onOpenAccount={openAccount} />}
         {tab === 'Airtime and electricity' && <BillsTab call={call} onOpenAccount={openAccount} />}
         {tab === 'Agents' && <AgentsTab call={call} onOpenAccount={openAccount} />}
@@ -1202,8 +1248,15 @@ export const AdminConsole: React.FC<{ onExit: () => void }> = ({ onExit }) => {
         {tab === 'Accounts' && (accountId
           ? <AccountView key={accountId} call={call} id={accountId} onBack={() => setAccountId(null)} />
           : <Accounts call={call} onOpenAccount={openAccount} />)}
-        {tab === 'Payments' && <Payments call={call} onOpenAccount={openAccount} />}
+        {tab === 'Payments' && (
+          <div className="space-y-5">
+            <Payments call={call} onOpenAccount={openAccount} />
+            <ExportPayments getFile={getFile} />
+            <PayoutMerchants call={call} />
+          </div>
+        )}
         {tab === 'Fundraisers' && <Fundraisers call={call} onOpenAccount={openAccount} />}
+        {tab === 'Loans' && <LoansTab call={call} onOpenAccount={openAccount} />}
         {tab === 'Log' && <Log call={call} />}
       </main>
     </div>

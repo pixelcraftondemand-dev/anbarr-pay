@@ -31,6 +31,7 @@ interface AccountScreenProps extends ScreenProps {
 /** Who this is, how much they can move, how the app opens, and help. */
 export const AccountScreen: React.FC<AccountScreenProps> = ({
   snapshot,
+  openWith,
   onOpen,
   onSnapshotUpdate,
   theme,
@@ -44,7 +45,7 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
 }) => {
   const { user, kycSubmission } = snapshot;
   const { limits } = user;
-  const [open, setOpen] = useState<'pin' | 'finger' | 'id' | 'lock' | 'history' | 'install' | 'signout' | 'delete' | null>(null);
+  const [open, setOpen] = useState<'pin' | 'finger' | 'id' | 'lock' | 'history' | 'install' | 'signout' | 'delete' | null>(openWith.showId ? 'id' : null);
   const [phoneCan, setPhoneCan] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);

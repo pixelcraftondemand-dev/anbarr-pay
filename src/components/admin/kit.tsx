@@ -3,6 +3,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 /** What every part of the owner's console is made of. */
 
 export type Call = <T>(path: string, init?: { method: string; body?: unknown }) => Promise<T>;
+/** A photo or a spreadsheet, with the name the server gives it. */
+export type GetFile = (path: string) => Promise<{ file: Blob; name: string | null }>;
 
 export const when = (value: string | number) =>
   new Date(value).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
@@ -41,6 +43,8 @@ export function useLoaded<T>(call: Call, path: string) {
   }, [call, path, turn]);
   return { data, error, reload: useCallback(() => setTurn((t) => t + 1), []) };
 }
+
+export const words = (value: string) => value.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase());
 
 /** A white panel with a heading and, on its right, one of a few lists to look at. */
 export const Panel: React.FC<{

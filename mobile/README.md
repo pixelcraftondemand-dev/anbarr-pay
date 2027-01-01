@@ -12,6 +12,7 @@ version. A new store version is only needed when something in this folder change
 | Fingerprint and Face ID | The website's own passkeys. Needs the site to name the app: `public/.well-known/assetlinks.json` (Android), `apple-app-site-association` (iPhone, below). Until then people use their PIN. |
 | anbarrpay.com links | Open in the app, using the same two files. |
 | Google sign-in | The site shows no Google button today. Google blocks its sign-in page inside apps like this one, so if the button returns, hide it when `isNativeApp()` is true, or use a native Google sign-in plugin. |
+| Status bar and phone buttons (Android) | The wallet sits between the phone's status bar (clock, battery) and its Back, Home and Recent apps buttons, never under them. The strip behind the clock is a deeper teal than the header, and a thin line marks where the wallet ends above the buttons; that strip follows the wallet's light or dark look. See `keepPageClearOfSystemBars` in `MainActivity.java`. |
 | No internet | `www/offline.html`, with a Try again button. |
 
 ## Build for Android

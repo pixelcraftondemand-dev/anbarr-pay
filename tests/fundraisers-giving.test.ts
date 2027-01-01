@@ -327,6 +327,7 @@ test('share page head carries the fundraiser title, story and photo, escaped', (
     photoVersion: 2,
     status: 'active',
     reportCount: 0,
+    listed: true,
     createdAt: '2026-12-15T10:00:00Z',
     updatedAt: '2026-12-15T10:00:00Z',
   };

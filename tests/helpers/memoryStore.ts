@@ -11,8 +11,14 @@ import type {
   StoredFundraiserDonation,
   StoredFundraiserReport,
   StoredFundraiserUpdate,
+  StoredBankCard,
+  StoredLoan,
+  StoredOsusuGroup,
+  StoredOsusuMember,
+  StoredOsusuPayment,
   StoredListing,
   StoredMerchantKey,
+  StoredMerchantPayout,
   StoredMeter,
   StoredOrder,
   StoredPaymentRequest,
@@ -23,6 +29,8 @@ import type {
   StoredSecurityEvent,
   StoredTransaction,
   StoredUser,
+  StoredWalletLink,
+  StoredEmbedChallenge,
   StoredWebhookDelivery,
   StoredWebhookEndpoint,
   WebAuthnChallengeRecord,
@@ -30,6 +38,7 @@ import type {
 } from '../../server/db';
 import { emptyAccountShell, isClosedAccount, toMinor, walletPulse, type ClosedAccount, type WalletPulse } from '../../server/db';
 import { hashSha256 } from '../../server/security';
+import { inDirectory, sortDirectory, type DirectoryQuery } from '../../server/fundraiserDirectory';
 
 interface MemorySession {
   tokenHash: string;
@@ -90,11 +99,17 @@ export class MemoryAnbarrDatabase {
   private idempotency = new Map<string, MemoryIdempotencyRow>();
   private railMovements = new Map<string, StoredRailMovement>();
   private railEvents = new Set<string>();
+  private merchantPayouts = new Map<string, StoredMerchantPayout>();
+  private walletLinks = new Map<string, StoredWalletLink>();
+  private embedChallenges = new Map<string, StoredEmbedChallenge>();
   private fundraisers = new Map<string, StoredFundraiser>();
   private fundraiserDonations = new Map<string, StoredFundraiserDonation>();
   private fundraiserUpdates: StoredFundraiserUpdate[] = [];
   private fundraiserReports: StoredFundraiserReport[] = [];
   private fundraiserPhotos = new Map<string, { mime: string; dataBase64: string }>();
+
+  private lending = { loans: [] as StoredLoan[], lenders: [] as string[], cards: [] as StoredBankCard[] };
+  private osusu = { groups: [] as StoredOsusuGroup[], members: [] as StoredOsusuMember[], payments: [] as StoredOsusuPayment[] };
 
   private closedAccounts = new Map<string, ClosedAccount>();
   private agents = new Map<string, StoredAgent>();
@@ -119,8 +134,12 @@ export class MemoryAnbarrDatabase {
       cards: clone(Array.from(this.cards.entries())),
       checkoutSessions: clone(Array.from(this.checkoutSessions.entries())),
       railMovements: clone(Array.from(this.railMovements.entries())),
+      merchantPayouts: clone(Array.from(this.merchantPayouts.entries())),
+      walletLinks: clone(Array.from(this.walletLinks.entries())),
       fundraisers: clone(Array.from(this.fundraisers.entries())),
       fundraiserDonations: clone(Array.from(this.fundraiserDonations.entries())),
+      osusu: clone(this.osusu),
+      lending: clone(this.lending),
       scaAuths: clone(Array.from(this.scaAuths.entries())),
       pinResetOtps: clone(Array.from(this.pinResetOtps.entries())),
       pinResetTokens: clone(Array.from(this.pinResetTokens.entries())),
@@ -141,8 +160,12 @@ export class MemoryAnbarrDatabase {
     this.cards = new Map(snap.cards);
     this.checkoutSessions = new Map(snap.checkoutSessions);
     this.railMovements = new Map(snap.railMovements);
+    this.merchantPayouts = new Map(snap.merchantPayouts);
+    this.walletLinks = new Map(snap.walletLinks);
     this.fundraisers = new Map(snap.fundraisers);
     this.fundraiserDonations = new Map(snap.fundraiserDonations);
+    this.osusu = snap.osusu;
+    this.lending = snap.lending;
     this.scaAuths = new Map(snap.scaAuths);
     this.pinResetOtps = new Map(snap.pinResetOtps);
     this.pinResetTokens = new Map(snap.pinResetTokens);
@@ -275,15 +298,236 @@ export class MemoryAnbarrDatabase {
     this.railEvents.delete(`${provider}:${eventId}`);
   }
 
+  // ---------------- merchant wallet links ----------------
+
+  public async insertWalletLink(l: StoredWalletLink): Promise<void> {
+    this.walletLinks.set(l.id, clone(l));
+  }
+
+  public async updateWalletLink(l: StoredWalletLink): Promise<void> {
+    const existing = this.walletLinks.get(l.id);
+    if (existing) this.walletLinks.set(l.id, clone({ ...existing, userId: l.userId, status: l.status, decidedAt: l.decidedAt }));
+  }
+
+  public async getWalletLink(id: string): Promise<StoredWalletLink | null> {
+    const l = this.walletLinks.get(id);
+    return l ? clone(l) : null;
+  }
+
+  public async listWalletLinkRequests(userId: string, nowIso: string): Promise<StoredWalletLink[]> {
+    return Array.from(this.walletLinks.values())
+      .filter((l) => l.candidateUserId === userId && l.status === 'pending' && l.expiresAt > nowIso)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, 5)
+      .map((l) => clone(l));
+  }
+
+  // ---------------- embedded checkout codes ----------------
+
+  public async insertEmbedChallenge(c: StoredEmbedChallenge): Promise<void> {
+    this.embedChallenges.set(c.id, clone(c));
+  }
+
+  public async updateEmbedChallenge(c: StoredEmbedChallenge): Promise<void> {
+    const existing = this.embedChallenges.get(c.id);
+    if (existing) this.embedChallenges.set(c.id, clone({ ...existing, ...c }));
+  }
+
+  public async getEmbedChallenge(id: string): Promise<StoredEmbedChallenge | null> {
+    const c = this.embedChallenges.get(id);
+    return c ? clone(c) : null;
+  }
+
+  public async countEmbedChallengesForSession(sessionId: string): Promise<number> {
+    return Array.from(this.embedChallenges.values()).filter((c) => c.sessionId === sessionId).length;
+  }
+
+  public async countEmbedChallengesForIdentifier(identifierHash: string, sinceIso: string): Promise<number> {
+    return Array.from(this.embedChallenges.values()).filter(
+      (c) => c.identifierHash === identifierHash && c.createdAt >= sinceIso,
+    ).length;
+  }
+
+  // ---------------- merchant payouts ----------------
+
+  public async insertMerchantPayout(p: StoredMerchantPayout): Promise<boolean> {
+    for (const existing of this.merchantPayouts.values()) {
+      if (existing.merchantId === p.merchantId && existing.idempotencyKey === p.idempotencyKey) return false;
+    }
+    this.merchantPayouts.set(p.id, clone(p));
+    return true;
+  }
+
+  public async updateMerchantPayout(p: StoredMerchantPayout): Promise<void> {
+    const existing = this.merchantPayouts.get(p.id);
+    if (existing) this.merchantPayouts.set(p.id, clone({ ...existing, ...p }));
+  }
+
+  public async getMerchantPayout(id: string): Promise<StoredMerchantPayout | null> {
+    const p = this.merchantPayouts.get(id);
+    return p ? clone(p) : null;
+  }
+
+  public async getMerchantPayoutByKey(merchantId: string, idempotencyKey: string): Promise<StoredMerchantPayout | null> {
+    for (const p of this.merchantPayouts.values()) {
+      if (p.merchantId === merchantId && p.idempotencyKey === idempotencyKey) return clone(p);
+    }
+    return null;
+  }
+
+  public async listMerchantPayouts(
+    merchantId: string,
+    opts: { reference?: string; status?: string; limit?: number; offset?: number } = {},
+  ): Promise<StoredMerchantPayout[]> {
+    const offset = Math.max(0, opts.offset ?? 0);
+    const limit = Math.min(100, Math.max(1, opts.limit ?? 25));
+    return Array.from(this.merchantPayouts.values())
+      .filter((p) => p.merchantId === merchantId)
+      .filter((p) => !opts.reference || p.reference === opts.reference)
+      .filter((p) => !opts.status || p.status === opts.status)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(offset, offset + limit)
+      .map((p) => clone(p));
+  }
+
+  public async getMerchantPayoutTotalSince(merchantId: string, sinceIso: string): Promise<number> {
+    let minor = 0;
+    for (const p of this.merchantPayouts.values()) {
+      if (p.merchantId === merchantId && p.status !== 'failed' && p.createdAt >= sinceIso) minor += Math.round(p.debit * 100);
+    }
+    return minor / 100;
+  }
+
   /** Test helper: every rail movement. */
   public allRailMovements(): StoredRailMovement[] {
     return Array.from(this.railMovements.values()).map((m) => clone(m));
   }
 
+  // ---------------- bank cards and loans ----------------
+
+  public async listCardPayments(userId: string, sinceIso: string): Promise<StoredRailMovement[]> {
+    return this.allRailMovements().filter((m) => m.userId === userId && m.kind === 'deposit' && m.network === 'card' && m.createdAt >= sinceIso);
+  }
+
+  public async listWaitingCardPayments(sinceIso: string): Promise<StoredRailMovement[]> {
+    return this.allRailMovements().filter((m) => m.network === 'card' && m.status === 'processing' && m.providerRef && m.createdAt >= sinceIso);
+  }
+
+  public async listBankCards(userId: string): Promise<StoredBankCard[]> {
+    return clone(this.lending.cards.filter((c) => c.userId === userId)).sort((a, b) => b.lastUsedAt.localeCompare(a.lastUsedAt));
+  }
+
+  public async saveBankCard(c: StoredBankCard): Promise<void> {
+    const had = this.lending.cards.find((x) => x.userId === c.userId && x.scheme === c.scheme && x.last4 === c.last4);
+    if (had) had.lastUsedAt = c.lastUsedAt;
+    else this.lending.cards.push(clone(c));
+  }
+
+  public async deleteBankCard(userId: string, id: string): Promise<void> {
+    this.lending.cards = this.lending.cards.filter((c) => c.userId !== userId || c.id !== id);
+  }
+
+  public async insertLoan(l: StoredLoan): Promise<void> {
+    if (this.lending.loans.some((x) => x.borrowerId === l.borrowerId && (x.status === 'waiting' || x.status === 'running'))) throw new Error('duplicate open loan');
+    this.lending.loans.unshift(clone(l));
+  }
+
+  public async updateLoan(l: StoredLoan): Promise<void> {
+    this.lending.loans = this.lending.loans.map((x) => (x.id === l.id ? clone(l) : x));
+  }
+
+  public async getLoan(id: string): Promise<StoredLoan | null> {
+    const l = this.lending.loans.find((x) => x.id === id);
+    return l ? clone(l) : null;
+  }
+
+  public async listLoans(where: { borrowerId?: string; lenderId?: string; status?: StoredLoan['status'] }): Promise<StoredLoan[]> {
+    return clone(this.lending.loans.filter((l) =>
+      (!where.borrowerId || l.borrowerId === where.borrowerId) && (!where.lenderId || l.lenderId === where.lenderId) && (!where.status || l.status === where.status)));
+  }
+
+  public async countFinishedLoans(ids: string[]): Promise<Map<string, number>> {
+    return new Map(ids.map((id) => [id, this.lending.loans.filter((l) => l.borrowerId === id && l.status === 'finished').length]));
+  }
+
+  public async isLender(userId: string): Promise<boolean> {
+    return this.lending.lenders.includes(userId);
+  }
+
+  public async countLenders(): Promise<number> {
+    return this.lending.lenders.length;
+  }
+
+  public async setLender(userId: string, on: boolean): Promise<void> {
+    this.lending.lenders = this.lending.lenders.filter((id) => id !== userId);
+    if (on) this.lending.lenders.push(userId);
+  }
+
+  // ---------------- osusu ----------------
+
+  public async insertOsusuGroup(g: StoredOsusuGroup): Promise<void> {
+    this.osusu.groups.unshift(clone(g));
+  }
+
+  public async updateOsusuGroup(g: StoredOsusuGroup): Promise<void> {
+    this.osusu.groups = this.osusu.groups.map((x) => (x.id === g.id ? clone(g) : x));
+  }
+
+  public async getOsusuGroup(where: { id: string } | { code: string }): Promise<StoredOsusuGroup | null> {
+    const g = this.osusu.groups.find((x) => ('id' in where ? x.id === where.id : x.code === where.code));
+    return g ? clone(g) : null;
+  }
+
+  public async listOsusuGroupsFor(userId: string): Promise<StoredOsusuGroup[]> {
+    return clone(this.osusu.groups.filter((g) => this.osusu.members.some((m) => m.groupId === g.id && m.userId === userId)));
+  }
+
+  public async insertOsusuMember(m: StoredOsusuMember): Promise<void> {
+    if (this.osusu.members.some((x) => x.groupId === m.groupId && x.userId === m.userId)) throw new Error('duplicate member');
+    this.osusu.members.push(clone(m));
+  }
+
+  public async updateOsusuMember(m: StoredOsusuMember): Promise<void> {
+    this.osusu.members = this.osusu.members.map((x) => (x.groupId === m.groupId && x.userId === m.userId ? clone(m) : x));
+  }
+
+  public async deleteOsusuMember(groupId: string, userId: string): Promise<void> {
+    this.osusu.members = this.osusu.members.filter((x) => x.groupId !== groupId || x.userId !== userId);
+  }
+
+  public async listOsusuMembers(groupId: string): Promise<StoredOsusuMember[]> {
+    return clone(this.osusu.members.filter((m) => m.groupId === groupId));
+  }
+
+  public async insertOsusuPayment(p: StoredOsusuPayment): Promise<void> {
+    if (this.osusu.payments.some((x) => x.groupId === p.groupId && x.round === p.round && x.userId === p.userId && x.status !== 'returned')) throw new Error('duplicate payment');
+    this.osusu.payments.push(clone(p));
+  }
+
+  public async listOsusuPayments(groupId: string): Promise<StoredOsusuPayment[]> {
+    return clone(this.osusu.payments.filter((p) => p.groupId === groupId));
+  }
+
+  public async settleOsusuPayments(groupId: string, round: number, status: 'paid_out' | 'returned'): Promise<void> {
+    for (const p of this.osusu.payments) if (p.groupId === groupId && p.round === round && p.status === 'held') p.status = status;
+  }
+
+  public async clearOsusuDebt(id: string): Promise<void> {
+    for (const p of this.osusu.payments) if (p.id === id && p.status === 'owed') p.status = 'paid_out';
+  }
+
+  public async getOsusuDebt(userId: string): Promise<number> {
+    return this.osusu.payments.filter((p) => p.userId === userId && p.status === 'owed').reduce((sum, p) => sum + p.amount, 0);
+  }
+
+  public async listOsusuToSettle(): Promise<StoredOsusuGroup[]> {
+    return clone(this.osusu.groups.filter((g) => g.status === 'running' || this.osusu.payments.some((p) => p.groupId === g.id && p.status === 'owed')));
+  }
+
   // ---------------- fundraisers ----------------
 
   public async insertFundraiser(f: StoredFundraiser): Promise<void> {
-    this.fundraisers.set(f.id, clone(f));
+    this.fundraisers.set(f.id, clone({ ...f, listed: f.listed !== false }));
   }
 
   public async updateFundraiser(f: StoredFundraiser): Promise<void> {
@@ -293,6 +537,20 @@ export class MemoryAnbarrDatabase {
   public async getFundraiserById(id: string): Promise<StoredFundraiser | null> {
     const f = this.fundraisers.get(id);
     return f ? clone(f) : null;
+  }
+
+  public async searchFundraisers(
+    query: Pick<DirectoryQuery, 'words' | 'category' | 'includeFinished' | 'sort' | 'limit' | 'offset'>,
+    nowIso: string,
+  ): Promise<{ fundraisers: StoredFundraiser[]; total: number }> {
+    const matched = sortDirectory(
+      Array.from(this.fundraisers.values()).filter((f) => inDirectory(f, query, nowIso)),
+      query.sort,
+    );
+    return {
+      fundraisers: matched.slice(query.offset, query.offset + query.limit).map((f) => clone(f)),
+      total: matched.length,
+    };
   }
 
   public async listFundraisers(opts: { status?: StoredFundraiser['status']; organiserId?: string; limit?: number } = {}): Promise<StoredFundraiser[]> {
@@ -441,6 +699,15 @@ export class MemoryAnbarrDatabase {
     return null;
   }
 
+  public async getUsersByPhone(phone: string, limit = 3): Promise<StoredUser[]> {
+    const digits = phone.replace(/\D/g, '');
+    if (digits.length < 7) return [];
+    return Array.from(this.users.values())
+      .filter((u) => u.phone.replace(/\D/g, '') === digits)
+      .slice(0, limit)
+      .map((u) => clone(u));
+  }
+
   public async getUserByPhone(phone: string): Promise<StoredUser | null> {
     const digits = phone.replace(/\D/g, '');
     if (digits.length < 7) return null;
@@ -558,6 +825,12 @@ export class MemoryAnbarrDatabase {
     drop(this.recipients, (r) => r.ownerId === id);
     drop(this.meters, (m) => m.ownerId === id);
     drop(this.cards, (c) => c.userId === id);
+    this.lending.cards = this.lending.cards.filter((c) => c.userId !== id);
+    await this.setLender(id, false);
+    for (const l of this.lending.loans) {
+      if (l.borrowerId === id) Object.assign(l, { borrowerName: shell.name, borrowerHandle: `@${shell.handle}`, business: '', purpose: '' });
+      if (l.lenderId === id) l.lenderName = shell.name;
+    }
     drop(this.listings, (l) => l.sellerId === id);
     drop(this.agents, (a) => a.userId === id);
     drop(this.helpMessages, (m) => m.userId === id);

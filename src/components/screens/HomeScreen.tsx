@@ -212,7 +212,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             />
           ))}
           {idRefused && (
-            <Row icon="badge" title="Send your ID again" detail="We could not accept the last one." onClick={() => onOpen('account')} />
+            <Row icon="badge" title="Send your ID again" detail="We could not accept the last one." onClick={() => onOpen('account', { showId: true })} />
           )}
           {offerFingerprint && (
             <li className="flex items-center">
@@ -257,6 +257,10 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           </List>
         )}
       </div>
+
+      <List className="mt-6">
+        <Row icon="volunteer_activism" title="Looking for a fundraiser?" detail="Give to one, or start your own" onClick={() => onOpen('fundraisers')} />
+      </List>
 
       <Suspense fallback={null}>
         {adding && (

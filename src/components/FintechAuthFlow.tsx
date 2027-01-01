@@ -80,6 +80,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
   const [agreed, setAgreed] = useState(false);
   const [code, setCode] = useState('');
   const [codeTo, setCodeTo] = useState('');
+  const [onWhatsApp, setOnWhatsApp] = useState(false);
   const [testCode, setTestCode] = useState<string | null>(null);
   const [resendIn, setResendIn] = useState(0);
   // Kept so that fixing a taken Anbarr ID does not need a second code.
@@ -136,6 +137,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
     const res = await api.startAuthOtp(contact);
     if (!res.ok) throw new Error(res.message || 'We could not send the code. Please try again in a minute.');
     setCodeTo(res.contact);
+    setOnWhatsApp(res.sentVia === 'whatsapp');
     setTestCode(res.sandboxCode || null);
     setCode('');
     setResendIn(30);
@@ -250,7 +252,9 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
     e.preventDefault();
     const target = email.trim();
     const byPhone = !target.includes('@') && isPhone(target);
-    if (byPhone ? !options?.codes.phone : !EMAIL.test(target)) return point('email', 'Type the email on your account.');
+    if (byPhone ? !options?.codes.phone : !EMAIL.test(target)) {
+      return point('email', options?.codes.phone ? 'Type the email or phone number on your account.' : 'Type the email on your account.');
+    }
     void run(async () => {
       await sendCode(target);
       setPassword('');
@@ -524,9 +528,9 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
           </>
         ) : (
           <form onSubmit={submitForgot} noValidate>
-            {head('Make a new password', 'We send a code to your email first.')}
+            {head('Make a new password', options?.codes.phone ? 'We send you a code first.' : 'We send a code to your email first.')}
             <div className="space-y-6">
-              <Field id="auth-email" label="Your email" error={problem('email')}>
+              <Field id="auth-email" label={options?.codes.phone ? 'Your email or phone number' : 'Your email'} error={problem('email')}>
                 <input
                   {...input('email')}
                   type="text"
@@ -547,7 +551,7 @@ export const FintechAuthFlow: React.FC<FintechAuthFlowProps> = ({
 
       {step === 'new-password' && (
         <form onSubmit={submitNewPassword} noValidate>
-          {head('Make a new password', <>If {codeTo} has an account, a code is on its way.</>)}
+          {head('Make a new password', <>If {codeTo} has an account, a code is on its way{onWhatsApp && ' on WhatsApp'}.</>)}
           <div className="space-y-6">
             {codeField}
             {passwordField('New password', 'new-password', 'At least 8 letters or numbers. You choose a new PIN next.')}

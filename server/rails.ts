@@ -1,17 +1,36 @@
 import crypto from 'node:crypto';
 import { sendPinnedHttpsWebhook, validateHttpsWebhookUrl } from './security.ts';
+import { sendWhatsAppCode, whatsAppCodeConfig } from './whatsapp.ts';
 
 export interface OtpDispatchResult {
   ok: true;
   deliveredVia: 'provider' | 'sandbox';
   sandboxCode?: string;
+  /** Set when a phone code went out on WhatsApp, or went to the account's email instead. */
+  sentVia?: 'whatsapp' | 'email';
 }
 
-/** Which one-time codes this deployment can really deliver. */
-export function otpChannels(isProd: boolean): { email: boolean; phone: boolean } {
+/**
+ * Which one-time codes this deployment can really deliver. phoneVia is 'whatsapp' when phone
+ * codes go out as WhatsApp messages, so screens can say "WhatsApp code" instead of "text".
+ */
+export function otpChannels(isProd: boolean): { email: boolean; phone: boolean; phoneVia?: 'whatsapp' } {
   if (process.env.OTP_DELIVERY_WEBHOOK_URL?.trim()) return { email: true, phone: true };
   const resend = Boolean(process.env.RESEND_API_KEY?.trim() && process.env.OTP_FROM_EMAIL?.trim());
+  if (whatsAppCodeConfig()) return { email: resend || !isProd, phone: true, phoneVia: 'whatsapp' };
   return { email: resend || !isProd, phone: !isProd };
+}
+
+function resendConfigured() {
+  return Boolean(process.env.RESEND_API_KEY?.trim() && process.env.OTP_FROM_EMAIL?.trim());
+}
+
+async function emailCode(destination: string, code: string) {
+  await sendEmail(
+    destination,
+    `${code} is your Anbarr Pay code`,
+    `Your Anbarr Pay code is ${code}. It works for 10 minutes.\n\nNobody from Anbarr Pay will ever ask you for it. If you did not request it, ignore this email.`,
+  );
 }
 
 async function sendEmail(to: string, subject: string, text: string) {
@@ -59,6 +78,11 @@ export async function dispatchPinResetOtp(params: {
   code: string;
   userName: string;
   isProd: boolean;
+  /**
+   * For a phone code: the account's email, used when WhatsApp refuses or cannot be reached. Leave
+   * it out where saying "we emailed you instead" would tell a stranger the number has an account.
+   */
+  fallbackEmail?: string;
 }): Promise<OtpDispatchResult | { ok: false; error: string }> {
   const webhookUrl = process.env.OTP_DELIVERY_WEBHOOK_URL?.trim();
   if (webhookUrl) {
@@ -91,13 +115,32 @@ export async function dispatchPinResetOtp(params: {
     }
   }
 
-  if (params.channel === 'email' && process.env.RESEND_API_KEY?.trim() && process.env.OTP_FROM_EMAIL?.trim()) {
+  const whatsApp = params.channel === 'phone' ? whatsAppCodeConfig() : null;
+  if (whatsApp) {
+    const sent = await sendWhatsAppCode(params.destination, params.code, whatsApp);
+    if (sent.ok) return { ok: true, deliveredVia: 'provider', sentVia: 'whatsapp' };
+    if (params.fallbackEmail && resendConfigured()) {
+      try {
+        await emailCode(params.fallbackEmail, params.code);
+        return { ok: true, deliveredVia: 'provider', sentVia: 'email' };
+      } catch (err) {
+        console.error('[otp] email fallback failed:', err instanceof Error ? err.message : err);
+      }
+    }
+    return {
+      ok: false,
+      error:
+        sent.reason === 'too_many'
+          ? 'Too many codes were sent to that number. Wait an hour, or use your email address.'
+          : sent.reason === 'bad_number'
+            ? 'That phone number cannot get WhatsApp messages. Use your email address.'
+            : 'We could not send the WhatsApp message. Try again in a minute, or use your email address.',
+    };
+  }
+
+  if (params.channel === 'email' && resendConfigured()) {
     try {
-      await sendEmail(
-        params.destination,
-        `${params.code} is your Anbarr Pay code`,
-        `Your Anbarr Pay code is ${params.code}. It works for 10 minutes.\n\nNobody from Anbarr Pay will ever ask you for it. If you did not request it, ignore this email.`,
-      );
+      await emailCode(params.destination, params.code);
       return { ok: true, deliveredVia: 'provider' };
     } catch (err) {
       console.error('[otp] email delivery failed:', err instanceof Error ? err.message : err);

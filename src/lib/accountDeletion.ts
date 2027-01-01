@@ -12,7 +12,7 @@ export const DELETION_REMOVES = [
 export const DELETION_KEEPS = [
   'Your payments: amounts, dates, who paid whom and the phone numbers used',
   'Your name, @name and phone number, so each payment can be matched to a person',
-  'Your ID details, if you sent them',
+  'Your ID details and photos, if you sent them',
 ];
 
 export const KEPT_FOR = `${RECORDS_KEPT_YEARS} years`;

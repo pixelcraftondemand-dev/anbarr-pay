@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { api } from '../../lib/api';
-import type { KycDocumentType, KycSubmissionSummary, UserProfile, WorkspaceSnapshot } from '../../types';
+import type { KycDocumentType, KycSetup, KycSubmissionSummary, UserProfile, WorkspaceSnapshot } from '../../types';
+import { IdPhotos } from '../kyc/IdPhotos';
 import { Choices, Cover, Field, inputLook, MainButton, Notice, Page, QuietButton, Result, type Option } from '../ui';
 
 interface ShowIdFlowProps {
@@ -17,9 +18,16 @@ const IDS: Array<Option & { value: KycDocumentType; number: string }> = [
   { value: 'business_reg', title: 'Business registration', number: 'Your registration number' },
 ];
 
-/** Two short pages: which ID, then the person on it. Somebody at Anbarr Pay checks it by hand. */
+const wrong = (err: unknown) => (err instanceof Error ? err.message : 'Your ID was not sent. Please try again.');
+
+/**
+ * Two short pages: which ID, then the person on it. Where the owner asks for photos they come after
+ * that, here or on the page of an ID checking company. Nothing changes until the ID is approved.
+ */
 export const ShowIdFlow: React.FC<ShowIdFlowProps> = ({ user, sent, onClose, onUpdated }) => {
-  const [step, setStep] = useState<'waiting' | 'id' | 'person'>(sent?.status === 'pending' ? 'waiting' : 'id');
+  const [step, setStep] = useState<'waiting' | 'id' | 'person' | 'photos'>(sent?.status === 'pending' ? 'waiting' : 'id');
+  /** How IDs are checked here; null until the server has said so. */
+  const [setup, setSetup] = useState<KycSetup | null>(null);
   const [kind, setKind] = useState<KycDocumentType>(sent?.documentType ?? (user.role === 'merchant' ? 'business_reg' : 'nin'));
   const [number, setNumber] = useState('');
   const [name, setName] = useState(sent?.fullLegalName || user.name);
@@ -31,6 +39,68 @@ export const ShowIdFlow: React.FC<ShowIdFlowProps> = ({ user, sent, onClose, onU
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const chosen = IDS.find((one) => one.value === kind) ?? IDS[0];
+
+  useEffect(() => {
+    let gone = false;
+    api.getKycSetup().then(
+      (now) => !gone && setSetup(now),
+      // Asked again when they send it.
+      () => {},
+    );
+    return () => {
+      gone = true;
+    };
+  }, []);
+
+  /** Runs one thing that can go wrong, and says so if it did. */
+  const attempt = async (work: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await work();
+    } catch (err) {
+      setError(wrong(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const send = async (now: KycSetup) => {
+    const { snapshot, verificationUrl } = await api.submitKyc({
+      fullLegalName: name.trim(),
+      dateOfBirth: born,
+      nationality: country.trim() || 'Sierra Leone',
+      addressLine: street.trim(),
+      city: town.trim(),
+      documentType: kind,
+      phone: phone.trim(),
+      idReference: number.trim(),
+    });
+    onUpdated(snapshot);
+    if (snapshot.user.kycTier === 'verified') return onClose();
+    setSetup({ ...now, staged: [], providerCheckOpen: now.provider !== null });
+    setStep('waiting');
+    if (verificationUrl) window.location.assign(verificationUrl);
+  };
+
+  if (step === 'waiting' && setup?.providerCheckOpen) {
+    return (
+      <Cover key="finish" title="Show your ID">
+        <Result tone="waiting" title="One more thing" detail="Take photos of your ID and your face on the next page. Then we can check it.">
+          {error && <Notice tone="bad">{error}</Notice>}
+          <MainButton
+            busy={busy && 'One moment…'}
+            onClick={() => void attempt(async () => window.location.assign((await api.startKycProviderCheck()).verificationUrl))}
+          >
+            Take the photos
+          </MainButton>
+          <QuietButton onClick={onClose} aria-label="Close">
+            Later
+          </QuietButton>
+        </Result>
+      </Cover>
+    );
+  }
 
   if (step === 'waiting') {
     return (
@@ -107,34 +177,39 @@ export const ShowIdFlow: React.FC<ShowIdFlowProps> = ({ user, sent, onClose, onU
           : town.trim().length < 2
             ? 'Type your town.'
             : phone.trim().length < 8 && 'Type your phone number.';
+
+  if (step === 'photos' && setup) {
+    return (
+      <Cover key={step} title="Show your ID">
+        <IdPhotos
+          passport={kind === 'passport'}
+          have={setup.staged}
+          onHave={(staged) => setSetup({ ...setup, staged })}
+          busy={busy}
+          error={error}
+          onSend={() => void attempt(() => send(setup))}
+          onBack={() => {
+            setError(null);
+            setStep('person');
+          }}
+        />
+      </Cover>
+    );
+  }
+
   return (
     <Cover key={step} title="Show your ID">
       <Page title="Who is on it?" onBack={() => setStep('id')} inner>
         <form
           className="space-y-6"
-          onSubmit={async (e) => {
+          onSubmit={(e) => {
             e.preventDefault();
-            setBusy(true);
-            setError(null);
-            try {
-              const { snapshot } = await api.submitKyc({
-                fullLegalName: name.trim(),
-                dateOfBirth: born,
-                nationality: country.trim() || 'Sierra Leone',
-                addressLine: street.trim(),
-                city: town.trim(),
-                documentType: kind,
-                phone: phone.trim(),
-                idReference: number.trim(),
-              });
-              onUpdated(snapshot);
-              if (snapshot.user.kycTier === 'verified') onClose();
-              else setStep('waiting');
-            } catch (err) {
-              setError(err instanceof Error ? err.message : 'Your ID was not sent. Please try again.');
-            } finally {
-              setBusy(false);
-            }
+            void attempt(async () => {
+              const now = setup ?? (await api.getKycSetup());
+              setSetup(now);
+              if (now.photoCapture) setStep('photos');
+              else await send(now);
+            });
           }}
         >
           <Field id="id-name" label="Full name" hint="The same as on the ID.">
@@ -175,7 +250,7 @@ export const ShowIdFlow: React.FC<ShowIdFlowProps> = ({ user, sent, onClose, onU
           )}
           {error && <Notice tone="bad">{error}</Notice>}
           <MainButton type="submit" missing={missing} busy={busy && 'Sending…'}>
-            Send my ID
+            {setup?.photoCapture || setup?.provider ? 'Continue' : 'Send my ID'}
           </MainButton>
           <p className="text-[15px] text-ink-muted">By sending it you say these details are yours, and that we may check them.</p>
         </form>

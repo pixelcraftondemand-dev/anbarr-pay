@@ -42,7 +42,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
 }) => {
   const [resetToken, setResetToken] = useState<string | null>(null);
   const [accountPassword, setAccountPassword] = useState('');
-  const [codeChannels, setCodeChannels] = useState({ email: false, phone: false });
+  const [codeChannels, setCodeChannels] = useState<{ email: boolean; phone: boolean; phoneVia?: 'whatsapp' }>({ email: false, phone: false });
   const [flowModeOverride, setFlowModeOverride] = useState<LockFlowMode | null>(null);
 
   // Forgot PIN identity re-verification state
@@ -147,7 +147,13 @@ export const LockScreen: React.FC<LockScreenProps> = ({
         identifier: user.handle,
       });
       setOtpSent(true);
-      setOtpDestination(res.destinationMasked);
+      setOtpDestination(
+        res.sentVia === 'whatsapp'
+          ? `${res.destinationMasked} on WhatsApp.`
+          : res.sentVia === 'email'
+            ? `${res.destinationMasked}, because WhatsApp could not reach your phone.`
+            : `${res.destinationMasked}.`,
+      );
       setSandboxOtpNotice(res.sandboxCode ? `Test mode, nothing was sent. Code: ${res.sandboxCode}` : null);
     } catch (err) {
       setForgotError(err instanceof Error ? err.message : 'We could not send the code. Please try again.');
@@ -326,7 +332,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
         <Sheet title="Make a new PIN" onClose={() => setForgotOpen(false)}>
           {otpSent ? (
             <form onSubmit={handleVerifyReset} className="space-y-5">
-              <Field id="reset-otp-code" label="Code" hint={sandboxOtpNotice ?? `We sent 6 digits to ${otpDestination}.`}>
+              <Field id="reset-otp-code" label="Code" hint={sandboxOtpNotice ?? `We sent 6 digits to ${otpDestination}`}>
                 <input
                   id="reset-otp-code"
                   type="text"
@@ -364,7 +370,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                   onChange={(value) => setOtpChannel(value as 'email' | 'phone')}
                   options={[
                     { value: 'email', title: 'My email' },
-                    { value: 'phone', title: 'My phone, by text message' },
+                    { value: 'phone', title: codeChannels.phoneVia === 'whatsapp' ? 'My phone, on WhatsApp' : 'My phone, by text message' },
                   ]}
                 />
               ) : (

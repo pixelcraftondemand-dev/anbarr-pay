@@ -6,10 +6,14 @@ import type { HelpAdmin } from './help.ts';
 import type { StoredAgent, StoredUser } from './db.ts';
 import { run } from './features.ts';
 import type { fundraiserAdmin } from './fundraisers.ts';
+import type { loanAdmin } from './loans.ts';
 import { guardId, UNITS, type Guard, type Queryable } from './guard.ts';
 import { decideIdCheck, getIdCheck, listIdChecks } from './idChecks.ts';
 import type { SafePayAdmin } from './safePay.ts';
 import { SWITCHES, type Switch } from './switches.ts';
+import { listSubmittedMedia, mediaKey, readMedia } from './kycMedia.ts';
+import { latestProviderSession } from './kycProvider.ts';
+import { exportFileName, readExportFilter, writeTransactionsCsv } from './transactionExport.ts';
 
 /**
  * The owner's console. Who may enter is decided only here (isAdminAccount), and the person must
@@ -82,6 +86,8 @@ interface AdminDeps {
   help: HelpAdmin;
   /** What customers can use, and whether it is on. */
   switches: { all(): Promise<Record<Switch, boolean> & { hours: string }>; set(name: Switch, on: boolean): Promise<void> };
+  /** Microfinance: who may lend, and every loan. */
+  loans?: ReturnType<typeof loanAdmin>;
 }
 
 export async function accountIsHeld(store: Queryable, userId: string): Promise<boolean> {
@@ -302,6 +308,7 @@ export function createAdminRouter(deps: AdminDeps): Router {
     const idCheck = await getIdCheck(store, id);
     return res.json({
       account: toAccount(found[0]),
+      lender: (await deps.loans?.isLender(id)) ?? false,
       idCheck: idCheck ? { status: idCheck.status, note: idCheck.note, submittedAt: idCheck.submittedAt } : null,
       payments: payments.map(toPayment),
       events: events.map((e) => ({ type: e.event_type, outcome: e.outcome, detail: e.detail, createdAt: e.created_at })),
@@ -344,6 +351,27 @@ export function createAdminRouter(deps: AdminDeps): Router {
     res.json({ ok: true });
   }));
 
+  // ---------------- microfinance: who may lend, and every loan ----------------
+
+  router.post('/accounts/:id/lender', run(async (req, res) => {
+    if (!deps.loans) return notFound(res);
+    const id = text(req.params.id, 60);
+    const problem = await deps.loans.setLender(id, true);
+    if (problem) return res.status(400).json({ error: problem });
+    await log(req, res, 'lender_added', id, 'Can approve loans from their wallet');
+    return res.json({ ok: true });
+  }));
+
+  router.delete('/accounts/:id/lender', run(async (req, res) => {
+    if (!deps.loans) return notFound(res);
+    const id = text(req.params.id, 60);
+    await deps.loans.setLender(id, false);
+    await log(req, res, 'lender_removed', id, 'Can no longer approve loans');
+    return res.json({ ok: true });
+  }));
+
+  router.get('/loans', run(async (_req, res) => res.json(deps.loans ? await deps.loans.list() : { lenders: 0, loans: [] })));
+
   // ---------------- ID checks: higher limits only after a person has looked at the ID ----------------
 
   const closeIdAlert = async (userId: string, by: string, resolution: 'confirmed' | 'harmless') =>
@@ -355,8 +383,26 @@ export function createAdminRouter(deps: AdminDeps): Router {
 
   router.get('/id-checks', run(async (_req, res) => {
     const list = await listIdChecks(store, 'pending');
+    // Photos are listed by id only; each one is fetched on its own below, when the admin opens it.
+    const extras = await Promise.all(
+      list.map(async (c) => {
+        const [media, provider] = await Promise.all([
+          listSubmittedMedia(store, c.userId, c.submittedAt),
+          latestProviderSession(store, c.userId, c.submittedAt),
+        ]);
+        const challenge = media.find((m) => m.challenge)?.challenge ?? null;
+        return {
+          photos: media.map((m) => ({ id: m.id, kind: m.kind, takenAt: m.createdAt })),
+          selfieSteps: challenge ? challenge.split('|')[0].split(',') : [],
+          provider: provider
+            ? { name: 'Didit', status: provider.status, verdict: provider.verdict, summary: provider.summary }
+            : null,
+        };
+      }),
+    );
     res.json({
-      checks: list.map((c) => ({
+      checks: list.map((c, i) => ({
+        ...extras[i],
         userId: c.userId,
         handle: c.handle,
         email: c.email,
@@ -370,6 +416,20 @@ export function createAdminRouter(deps: AdminDeps): Router {
         submittedAt: c.submittedAt,
       })),
     });
+  }));
+
+  // One ID photo, decrypted for this request only. Never cached, never a public link; each view is logged.
+  router.get('/id-checks/:id/photos/:photoId', run(async (req, res) => {
+    const key = mediaKey();
+    const id = text(req.params.id, 60);
+    const photoId = text(req.params.photoId, 40);
+    const found = key ? await readMedia(store, key, id, photoId) : null;
+    if (!found) return notFound(res);
+    await log(req, res, 'id_photo_viewed', id, `Viewed ${found.media.kind.replace('_', ' ')} photo`);
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', 'inline');
+    return res.end(found.jpeg);
   }));
 
   router.post('/id-checks/:id/approve', run(async (req, res) => {
@@ -405,6 +465,101 @@ export function createAdminRouter(deps: AdminDeps): Router {
       [offsetOf(req)],
     );
     res.json({ payments: list.slice(0, PAGE).map(toPayment), more: list.length > PAGE });
+  }));
+
+  /**
+   * Every transaction as a CSV file that opens in Excel or Google Sheets. Only an admin with the
+   * console open (PIN entered) gets here; everyone else already got "not found" or "enter your
+   * PIN" above. Each download is written to the admin log with its filters before any row is sent.
+   */
+  router.get('/transactions/export', run(async (req, res) => {
+    const filter = readExportFilter(req.query as Record<string, unknown>);
+    if ('error' in filter) return res.status(400).json({ error: filter.error });
+    const scope = [
+      filter.type ? `type ${filter.type}` : 'all types',
+      filter.from || filter.to ? `${filter.from ?? 'start'} to ${filter.to ?? 'today'}` : 'all dates',
+    ].join(', ');
+    await log(req, res, 'transactions_exported', null, `Downloaded transactions (${scope})`);
+
+    res.status(200);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${exportFileName(filter)}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    // Waits when the connection is full, and stops reading the ledger if the admin cancels.
+    const write = (chunk: string) => {
+      if (res.destroyed) throw new Error('The download was closed.');
+      if (res.write(chunk)) return undefined;
+      return new Promise<void>((resolve, reject) => {
+        const drained = () => {
+          res.off('close', closed);
+          resolve();
+        };
+        const closed = () => {
+          res.off('drain', drained);
+          reject(new Error('The download was closed.'));
+        };
+        res.once('drain', drained);
+        res.once('close', closed);
+      });
+    };
+    try {
+      await writeTransactionsCsv(store, filter, write);
+      res.end();
+    } catch (err) {
+      // Headers are gone, so a half file must not look complete: cut the connection instead.
+      console.error('[admin] transaction export failed', err);
+      res.destroy(err as Error);
+    }
+  }));
+
+  // ---------------- merchant payouts: which merchants may pay out through /api/v1/payouts ----------------
+
+  const settingsPayoutMerchants = () =>
+    String(process.env.MERCHANT_PAYOUTS_ALLOWED || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  router.get('/payout-merchants', run(async (_req, res) => {
+    const list = await rows(
+      `SELECT p.user_id, p.at, u.name, u.handle, u.email, u.role, a.handle AS added_by_handle
+         FROM payout_merchants p
+         LEFT JOIN users u ON u.id = p.user_id
+         LEFT JOIN users a ON a.id = p.added_by
+        ORDER BY p.at DESC`,
+    );
+    res.json({
+      merchants: list.map((r) => ({
+        id: r.user_id, name: r.name ?? null, handle: r.handle ?? null, email: r.email ?? null, role: r.role ?? null,
+        addedAt: num(r.at), addedBy: r.added_by_handle ? `@${r.added_by_handle}` : null,
+      })),
+      // Names listed in Vercel as MERCHANT_PAYOUTS_ALLOWED: also allowed, changed only there.
+      fromSettings: settingsPayoutMerchants(),
+    });
+  }));
+
+  router.post('/payout-merchants', run(async (req, res) => {
+    const account = text(req.body?.account, 120).replace(/^@+/, '').toLowerCase();
+    if (account.length < 2) return res.status(400).json({ error: 'Enter the merchant\'s @handle, email or account id.' });
+    const target = (await rows(
+      `SELECT id, handle FROM users WHERE lower(handle) = $1 OR lower(email) = $1 OR lower(id) = $1`,
+      [account],
+    ))[0];
+    if (!target) return res.status(404).json({ error: 'No account matches that @handle, email or id.' });
+    await store.query(
+      `INSERT INTO payout_merchants (user_id, added_by, at) VALUES ($1, $2, $3) ON CONFLICT (user_id) DO NOTHING`,
+      [target.id, (res.locals.user as StoredUser).id, Date.now()],
+    );
+    await log(req, res, 'payouts_turned_on', target.id, `@${target.handle} may pay out`);
+    return res.json({ ok: true, id: target.id });
+  }));
+
+  router.delete('/payout-merchants/:id', run(async (req, res) => {
+    const id = text(req.params.id, 60);
+    const removed = (await rows(`SELECT user_id FROM payout_merchants WHERE user_id = $1`, [id])).length > 0;
+    await store.query(`DELETE FROM payout_merchants WHERE user_id = $1`, [id]);
+    if (removed) await log(req, res, 'payouts_turned_off', id, 'May no longer pay out');
+    res.json({ ok: true, removed });
   }));
 
   router.get('/alerts', run(async (req, res) => {

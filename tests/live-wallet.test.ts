@@ -208,7 +208,7 @@ test('the daily pass settles top-ups nobody came back to', async () => {
     await app.call('/api/wallet/deposit', { amount: 12.5, channel: 'mobile_money' }, token, { 'Idempotency-Key': 'live-wallet-sweep-1' });
     app.monime.codes.set('pmc-live-1', { id: 'pmc-live-1', status: 'completed', amount: { currency: 'SLE', value: 1250 } });
     const sweep = await app.call('/api/internal/rail-sweep', undefined, undefined, { Authorization: 'Bearer live-wallet-cron-secret-1' });
-    assert.equal(sweep.body.received, 1, JSON.stringify(sweep.body));
+    assert.equal(sweep.body.topUps, 1, JSON.stringify(sweep.body));
     assert.equal((await app.call('/api/me/pulse', undefined, token)).body.balance, 12.5);
   } finally {
     delete process.env.CRON_SECRET;
@@ -223,7 +223,7 @@ test('the pulse needs a signed-in person and carries only their own shop payment
     const { token } = await app.register('Alhaji Turay', 'alhaji_t', '077 707 808');
     const { status, body } = await app.call('/api/me/pulse', undefined, token);
     assert.equal(status, 200);
-    assert.deepEqual(Object.keys(body).sort(), ['approvals', 'balance', 'version', 'waitingTopUps']);
+    assert.deepEqual(Object.keys(body).sort(), ['approvals', 'balance', 'links', 'version', 'waitingTopUps']);
     assert.deepEqual(body.approvals, []);
   } finally {
     await app.stop();

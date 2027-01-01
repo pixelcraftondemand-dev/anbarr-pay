@@ -11,6 +11,8 @@ export type ScreenId =
   | 'electricity'
   | 'agents'
   | 'fundraisers'
+  | 'osusu'
+  | 'loans'
   | 'business'
   | 'activity'
   | 'account'
@@ -28,6 +30,12 @@ export interface OpenWith {
   payCode?: string;
   orderId?: string;
   fundraiserId?: string;
+  /** With `fundraiserId`: they came to take its money out. */
+  takeOut?: boolean;
+  /** The code of a savings group somebody was invited to. */
+  osusuCode?: string;
+  /** Straight to sending a photo of the ID. */
+  showId?: boolean;
   transaction?: LedgerTransaction;
 }
 
@@ -74,6 +82,20 @@ export interface KycSubmissionSummary {
   reviewedAt?: string;
 }
 
+export type KycPhotoKind = 'id_front' | 'id_back' | 'selfie' | 'selfie_left' | 'selfie_right';
+export type KycSelfieStep = 'center' | 'left' | 'right';
+
+export interface KycSetup {
+  /** Photos of the ID and a prompted selfie are taken inside the app. */
+  photoCapture: boolean;
+  /** A verification provider runs the ID photos, liveness and face match on its own page. */
+  provider: 'didit' | null;
+  /** Photos already sent for the next submission. */
+  staged: KycPhotoKind[];
+  /** The details are sent and waiting for the provider's check to be finished. */
+  providerCheckOpen: boolean;
+}
+
 export type TransactionType =
   | 'deposit'
   | 'withdrawal'
@@ -91,6 +113,13 @@ export type TransactionType =
   | 'agent_cash_out'
   | 'fundraiser_contribution'
   | 'fundraiser_payout'
+  | 'osusu_payment'
+  | 'osusu_payout'
+  | 'osusu_return'
+  | 'loan_given'
+  | 'loan_received'
+  | 'loan_payment'
+  | 'loan_repaid'
   | 'gateway_checkout';
 
 export type TransactionStatus = 'completed' | 'in_escrow' | 'refunded' | 'pending' | 'failed';
@@ -202,6 +231,16 @@ export interface ShopApproval {
   escrow?: boolean;
 }
 
+/** A shop asked to link this account so it can pay out to it (server/walletLinks.ts). */
+export interface WalletLinkRequest {
+  id: string;
+  merchantName: string;
+  merchantHandle: string | null;
+  reference: string | null;
+  requestedAt: string;
+  expiresAt: string;
+}
+
 export interface IntegrationOverview {
   keys: MerchantGatewayKey[];
   webhooks: WebhookEndpoint[];
@@ -224,6 +263,7 @@ export interface SecurityAuditEvent {
     | 'card_revealed'
     | 'kyc_verified'
     | 'kyc_submitted'
+    | 'kyc_declined'
     | 'sandbox_deposit'
     | 'gateway_key_created'
     | 'gateway_key_updated'
@@ -473,6 +513,120 @@ export interface FundraiserCampaign {
   availableBalance?: number;
   withdrawnAmount?: number;
   takedownReason?: string | null;
+  /** Only for the organiser: shown in the public fundraiser list. */
+  listed?: boolean;
+}
+
+/** A Visa or Mastercard the person already has. */
+export interface BankCard {
+  id: string;
+  scheme: 'visa' | 'mastercard';
+  last4: string;
+  lastUsedAt: string;
+}
+
+export interface BankCardsInfo {
+  available: boolean;
+  cards: BankCard[];
+  min: number;
+  perTime: number;
+  leftToday: number;
+}
+
+export interface BankCardPayment {
+  id: string;
+  status: 'processing' | 'completed' | 'failed';
+  amount: number;
+  /** The payment company's page, where the card is typed. */
+  url: string | null;
+  failureReason: string | null;
+}
+
+export interface Loan {
+  id: string;
+  status: 'waiting' | 'running' | 'finished' | 'declined' | 'cancelled';
+  amount: number;
+  every: 'week' | 'month';
+  parts: number;
+  part: number;
+  business: string;
+  purpose: string;
+  paid: number;
+  left: number;
+  dueNow: number;
+  late: number;
+  next: { n: number; amount: number; dueOn: string } | null;
+  lenderName: string | null;
+  reason: string | null;
+  createdAt: string;
+}
+
+export interface LoanToAnswer extends Loan {
+  borrower: { name: string; handle: string; phone: string; finished: number };
+}
+
+export interface LoansInfo {
+  loans: Loan[];
+  hasLender: boolean;
+  /** The person's ID is approved. */
+  canAsk: boolean;
+  /** Only for a lender account. */
+  lending: { waiting: LoanToAnswer[]; given: LoanToAnswer[] } | null;
+}
+
+export interface OsusuPerson {
+  name: string;
+  handle: string;
+  /** The round whose pot is theirs; null until the group starts. */
+  turn: number | null;
+  turnOn: string | null;
+  isMe: boolean;
+  isOrganiser: boolean;
+  /** Has paid the round that is open now. */
+  paid: boolean;
+  received: boolean;
+  /** Missed payments they still owe the people whose pots went out short. */
+  owes: number;
+}
+
+/** An Osusu savings group, as one person sees it (server/osusu.ts). */
+export interface OsusuGroup {
+  id: string;
+  name: string;
+  code: string;
+  amount: number;
+  every: 'day' | 'week' | 'month';
+  size: number;
+  startsOn: string;
+  status: 'gathering' | 'running' | 'finished' | 'stopped';
+  round: number;
+  pot: number;
+  /** Percent of what the receiver still has to pay that is kept back from their pot. */
+  keepBack: number;
+  keptThisRound: number;
+  waitsUntil: string | null;
+  iOwe: number;
+  myKept: number;
+  dueOn: string | null;
+  late: boolean;
+  isOrganiser: boolean;
+  isMember: boolean;
+  myTurn: number | null;
+  myTurnOn: string | null;
+  iPaid: boolean;
+  canCollect: boolean;
+  canCancel: boolean;
+  members: OsusuPerson[];
+}
+
+/** One page of the public fundraiser list (GET /api/fundraisers/browse). */
+export interface FundraiserDirectoryPage {
+  campaigns: FundraiserCampaign[];
+  total: number;
+  page: number;
+  pageSize: number;
+  hasMore: boolean;
+  categories: FundraiserCategory[];
 }
 
 export interface FundraiserContribution {

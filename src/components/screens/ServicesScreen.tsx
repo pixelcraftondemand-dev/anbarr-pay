@@ -1,10 +1,11 @@
 import React from 'react';
+import { hasCards } from '../../lib/places';
 import type { ScreenProps } from '../../types';
 import { List, Page, Row } from '../ui';
 
 /** Everything the wallet can do, in one list with plain names. */
 export const ServicesScreen: React.FC<ScreenProps> = ({ snapshot, onOpen }) => {
-  const { open, cards, agent } = snapshot;
+  const { open, agent } = snapshot;
   const later = (ready: boolean) => (ready ? undefined : 'Soon');
   return (
     <Page title="Financial services">
@@ -22,6 +23,12 @@ export const ServicesScreen: React.FC<ScreenProps> = ({ snapshot, onOpen }) => {
           <Row icon="bolt" title="Electricity" detail="EDSA prepaid meter" later={later(open.electricity)} onClick={() => onOpen('electricity')} />
         </List>
 
+        <List title="Save and borrow">
+          <Row icon="group" title="Osusu" detail="Save with others and take turns" onClick={() => onOpen('osusu')} />
+          <Row icon="store" title="Microfinance" detail="Borrow for your business, without interest" onClick={() => onOpen('loans')} />
+          <Row icon="health_and_safety" title="Insurance" later="Soon" />
+        </List>
+
         <List title="More">
           <Row icon="handshake" title="Pay safely" detail="We hold the money until you get what you paid for" onClick={() => onOpen('pay-safely')} />
           <Row
@@ -32,9 +39,9 @@ export const ServicesScreen: React.FC<ScreenProps> = ({ snapshot, onOpen }) => {
           />
           <Row
             icon="credit_card"
-            title="Virtual cards"
-            detail="One in Leones, one in dollars"
-            later={later(open.cards || cards.length > 0)}
+            title={open.fromCard ? 'Cards' : 'Virtual cards'}
+            detail={open.fromCard ? 'Your bank card, and cards to pay online' : 'One in Leones, one in dollars'}
+            later={later(hasCards(snapshot))}
             onClick={() => onOpen('cards')}
           />
           <Row icon="volunteer_activism" title="Fundraisers" detail="Raise money, or give" onClick={() => onOpen('fundraisers')} />

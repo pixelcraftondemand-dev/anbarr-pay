@@ -1,4 +1,4 @@
-import { relations } from 'drizzle-orm';
+import { relations, sql } from 'drizzle-orm';
 import {
   bigint,
   boolean,
@@ -414,6 +414,101 @@ export const railMovements = pgTable(
   ],
 );
 
+/**
+ * Merchant payouts (/api/v1/payouts): a merchant, such as ABU Marketplace, pays someone out of its
+ * own Anbarr Pay balance, to an Anbarr Pay wallet or (through the rail) an Orange Money or Afrimoney
+ * number. A mobile-money payout rides on a `withdrawal` rail movement of the merchant.
+ */
+export const merchantPayouts = pgTable(
+  'merchant_payouts',
+  {
+    id: text('id').primaryKey(),
+    merchantId: text('merchant_id').notNull(),
+    destination: text('destination').notNull(),
+    recipientUserId: text('recipient_user_id'),
+    recipientHandle: text('recipient_handle'),
+    walletLinkId: text('wallet_link_id'),
+    network: text('network'),
+    phone: text('phone'),
+    amountMinor: bigint('amount_minor', { mode: 'number' }).notNull(),
+    feeMinor: bigint('fee_minor', { mode: 'number' }).notNull().default(0),
+    feeBearer: text('fee_bearer').notNull(),
+    debitMinor: bigint('debit_minor', { mode: 'number' }).notNull(),
+    status: text('status').notNull(),
+    reference: text('reference'),
+    description: text('description'),
+    metadataJson: text('metadata_json'),
+    idempotencyKey: text('idempotency_key').notNull(),
+    railMovementId: text('rail_movement_id'),
+    transactionId: text('transaction_id'),
+    failureReason: text('failure_reason'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+    completedAt: text('completed_at'),
+  },
+  (table) => [
+    uniqueIndex('uq_merchant_payout_key').on(table.merchantId, table.idempotencyKey),
+    index('idx_merchant_payout_reference').on(table.merchantId, table.reference),
+    index('idx_merchant_payout_status').on(table.merchantId, table.status, table.createdAt),
+  ],
+);
+
+/**
+ * A merchant's link to one Anbarr Pay account it may pay out to (server/walletLinks.ts). The
+ * merchant asks by phone or email; the account holder approves it in the app with their PIN.
+ * Only then is `user_id` set, and wallet payouts go to that account and no other.
+ */
+export const merchantWalletLinks = pgTable(
+  'merchant_wallet_links',
+  {
+    id: text('id').primaryKey(),
+    merchantId: text('merchant_id').notNull(),
+    // Who was asked: set only when exactly one open account matched. Never shown to the merchant.
+    candidateUserId: text('candidate_user_id'),
+    userId: text('user_id'),
+    reference: text('reference'),
+    status: text('status').notNull(),
+    createdAt: text('created_at').notNull(),
+    expiresAt: text('expires_at').notNull(),
+    decidedAt: text('decided_at'),
+  },
+  (table) => [
+    index('idx_wallet_link_candidate').on(table.candidateUserId, table.status),
+    index('idx_wallet_link_merchant').on(table.merchantId, table.reference),
+  ],
+);
+
+/**
+ * One-time codes for paying inside a shop's page (server/embeddedCheckout.ts). The buyer names
+ * their account by phone or email on the embedded checkout; a code goes to that account, and once
+ * it is checked the row carries a short-lived token that lets the buyer confirm this one payment
+ * with their PIN or passkey. `user_id` is empty when nothing matched: the checkout answers the
+ * same either way. Codes and tokens are stored only as hashes.
+ */
+export const embeddedCheckoutChallenges = pgTable(
+  'embedded_checkout_challenges',
+  {
+    id: text('id').primaryKey(),
+    sessionId: text('session_id').notNull(),
+    userId: text('user_id'),
+    identifierHash: text('identifier_hash').notNull(),
+    channel: text('channel').notNull(),
+    codeHash: text('code_hash').notNull(),
+    codeSalt: text('code_salt').notNull(),
+    attempts: integer('attempts').notNull().default(0),
+    payAttempts: integer('pay_attempts').notNull().default(0),
+    tokenHash: text('token_hash'),
+    createdAt: text('created_at').notNull(),
+    expiresAt: text('expires_at').notNull(),
+    verifiedAt: text('verified_at'),
+    usedAt: text('used_at'),
+  },
+  (table) => [
+    index('idx_embed_challenge_session').on(table.sessionId),
+    index('idx_embed_challenge_identifier').on(table.identifierHash, table.createdAt),
+  ],
+);
+
 /** Rail webhook event ids already applied: the rail retries, so each event is applied once. */
 export const railWebhookEvents = pgTable(
   'rail_webhook_events',
@@ -429,6 +524,100 @@ export const railWebhookEvents = pgTable(
  * Fundraisers: a person raises money for a cause. Donations are held on the fundraiser
  * (balance_minor) until the organiser withdraws them to their own wallet.
  */
+export const osusuGroups = pgTable('osusu_groups', {
+  id: text('id').primaryKey(),
+  code: text('code').notNull().unique(),
+  organiserId: text('organiser_id').notNull().references(() => users.id),
+  name: text('name').notNull(),
+  amountMinor: bigint('amount_minor', { mode: 'number' }).notNull(),
+  every: text('every').notNull(),
+  size: integer('size').notNull(),
+  startsOn: text('starts_on').notNull(),
+  keepBack: integer('keep_back').notNull().default(0),
+  status: text('status').notNull(),
+  round: integer('round').notNull().default(0),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const osusuMembers = pgTable(
+  'osusu_members',
+  {
+    groupId: text('group_id').notNull().references(() => osusuGroups.id),
+    userId: text('user_id').notNull().references(() => users.id),
+    name: text('name').notNull(),
+    handle: text('handle').notNull(),
+    turn: integer('turn'),
+    joinedAt: text('joined_at').notNull(),
+    receivedAt: text('received_at'),
+    keptMinor: bigint('kept_minor', { mode: 'number' }).notNull().default(0),
+  },
+  (table) => [primaryKey({ columns: [table.groupId, table.userId] }), index('idx_osusu_members_user').on(table.userId)],
+);
+
+export const osusuPayments = pgTable(
+  'osusu_payments',
+  {
+    id: text('id').primaryKey(),
+    groupId: text('group_id').notNull().references(() => osusuGroups.id),
+    round: integer('round').notNull(),
+    userId: text('user_id').notNull().references(() => users.id),
+    amountMinor: bigint('amount_minor', { mode: 'number' }).notNull(),
+    status: text('status').notNull(),
+    transactionId: text('transaction_id').notNull(),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('uq_osusu_payment_round').on(table.groupId, table.round, table.userId).where(sql`status <> 'returned'`),
+  ],
+);
+
+export const bankCards = pgTable(
+  'bank_cards',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull().references(() => users.id),
+    scheme: text('scheme').notNull(),
+    last4: text('last4').notNull(),
+    createdAt: text('created_at').notNull(),
+    lastUsedAt: text('last_used_at').notNull(),
+  },
+  (table) => [uniqueIndex('uq_bank_card').on(table.userId, table.scheme, table.last4)],
+);
+
+export const loanLenders = pgTable('loan_lenders', {
+  userId: text('user_id').primaryKey().references(() => users.id),
+  addedAt: text('added_at').notNull(),
+});
+
+export const loans = pgTable(
+  'loans',
+  {
+    id: text('id').primaryKey(),
+    borrowerId: text('borrower_id').notNull().references(() => users.id),
+    borrowerName: text('borrower_name').notNull(),
+    borrowerHandle: text('borrower_handle').notNull(),
+    business: text('business').notNull(),
+    purpose: text('purpose').notNull(),
+    amountMinor: bigint('amount_minor', { mode: 'number' }).notNull(),
+    every: text('every').notNull(),
+    parts: integer('parts').notNull(),
+    status: text('status').notNull(),
+    lenderId: text('lender_id').references(() => users.id),
+    lenderName: text('lender_name'),
+    startsOn: text('starts_on'),
+    paidMinor: bigint('paid_minor', { mode: 'number' }).notNull().default(0),
+    reason: text('reason'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('uq_loan_open').on(table.borrowerId).where(sql`status IN ('waiting', 'running')`),
+    index('idx_loans_status').on(table.status),
+    index('idx_loans_lender').on(table.lenderId),
+  ],
+);
+
 export const fundraisers = pgTable(
   'fundraisers',
   {
@@ -453,6 +642,8 @@ export const fundraisers = pgTable(
     status: text('status').notNull(),
     takedownReason: text('takedown_reason'),
     reportCount: integer('report_count').notNull().default(0),
+    /** Shown in the public fundraiser list (/fundraisers). The organiser can turn it off; the link still works. */
+    listed: boolean('listed').notNull().default(true),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
   },

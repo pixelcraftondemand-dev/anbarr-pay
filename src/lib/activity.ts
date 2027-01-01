@@ -73,6 +73,20 @@ export function describePayment(tx: LedgerTransaction): Described {
       return { icon: 'volunteer_activism', title: tx.counterpartyName, what: tx.direction === 'credit' ? 'Donation received' : 'Donation' };
     case 'fundraiser_payout':
       return { icon: 'volunteer_activism', title: tx.counterpartyName, what: 'From your fundraiser' };
+    case 'osusu_payment':
+      return { icon: 'group', title: tx.counterpartyName, what: 'Paid into the Osusu' };
+    case 'osusu_payout':
+      return { icon: 'group', title: tx.counterpartyName, what: 'From your Osusu' };
+    case 'osusu_return':
+      return { icon: 'undo', title: tx.counterpartyName, what: 'Osusu money back' };
+    case 'loan_given':
+      return { icon: 'handshake', title: tx.counterpartyName, what: 'Loan you gave' };
+    case 'loan_received':
+      return { icon: 'handshake', title: tx.counterpartyName, what: 'Your loan' };
+    case 'loan_payment':
+      return { icon: 'handshake', title: tx.counterpartyName, what: 'Loan payment' };
+    case 'loan_repaid':
+      return { icon: 'handshake', title: tx.counterpartyName, what: 'Loan paid back' };
     case 'gateway_checkout':
       // A shop paying its customer back is a payment of its own, on both sides.
       if (tx.status === 'refunded') {

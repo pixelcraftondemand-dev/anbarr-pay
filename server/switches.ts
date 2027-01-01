@@ -4,8 +4,7 @@ import type { AnbarrDatabase } from './db.ts';
 const KEYS = {
   airtime: 'desk.airtime',
   electricity: 'desk.electricity',
-  /** Adding money to a wallet from a bank card, or from a bank account, on Monime's own page. */
-  fromCard: 'add.card',
+  /** Adding money to a wallet from a bank account, on Monime's own page. */
   fromBank: 'add.bank',
 } as const;
 

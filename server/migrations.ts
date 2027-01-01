@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { Pool } from 'pg';
 
 /**
- * Additive schema for mobile money, DealGuard (Monime collections, payouts, held checkouts) and fundraisers.
+ * Additive schema for mobile money, DealGuard (Monime collections, payouts, held checkouts), fundraisers and merchant payouts.
  * Every statement is idempotent (IF NOT EXISTS), so it is safe on every start and on a database
  * that `drizzle-kit push` already updated. It only adds; it never drops or rewrites anything.
  */
@@ -71,6 +71,8 @@ export const MOBILE_MONEY_SCHEMA = [
    )`,
   `CREATE INDEX IF NOT EXISTS idx_fundraisers_status ON fundraisers (status, created_at)`,
   `CREATE INDEX IF NOT EXISTS idx_fundraisers_organiser ON fundraisers (organiser_id)`,
+  // The organiser's "Show in the public fundraiser list" switch. Existing fundraisers were already in the app's list, so they stay listed.
+  `ALTER TABLE fundraisers ADD COLUMN IF NOT EXISTS listed BOOLEAN NOT NULL DEFAULT TRUE`,
   `CREATE TABLE IF NOT EXISTS fundraiser_donations (
      id               TEXT PRIMARY KEY,
      fundraiser_id    TEXT NOT NULL,
@@ -109,6 +111,70 @@ export const MOBILE_MONEY_SCHEMA = [
      data_base64   TEXT NOT NULL,
      updated_at    TEXT NOT NULL
    )`,
+  // Merchant payouts (server/merchantPayouts.ts): a merchant pays a wallet or a phone from its balance.
+  `CREATE TABLE IF NOT EXISTS merchant_payouts (
+     id                TEXT PRIMARY KEY,
+     merchant_id       TEXT NOT NULL,
+     destination       TEXT NOT NULL,
+     recipient_user_id TEXT,
+     recipient_handle  TEXT,
+     wallet_link_id    TEXT,
+     network           TEXT,
+     phone             TEXT,
+     amount_minor      BIGINT NOT NULL,
+     fee_minor         BIGINT NOT NULL DEFAULT 0,
+     fee_bearer        TEXT NOT NULL,
+     debit_minor       BIGINT NOT NULL,
+     status            TEXT NOT NULL,
+     reference         TEXT,
+     description       TEXT,
+     metadata_json     TEXT,
+     idempotency_key   TEXT NOT NULL,
+     rail_movement_id  TEXT,
+     transaction_id    TEXT,
+     failure_reason    TEXT,
+     created_at        TEXT NOT NULL,
+     updated_at        TEXT NOT NULL,
+     completed_at      TEXT
+   )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_merchant_payout_key ON merchant_payouts (merchant_id, idempotency_key)`,
+  `CREATE INDEX IF NOT EXISTS idx_merchant_payout_reference ON merchant_payouts (merchant_id, reference)`,
+  `CREATE INDEX IF NOT EXISTS idx_merchant_payout_status ON merchant_payouts (merchant_id, status, created_at)`,
+  `ALTER TABLE merchant_payouts ENABLE ROW LEVEL SECURITY`,
+  `CREATE TABLE IF NOT EXISTS merchant_wallet_links (
+     id                TEXT PRIMARY KEY,
+     merchant_id       TEXT NOT NULL,
+     candidate_user_id TEXT,
+     user_id           TEXT,
+     reference         TEXT,
+     status            TEXT NOT NULL,
+     created_at        TEXT NOT NULL,
+     expires_at        TEXT NOT NULL,
+     decided_at        TEXT
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_wallet_link_candidate ON merchant_wallet_links (candidate_user_id, status)`,
+  `CREATE INDEX IF NOT EXISTS idx_wallet_link_merchant ON merchant_wallet_links (merchant_id, reference)`,
+  `ALTER TABLE merchant_wallet_links ENABLE ROW LEVEL SECURITY`,
+  // Paying inside a shop's page (server/embeddedCheckout.ts): one-time codes, stored as hashes.
+  `CREATE TABLE IF NOT EXISTS embedded_checkout_challenges (
+     id              TEXT PRIMARY KEY,
+     session_id      TEXT NOT NULL,
+     user_id         TEXT,
+     identifier_hash TEXT NOT NULL,
+     channel         TEXT NOT NULL,
+     code_hash       TEXT NOT NULL,
+     code_salt       TEXT NOT NULL,
+     attempts        INTEGER NOT NULL DEFAULT 0,
+     pay_attempts    INTEGER NOT NULL DEFAULT 0,
+     token_hash      TEXT,
+     created_at      TEXT NOT NULL,
+     expires_at      TEXT NOT NULL,
+     verified_at     TEXT,
+     used_at         TEXT
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_embed_challenge_session ON embedded_checkout_challenges (session_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_embed_challenge_identifier ON embedded_checkout_challenges (identifier_hash, created_at)`,
+  `ALTER TABLE embedded_checkout_challenges ENABLE ROW LEVEL SECURITY`,
   // Deleted accounts (server/accountDeletion.ts): who the kept payment records belonged to.
   `CREATE TABLE IF NOT EXISTS closed_accounts (
      user_id    TEXT PRIMARY KEY,
@@ -120,6 +186,86 @@ export const MOBILE_MONEY_SCHEMA = [
    )`,
   `CREATE INDEX IF NOT EXISTS idx_closed_accounts_handle ON closed_accounts (handle)`,
   `ALTER TABLE closed_accounts ENABLE ROW LEVEL SECURITY`,
+  // Osusu savings groups (server/osusu.ts). One live payment per person per round.
+  `CREATE TABLE IF NOT EXISTS osusu_groups (
+     id           TEXT PRIMARY KEY,
+     code         TEXT NOT NULL UNIQUE,
+     organiser_id TEXT NOT NULL REFERENCES users(id),
+     name         TEXT NOT NULL,
+     amount_minor BIGINT NOT NULL CHECK (amount_minor > 0),
+     every        TEXT NOT NULL,
+     size         INTEGER NOT NULL,
+     starts_on    TEXT NOT NULL,
+     keep_back    INTEGER NOT NULL DEFAULT 0,
+     status       TEXT NOT NULL,
+     round        INTEGER NOT NULL DEFAULT 0,
+     created_at   TEXT NOT NULL,
+     updated_at   TEXT NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS osusu_members (
+     group_id    TEXT NOT NULL REFERENCES osusu_groups(id),
+     user_id     TEXT NOT NULL REFERENCES users(id),
+     name        TEXT NOT NULL,
+     handle      TEXT NOT NULL,
+     turn        INTEGER,
+     joined_at   TEXT NOT NULL,
+     received_at TEXT,
+     kept_minor  BIGINT NOT NULL DEFAULT 0 CHECK (kept_minor >= 0),
+     PRIMARY KEY (group_id, user_id)
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_osusu_members_user ON osusu_members (user_id)`,
+  `CREATE TABLE IF NOT EXISTS osusu_payments (
+     id             TEXT PRIMARY KEY,
+     group_id       TEXT NOT NULL REFERENCES osusu_groups(id),
+     round          INTEGER NOT NULL,
+     user_id        TEXT NOT NULL REFERENCES users(id),
+     amount_minor   BIGINT NOT NULL CHECK (amount_minor > 0),
+     status         TEXT NOT NULL,
+     transaction_id TEXT NOT NULL,
+     created_at     TEXT NOT NULL
+   )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_osusu_payment_round ON osusu_payments (group_id, round, user_id) WHERE status <> 'returned'`,
+  `ALTER TABLE osusu_groups ENABLE ROW LEVEL SECURITY`,
+  `ALTER TABLE osusu_members ENABLE ROW LEVEL SECURITY`,
+  `ALTER TABLE osusu_payments ENABLE ROW LEVEL SECURITY`,
+  `CREATE TABLE IF NOT EXISTS bank_cards (
+     id           TEXT PRIMARY KEY,
+     user_id      TEXT NOT NULL REFERENCES users(id),
+     scheme       TEXT NOT NULL,
+     last4        TEXT NOT NULL CHECK (last4 ~ '^[0-9]{4}$'),
+     created_at   TEXT NOT NULL,
+     last_used_at TEXT NOT NULL
+   )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_bank_card ON bank_cards (user_id, scheme, last4)`,
+  `CREATE TABLE IF NOT EXISTS loan_lenders (
+     user_id  TEXT PRIMARY KEY REFERENCES users(id),
+     added_at TEXT NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS loans (
+     id              TEXT PRIMARY KEY,
+     borrower_id     TEXT NOT NULL REFERENCES users(id),
+     borrower_name   TEXT NOT NULL,
+     borrower_handle TEXT NOT NULL,
+     business        TEXT NOT NULL,
+     purpose         TEXT NOT NULL,
+     amount_minor    BIGINT NOT NULL CHECK (amount_minor > 0),
+     every           TEXT NOT NULL,
+     parts           INTEGER NOT NULL CHECK (parts > 0),
+     status          TEXT NOT NULL,
+     lender_id       TEXT REFERENCES users(id),
+     lender_name     TEXT,
+     starts_on       TEXT,
+     paid_minor      BIGINT NOT NULL DEFAULT 0 CHECK (paid_minor >= 0 AND paid_minor <= amount_minor),
+     reason          TEXT,
+     created_at      TEXT NOT NULL,
+     updated_at      TEXT NOT NULL
+   )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_loan_open ON loans (borrower_id) WHERE status IN ('waiting', 'running')`,
+  `CREATE INDEX IF NOT EXISTS idx_loans_status ON loans (status)`,
+  `CREATE INDEX IF NOT EXISTS idx_loans_lender ON loans (lender_id)`,
+  `ALTER TABLE bank_cards ENABLE ROW LEVEL SECURITY`,
+  `ALTER TABLE loan_lenders ENABLE ROW LEVEL SECURITY`,
+  `ALTER TABLE loans ENABLE ROW LEVEL SECURITY`,
   // The open app asks every few seconds whether anything changed (AnbarrDatabase.getWalletPulse).
   `CREATE INDEX IF NOT EXISTS idx_rail_movement_user ON rail_movements (user_id, updated_at)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_buyer ON orders (buyer_id, updated_at)`,

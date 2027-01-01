@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import { MonimeRail, monimeConfigFromEnv, verifyMonimeSignature, type MobileMoneyRail } from './server/monime.ts';
 import { accountPhone, bankAccountNumber, bankTarget, createMobileMoney, MobileMoneyError, publicMovement } from './server/mobileMoney.ts';
+import { createMerchantPayouts, PayoutError, publicPayout, type MerchantPayouts } from './server/merchantPayouts.ts';
+import { createWalletLinks, WalletLinkError } from './server/walletLinks.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,6 +11,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import {
   AnbarrDatabase,
   fromMinor,
+  isClosedAccount,
   toMinor,
   type StoredCheckoutSession,
   type StoredListing,
@@ -27,6 +30,7 @@ import {
 import { ACCOUNT_HELD_MESSAGE, accountIsHeld, createAdminRouter, isAdminAccount } from './server/admin.ts';
 import { payOutRefundHolds, refundHoldSummary } from './server/refundHold.ts';
 import { cashOutFee } from './src/lib/fees.ts';
+import { runQuickJobs } from './server/backgroundJobs.ts';
 import { REFUND_HOLD_DAYS } from './src/lib/refundHold.ts';
 import { createAgents, ownDesk } from './server/agents.ts';
 import { createBills } from './server/bills.ts';
@@ -36,9 +40,41 @@ import type { FeatureDeps } from './server/features.ts';
 import { createFundraiserRouter, fundraiserAdmin, fundraiserIdFrom } from './server/fundraisers.ts';
 import { createSafePay } from './server/safePay.ts';
 import { isOn, setSwitch, SWITCHES, type Switch } from './server/switches.ts';
+import { createBankCards } from './server/bankCards.ts';
+import { createLoans, loanAdmin } from './server/loans.ts';
+import { createOsusu } from './server/osusu.ts';
 import { loadIndexTemplate, renderFundraiserHtml } from './server/fundraiserShare.ts';
+import { createEmbeddedCheckout, embedAncestors, embedFrameHeaders, EmbedError } from './server/embeddedCheckout.ts';
 import { decideIdCheck, getIdCheck, readIdCheckDetails, saveIdCheck, toSubmissionSummary } from './server/idChecks.ts';
 import { createGuard, looksHostile, type Observed, type Queryable } from './server/guard.ts';
+import {
+  attachStagedMedia,
+  checkImageSize,
+  checkStagedSet,
+  decodeDataUrl,
+  issueChallenge,
+  KYC_MEDIA_KINDS,
+  listStagedMedia,
+  mediaKey,
+  photoCaptureEnabled,
+  purgeKycMedia,
+  readChallenge,
+  readJpeg,
+  SELFIE_KIND,
+  stageImage,
+  type KycMediaKind,
+} from './server/kycMedia.ts';
+import {
+  createDiditSession,
+  customerDeclineReason,
+  diditConfig,
+  evaluateDecision,
+  getProviderSession,
+  latestProviderSession,
+  recordProviderResult,
+  saveProviderSession,
+  verifyDiditSignature,
+} from './server/kycProvider.ts';
 import { deleteAccount, findDeletionBlockers } from './server/accountDeletion.ts';
 import { isAllowedPasskeyOrigin } from './server/passkeyOrigin.ts';
 import { anbarrIdProblem, ensureAccountNumber, findPayee } from './server/payees.ts';
@@ -106,8 +142,12 @@ const VALID_WEBHOOK_EVENTS: Set<WebhookEventType> = new Set([
   'payment.succeeded',
   'payment.refunded',
   'checkout.session.expired',
+  'payout.completed',
+  'payout.failed',
   'webhook.test',
 ]);
+/** Sent to a key's own webhook even if its endpoint was set up before these events existed. */
+const KEY_WEBHOOK_EVENTS: Set<WebhookEventType> = new Set(['payout.completed', 'payout.failed']);
 const WEBHOOK_RETRY_DELAYS_MS = [5_000, 30_000, 120_000] as const;
 
 export interface AppServerOptions {
@@ -119,6 +159,8 @@ export interface AppServerOptions {
   isProd?: boolean;
   attachVite?: boolean;
   disableWorker?: boolean;
+  /** For tests: the day an Osusu or a loan thinks it is (YYYY-MM-DD). */
+  osusuToday?: () => string;
 }
 
 function roundMoney(n: number): number {
@@ -375,6 +417,10 @@ export async function createServerApp(options: AppServerOptions = {}) {
   const app = express();
   // Trust loopback & private reverse-proxy hops (Cloud Run / Nginx) so req.ip uses the rightmost untrusted client IP and cannot be trivially spoofed
   app.set('trust proxy', ['loopback', 'linklocal', 'uniquelocal']);
+  // ID photos and the ID provider's results are larger than other requests; only these two paths
+  // take more than 100 KB. (A body read here is not read again by the parser below.)
+  app.use('/api/me/kyc/photos', express.json({ limit: '2mb' }));
+  app.use('/api/webhooks/kyc', express.json({ limit: '1mb' }));
   // Signed webhooks are verified over the exact bytes received, so keep them.
   app.use(express.json({
     limit: '100kb',
@@ -528,6 +574,12 @@ export async function createServerApp(options: AppServerOptions = {}) {
     keySuffix: perPhone,
     message: 'Too many tries with the PIN. Wait a few minutes and try again.',
   });
+  const kycPhotoLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 40,
+    bucket: 'kyc:photos',
+    message: 'Too many photos sent. Wait a few minutes and try again.',
+  });
   const scaLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 30,
@@ -560,6 +612,40 @@ export async function createServerApp(options: AppServerOptions = {}) {
     max: 10,
     bucket: 'auth:otp-verify',
     message: 'Too many tries with the code. Please wait 15 minutes and try again.',
+  });
+  // Embedded checkout (server/embeddedCheckout.ts). These are per server instance; the hard caps
+  // on codes per checkout and per phone or email live in the database.
+  const embedIdentifyLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    bucket: 'embed:identify',
+    message: 'Too many code requests from this device. Wait a few minutes and try again.',
+  });
+  const embedVerifyLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 20,
+    bucket: 'embed:verify',
+    message: 'Too many tries from this device. Wait a few minutes and try again.',
+  });
+  const embedPayLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 20,
+    bucket: 'embed:pay',
+    message: 'Too many tries from this device. Wait a few minutes and try again.',
+  });
+  // Starting a top-up makes a mobile-money code, so it gets its own, tighter limit. Checking on one
+  // (every few seconds while the buyer dials) goes through embedTopUpStatusLimiter.
+  const embedTopUpLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 8,
+    bucket: 'embed:top-up',
+    message: 'Too many top-up requests from this device. Wait a few minutes and try again.',
+  });
+  const embedTopUpStatusLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 400,
+    bucket: 'embed:top-up-status',
+    message: 'Too many checks from this device. Wait a few minutes and try again.',
   });
   const publicLookupLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
@@ -832,13 +918,12 @@ export async function createServerApp(options: AppServerOptions = {}) {
   /** What this person can use now. The app shows everything else as not open yet. */
   async function openFor(user: StoredUser) {
     const settings = await readSettings();
-    const pages = mobileMoney.hasPages(user);
     return {
       cards: cardsOn,
       airtime: isOn(settings, 'airtime'),
       electricity: isOn(settings, 'electricity'),
-      fromCard: pages && isOn(settings, 'fromCard'),
-      fromBank: pages && isOn(settings, 'fromBank'),
+      fromCard: bankCards.usable(user),
+      fromBank: mobileMoney.hasBankPage(user) && isOn(settings, 'fromBank'),
     };
   }
 
@@ -1233,13 +1318,17 @@ export async function createServerApp(options: AppServerOptions = {}) {
     });
 
     const allEndpoints = await db.getWebhooksForUser(ownerId);
+    const activeKeys = specificEndpointId ? [] : await db.getActiveKeysForUser(ownerId);
+    const keyUrls = new Set(activeKeys.map((k) => k.webhookUrl).filter(Boolean));
     const endpoints = allEndpoints.filter(
-      (ep) => ep.active && (!specificEndpointId ? ep.events.includes(eventType) : ep.id === specificEndpointId),
+      (ep) => ep.active && (specificEndpointId
+        ? ep.id === specificEndpointId
+        : ep.events.includes(eventType) || (KEY_WEBHOOK_EVENTS.has(eventType) && keyUrls.has(ep.url))),
     );
 
     const extraUrls = new Set<string>();
     if (!specificEndpointId) {
-      for (const k of await db.getActiveKeysForUser(ownerId)) {
+      for (const k of activeKeys) {
         if (k.webhookUrl && !endpoints.some((ep) => ep.url === k.webhookUrl)) {
           extraUrls.add(k.webhookUrl);
         }
@@ -1725,6 +1814,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       channel: contact.channel,
       contact: contact.normalized,
       destinationMasked: contact.masked,
+      ...(dispatch.sentVia ? { sentVia: dispatch.sentVia } : {}),
       ...(dispatch.sandboxCode && !IS_PROD ? { sandboxCode: dispatch.sandboxCode } : {}),
     });
   }));
@@ -2211,21 +2301,25 @@ export async function createServerApp(options: AppServerOptions = {}) {
       code,
       userName: user.name,
       isProd: IS_PROD,
+      // The account is already known here, so a WhatsApp failure can fall back to its email.
+      fallbackEmail: channel === 'phone' ? user.email || undefined : undefined,
     });
     if (dispatch.ok === false) {
       res.status(503).json({ error: dispatch.error });
       return;
     }
 
-    const destinationMasked =
-      channel === 'email'
-        ? rawTarget.replace(/(^.).+(@.+)$/, '$1***$2')
-        : rawTarget.replace(/.(?=.{4})/g, '*');
+    const usedEmail = channel === 'email' || dispatch.sentVia === 'email';
+    const destinationMasked = usedEmail
+      ? user.email.replace(/(^.).+(@.+)$/, '$1***$2')
+      : rawTarget.replace(/.(?=.{4})/g, '*');
+    const via = dispatch.sentVia ?? channel;
 
-    await recordSecurityEvent(user.id, 'pin_changed', 'system', 'success', `PIN reset OTP dispatched via ${channel}`);
+    await recordSecurityEvent(user.id, 'pin_changed', 'system', 'success', `PIN reset OTP dispatched via ${via}`);
     res.json({
       ok: true,
       destinationMasked,
+      ...(dispatch.sentVia ? { sentVia: dispatch.sentVia } : {}),
       ...(dispatch.sandboxCode && !IS_PROD ? { sandboxCode: dispatch.sandboxCode } : {}),
     });
   }));
@@ -2647,9 +2741,10 @@ export async function createServerApp(options: AppServerOptions = {}) {
    */
   app.get('/api/me/pulse', requireAuth, asyncHandler(async (_req, res) => {
     const user = res.locals.user as StoredUser;
-    let [pulse, approvals] = await Promise.all([
+    let [pulse, approvals, links] = await Promise.all([
       db.getWalletPulse(user.id),
       db.listApprovalRequests(user.id, new Date().toISOString()),
+      walletLinks.listRequests(user),
     ]);
     if (pulse && pulse.waitingTopUps > 0) {
       const settled = await Promise.race([
@@ -2664,7 +2759,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
     res.setHeader('Cache-Control', 'no-store');
     const { version, balance, waitingTopUps } = pulse;
-    res.json({ version, balance, waitingTopUps, approvals: approvals.map(toShopApproval) });
+    res.json({ version, balance, waitingTopUps, approvals: approvals.map(toShopApproval), links });
   }));
 
   /** What still has to be finished before this account can be deleted. */
@@ -2754,19 +2849,26 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.status(409).json({ error: 'Your ID is already approved. To change it, contact Anbarr Pay support.' });
       return;
     }
+    const details = readIdCheckDetails(req.body, sanitizeText, {
+      name: user.name,
+      phone: validation.phone,
+      idReference: validation.idReference,
+    });
+    const setup = kycSetup();
+    if (setup.photoCapture) {
+      // In-app photos: the ID and the prompted selfie must all be here before the check is sent.
+      const ready = checkStagedSet(await listStagedMedia(monitorStore, user.id), details.documentType);
+      if (ready.ok === false) {
+        res.status(400).json({ error: ready.error });
+        return;
+      }
+    }
+    const submittedAt = Date.now();
     user.phone = validation.phone;
     user.idReference = validation.idReference;
     await db.updateUserSecurityState(user);
-    await saveIdCheck(
-      monitorStore,
-      user.id,
-      readIdCheckDetails(req.body, sanitizeText, {
-        name: user.name,
-        phone: validation.phone,
-        idReference: validation.idReference,
-      }),
-      Date.now(),
-    );
+    await saveIdCheck(monitorStore, user.id, details, submittedAt);
+    if (setup.photoCapture) await attachStagedMedia(monitorStore, user.id, submittedAt);
     await recordSecurityEvent(
       user.id,
       'kyc_submitted',
@@ -2774,8 +2876,197 @@ export async function createServerApp(options: AppServerOptions = {}) {
       'success',
       `ID sent for a check (${validation.idReference.slice(0, 4)}••••)`,
     );
+    let verificationUrl: string | undefined;
+    if (setup.provider) {
+      // A failure here leaves the details waiting; the app offers "Continue the ID check" to retry.
+      verificationUrl = await startProviderCheck(req, user.id, submittedAt).catch((err) => {
+        console.error('[kyc] provider check could not start:', err instanceof Error ? err.message : err);
+        return undefined;
+      });
+    }
     const snapshot = await buildSnapshot(user);
-    res.json({ snapshot, kycSubmission: snapshot.kycSubmission });
+    res.json({ snapshot, kycSubmission: snapshot.kycSubmission, ...(verificationUrl ? { verificationUrl } : {}) });
+  }));
+
+  // ---------------- ID photos, selfie prompts and the ID provider ----------------
+  // All of this is off by default: KYC_PROVIDER=didit (with its keys) or KYC_PHOTO_CAPTURE=on
+  // (with KYC_MEDIA_KEY). A provider, when set, does the photos itself, so in-app capture stays off.
+
+  function kycSetup() {
+    const provider = monitorStore ? diditConfig() : null;
+    return {
+      provider,
+      photoCapture: !provider && !!monitorStore && photoCaptureEnabled(),
+    };
+  }
+
+  async function startProviderCheck(req: Request, userId: string, submittedAt: number): Promise<string> {
+    const config = diditConfig();
+    if (!config || !monitorStore) throw new Error('No ID provider is set up');
+    const session = await createDiditSession(config, userId, `${siteOrigin(req)}/?kyc=done`);
+    await saveProviderSession(monitorStore, { sessionId: session.sessionId, userId, submittedAt }, Date.now());
+    return session.url;
+  }
+
+  app.get('/api/me/kyc/setup', requireAuth, asyncHandler(async (_req, res) => {
+    const user = res.locals.user as StoredUser;
+    const setup = kycSetup();
+    let staged: KycMediaKind[] = [];
+    let providerCheckOpen = false;
+    if (monitorStore && setup.photoCapture) {
+      staged = (await listStagedMedia(monitorStore, user.id)).map((m) => m.kind);
+    }
+    if (monitorStore && setup.provider && user.kycTier !== 'verified') {
+      const check = await getIdCheck(monitorStore, user.id);
+      if (check?.status === 'pending') {
+        const session = await latestProviderSession(monitorStore, user.id, check.submittedAt);
+        providerCheckOpen = !session || !['Approved', 'Declined', 'In Review'].includes(session.status);
+      }
+    }
+    res.json({ photoCapture: setup.photoCapture, provider: setup.provider ? 'didit' : null, staged, providerCheckOpen });
+  }));
+
+  app.post('/api/me/kyc/challenge', requireAuth, kycPhotoLimiter, asyncHandler(async (_req, res) => {
+    const user = res.locals.user as StoredUser;
+    const key = mediaKey();
+    if (!kycSetup().photoCapture || !key) {
+      res.status(404).json({ error: 'Not found.' });
+      return;
+    }
+    res.json(issueChallenge(key, user.id, Date.now()));
+  }));
+
+  app.post('/api/me/kyc/photos', requireAuth, kycPhotoLimiter, asyncHandler(async (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const key = mediaKey();
+    if (!monitorStore || !kycSetup().photoCapture || !key) {
+      res.status(404).json({ error: 'Not found.' });
+      return;
+    }
+    if (user.kycTier === 'verified') {
+      res.status(409).json({ error: 'Your ID is already approved.' });
+      return;
+    }
+    const kind = String(req.body?.kind ?? '') as KycMediaKind;
+    if (!KYC_MEDIA_KINDS.includes(kind)) {
+      res.status(400).json({ error: 'Unknown photo.' });
+      return;
+    }
+    let challenge: string | null = null;
+    if (kind.startsWith('selfie')) {
+      // A selfie frame counts only inside a challenge the server issued, for a step it asked for.
+      const now = Date.now();
+      const read = readChallenge(key, req.body?.challengeToken, user.id, now);
+      if (!read || !read.steps.some((step) => SELFIE_KIND[step] === kind)) {
+        res.status(400).json({ error: 'The selfie took too long. Please start it again.' });
+        return;
+      }
+      challenge = `${read.steps.join(',')}|${read.issuedAt}`;
+    }
+    const raw = decodeDataUrl(req.body?.image);
+    if (!raw) {
+      res.status(400).json({ error: 'Send the photo as a JPEG image.' });
+      return;
+    }
+    const jpeg = readJpeg(raw);
+    if (jpeg.ok === false) {
+      res.status(400).json({ error: jpeg.error });
+      return;
+    }
+    const sizeProblem = checkImageSize(kind, jpeg.width, jpeg.height);
+    if (sizeProblem) {
+      res.status(400).json({ error: sizeProblem });
+      return;
+    }
+    await stageImage(monitorStore, key, { userId: user.id, kind, jpeg: jpeg.jpeg, width: jpeg.width, height: jpeg.height, challenge }, Date.now());
+    res.json({ staged: (await listStagedMedia(monitorStore, user.id)).map((m) => m.kind) });
+  }));
+
+  app.post('/api/me/kyc/provider-session', requireAuth, asyncHandler(async (req, res) => {
+    const user = res.locals.user as StoredUser;
+    if (!monitorStore || !kycSetup().provider) {
+      res.status(404).json({ error: 'Not found.' });
+      return;
+    }
+    const check = await getIdCheck(monitorStore, user.id);
+    if (user.kycTier === 'verified' || check?.status !== 'pending') {
+      res.status(409).json({ error: 'There is no ID check waiting to be finished.' });
+      return;
+    }
+    try {
+      res.json({ verificationUrl: await startProviderCheck(req, user.id, check.submittedAt) });
+    } catch (err) {
+      console.error('[kyc] provider check could not start:', err instanceof Error ? err.message : err);
+      res.status(503).json({ error: 'The ID check could not start. Please try again in a few minutes.' });
+    }
+  }));
+
+  // Didit results. Signed with HMAC-SHA256 over the sorted JSON body; each event applied once.
+  app.post('/api/webhooks/kyc/didit', asyncHandler(async (req, res) => {
+    const config = diditConfig();
+    if (!config || !monitorStore) {
+      res.status(404).json({ error: 'Not found.' });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const signed = verifyDiditSignature(
+      config.webhookSecret,
+      body,
+      { signature: req.get('x-signature-v2'), timestamp: req.get('x-timestamp') },
+      Math.floor(Date.now() / 1000),
+    );
+    if (!signed) {
+      res.status(401).json({ error: 'invalid_signature' });
+      return;
+    }
+    const sessionId = String(body.session_id ?? '');
+    const status = String(body.status ?? '');
+    const eventId = String(body.event_id ?? '');
+    const session = sessionId ? await getProviderSession(monitorStore, sessionId) : null;
+    // Sessions from another copy of the app (or already handled events) are acknowledged and ignored.
+    if (!session || (eventId && session.lastEventId === eventId)) {
+      res.json({ ok: true });
+      return;
+    }
+    if (body.vendor_data !== undefined && String(body.vendor_data) !== session.userId) {
+      console.error('[kyc] Didit session account does not match', sessionId);
+      res.json({ ok: true });
+      return;
+    }
+    const check = await getIdCheck(monitorStore, session.userId);
+    const current = !!check && check.status === 'pending' && check.submittedAt === session.submittedAt;
+    const { verdict, summary } = current
+      ? evaluateDecision(status, body.decision, {
+          idReference: check!.idReference,
+          fullLegalName: check!.fullLegalName,
+          dateOfBirth: check!.dateOfBirth,
+        })
+      : { verdict: null, summary: null };
+    const at = Date.now();
+    await recordProviderResult(monitorStore, sessionId, { status, verdict, summary, eventId }, at);
+    if (!current || !config.autoDecide || !summary) {
+      res.json({ ok: true });
+      return;
+    }
+    const closeIdAlert = (resolution: 'confirmed' | 'harmless') =>
+      monitorStore!.query(
+        `UPDATE guard_alerts SET status = 'closed', resolution = $1, closed_at = $2, closed_by = 'didit'
+          WHERE rule = 'id_waiting' AND subject = $3 AND status <> 'closed'`,
+        [resolution, at, session.userId],
+      );
+    if (verdict === 'approve' && (await decideIdCheck(monitorStore, session.userId, 'verified', 'didit', null, at))) {
+      const target = await db.getUserById(session.userId);
+      if (target) {
+        target.kycTier = 'verified';
+        await db.updateUserSecurityState(target);
+        await recordSecurityEvent(target.id, 'kyc_verified', 'system', 'success', 'ID and selfie checked; higher limits on');
+      }
+      await closeIdAlert('harmless');
+    } else if (verdict === 'decline' && (await decideIdCheck(monitorStore, session.userId, 'rejected', 'didit', customerDeclineReason(summary), at))) {
+      await recordSecurityEvent(session.userId, 'kyc_declined', 'system', 'failure', 'ID check declined');
+      await closeIdAlert('confirmed');
+    }
+    res.json({ ok: true });
   }));
 
   app.get('/api/transactions', requireAuth, asyncHandler(async (req, res) => {
@@ -2834,7 +3125,70 @@ export async function createServerApp(options: AppServerOptions = {}) {
     checkBalanceCap,
     dispatchMerchantWebhookEvent: (merchantId, eventType, payload, sessionId) =>
       dispatchMerchantWebhookEvent(merchantId, eventType, payload, sessionId),
+    onWithdrawalSettled: (m) => merchantPayouts.onWithdrawalSettled(m),
+    checkCard: (m) => bankCards.check(m),
   });
+
+  /** Every account on this phone number, in each spelling it may be stored in (at most a few). */
+  const findAccountsByPhone = async (raw: unknown): Promise<StoredUser[]> => {
+    const e164 = accountPhone(raw);
+    if (!e164) return [];
+    const spellings = e164.startsWith('+232') ? [e164, '0' + e164.slice(4), e164.slice(4)] : [e164];
+    const found = new Map<string, StoredUser>();
+    for (const spelling of spellings) {
+      for (const u of await db.getUsersByPhone(spelling)) found.set(u.id, u);
+    }
+    return Array.from(found.values());
+  };
+
+  // Wallet links (/api/v1/wallet-links): the account holder confirms in the app which account a
+  // merchant may pay, so payouts never go to whoever happens to have a phone number first.
+  const walletLinks = createWalletLinks({
+    db,
+    newId,
+    findAccountsByPhone,
+    isPhone: (raw) => /^[+\d][\d\s().-]{6,}$/.test(raw),
+  });
+
+  // Merchant payouts (/api/v1/payouts): a merchant such as ABU pays its sellers from its balance.
+  const merchantPayouts: MerchantPayouts = createMerchantPayouts({
+    db,
+    mobileMoney,
+    newId,
+    cashOutFee: (amount) => computeTransferFee('orange', amount),
+    checkOutflowLimits,
+    checkBalanceCap,
+    walletLinks,
+    isHeld: async (userId) => {
+      try {
+        await assertNotHeld(userId);
+        return false;
+      } catch (err) {
+        if (err instanceof AccountHeldError) return true;
+        throw err;
+      }
+    },
+    isPayoutMerchant: async (userId) =>
+      monitorStore
+        ? (await monitorStore.query(`SELECT user_id FROM payout_merchants WHERE user_id = $1`, [userId])).rows.length > 0
+        : false,
+    recordSecurityEvent,
+    dispatchMerchantWebhookEvent: (merchantId, eventType, payload) =>
+      dispatchMerchantWebhookEvent(merchantId, eventType, payload),
+  });
+
+  function sendPayoutError(res: Response, err: unknown) {
+    if (err instanceof PayoutError) {
+      res.status(err.status).json({ error: err.message, payout: err.payout ? publicPayout(err.payout) : undefined });
+      return;
+    }
+    if (err instanceof MobileMoneyError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    console.error('[payouts]', err);
+    res.status(503).json({ error: 'Payouts are temporarily unavailable. Retry with the same Idempotency-Key.' });
+  }
 
   function sendMobileMoneyError(res: Response, err: unknown) {
     if (err instanceof MobileMoneyError) {
@@ -2899,8 +3253,6 @@ export async function createServerApp(options: AppServerOptions = {}) {
           Number(amount.value ?? -1),
           String(amount.currency ?? ''),
         );
-      } else if (name === 'checkout_session.completed' || name === 'checkout_session.cancelled' || name === 'checkout_session.expired') {
-        resolution = await mobileMoney.checkPage(objectId);
       } else if (name === 'payout.completed' || name === 'payout.failed') {
         const ours = await mobileMoney.settlePayout(
           objectId,
@@ -2910,6 +3262,10 @@ export async function createServerApp(options: AppServerOptions = {}) {
             : undefined,
         );
         resolution = ours ? name.split('.')[1] : 'unknown_reference';
+      } else if (name.startsWith('checkout_session.')) {
+        // A page of Monime's own: paid with a card, or from a bank account.
+        resolution = await bankCards.onWebhook(objectId);
+        if (resolution === 'unknown_reference') resolution = await mobileMoney.checkPage(objectId);
       }
       // The event can overtake our own save of the reference. Ask for a retry while it is fresh;
       // after that it belongs to something else in the Space (a payment made outside Anbarr Pay).
@@ -2939,25 +3295,38 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
     next();
   };
-  app.all('/api/internal/rail-sweep', requireCronSecret, asyncHandler(async (_req, res) => {
-    const settled = await mobileMoney.checkWaitingPayouts();
-    const received = await mobileMoney.checkWaitingCollections();
-    const resent = await mobileMoney.sweepUnsentPayouts();
-    const refundHolds = await payOutRefundHolds(db, {
-      newId,
-      isHeld: async (userId) => (monitorStore ? accountIsHeld(monitorStore, userId) : false),
-    }).catch((err) => {
-      console.error('[refund-hold] payouts could not run:', err);
-      return null;
+  // The money jobs that should not wait a day (payout checks and resends, refund-hold payouts,
+  // webhook retries). One run at a time across all instances; see server/backgroundJobs.ts.
+  const quickJobs = (withGuard: boolean) =>
+    runQuickJobs({
+      lockStore: monitorStore,
+      checkWaitingPayouts: () => mobileMoney.checkWaitingPayouts(),
+      checkWaitingTopUps: () => mobileMoney.checkWaitingCollections(),
+      sweepUnsentPayouts: () => mobileMoney.sweepUnsentPayouts(),
+      payOutRefundHolds: () =>
+        payOutRefundHolds(db, {
+          newId,
+          isHeld: async (userId) => (monitorStore ? accountIsHeld(monitorStore, userId) : false),
+        }),
+      settleOsusu: () => osusu.settleDue(),
+      settleLoans: () => loans.settleDue(),
+      settleCards: () => bankCards.settleWaiting(),
+      claimDueWebhookDeliveries: (limit) => db.claimDueWebhookDeliveries(limit),
+      deliverWebhook: (d) => executeWebhookDeliveryAttempt(d),
+      guardSweepIfDue: withGuard && guard ? () => guard.sweepIfDue() : undefined,
     });
-    const webhooks = await db.claimDueWebhookDeliveries(50);
-    await Promise.all(
-      webhooks.map((d) =>
-        executeWebhookDeliveryAttempt(d).catch((err) => console.error('Webhook retry delivery error:', err)),
-      ),
-    );
+  // Every few minutes from a scheduler (docs/BACKGROUND_JOBS.md), with Authorization: Bearer $CRON_SECRET.
+  app.all('/api/internal/frequent-sweep', requireCronSecret, asyncHandler(async (_req, res) => {
+    res.json(await quickJobs(true));
+  }));
+  // Once a day from Vercel Cron: the same jobs, plus the full money check and removing old ID photos.
+  app.all('/api/internal/rail-sweep', requireCronSecret, asyncHandler(async (_req, res) => {
+    const quick = await quickJobs(false);
     await guard?.sweep().catch((err) => console.error('[guard] daily check failed:', err));
-    res.json({ resent, settled, received, refundHolds, webhooks: webhooks.length });
+    if (monitorStore) {
+      await purgeKycMedia(monitorStore, Date.now()).catch((err) => console.error('[kyc] old ID photos could not be removed:', err));
+    }
+    res.json(quick);
   }));
   // Operator check of the Monime connection. Never returns the token, Space id or secret.
   app.get('/api/internal/rail-status', requireCronSecret, asyncHandler(async (_req, res) => {
@@ -2989,8 +3358,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
   });
 
   app.post('/api/wallet/deposit', walletSensitiveLimiter, requireAuth, idemp('wallet:deposit'), asyncHandler(async (req, res) => {
-    const way = req.body?.channel === 'card' || req.body?.channel === 'bank' ? (req.body.channel as 'card' | 'bank') : null;
-    // Real top-up when the rail is connected: from Orange Money / Afrimoney, or on Monime's own page from a card or bank account.
+    // Real top-up when the rail is connected: from Orange Money / Afrimoney, or on Monime's own page from a bank account.
     if (mobileMoney.available()) {
       const user = res.locals.user as StoredUser;
       const amount = parsePositiveAmount(req.body?.amount, 5_000_000);
@@ -3000,15 +3368,12 @@ export async function createServerApp(options: AppServerOptions = {}) {
       }
       try {
         const key = mobileMoney.idempotencyKeyFrom(req.headers['idempotency-key'] ?? `${user.id}:${Date.now()}`);
-        if (way) {
-          const open = await openFor(user);
-          if (!(way === 'card' ? open.fromCard : open.fromBank)) {
-            throw new MobileMoneyError(`Adding money from a bank ${way === 'card' ? 'card' : 'account'} is not open yet.`, 403);
-          }
+        if (req.body?.channel === 'bank') {
+          if (!(await openFor(user)).fromBank) throw new MobileMoneyError('Adding money from a bank account is not open yet.', 403);
           const origin = siteOrigin(req);
           const inApp = req.body?.inApp === true ? '&app=1' : '';
-          const movement = await mobileMoney.startPageDeposit(user, {
-            way, amount, idempotencyKey: key, backUrl: (id) => `${origin}/api/wallet/paid?id=${id}${inApp}`,
+          const movement = await mobileMoney.startBankDeposit(user, {
+            amount, idempotencyKey: key, backUrl: (id) => `${origin}/api/wallet/paid?id=${id}${inApp}`,
           });
           if (movement.status === 'failed') res.status(502).json({ error: movement.failureReason, movement: publicMovement(movement) });
           else res.status(202).json({ movement: publicMovement(movement) });
@@ -3486,6 +3851,54 @@ export async function createServerApp(options: AppServerOptions = {}) {
     sendMobileMoneyError,
   }));
 
+  // ==================== OSUSU ====================
+  const osusu = createOsusu({
+    db,
+    requireAuth,
+    idemp,
+    walletSensitiveLimiter,
+    consumeAndVerifySca,
+    checkOutflowLimits,
+    checkBalanceCap,
+    buildSnapshot,
+    newId,
+    isHeld: async (userId) => (monitorStore ? accountIsHeld(monitorStore, userId) : false),
+    today: options.osusuToday,
+  });
+  app.use('/api/osusu', osusu.router);
+
+  // ==================== MICROFINANCE ====================
+  const loans = createLoans({
+    db,
+    requireAuth,
+    idemp,
+    walletSensitiveLimiter,
+    consumeAndVerifySca,
+    checkOutflowLimits,
+    checkBalanceCap,
+    buildSnapshot,
+    newId,
+    isHeld: async (userId) => (monitorStore ? accountIsHeld(monitorStore, userId) : false),
+    today: options.osusuToday,
+  });
+  app.use('/api/loans', loans.router);
+
+  // ==================== BANK CARDS PEOPLE ALREADY HAVE ====================
+  const bankCards = createBankCards({
+    db,
+    rail: mobileMoneyRail,
+    mobileMoney,
+    mayUse: mayUseMobileMoney,
+    requireAuth,
+    walletSensitiveLimiter,
+    checkBalanceCap,
+    buildSnapshot,
+    recordSecurityEvent,
+    origin: siteOrigin,
+    newId,
+  });
+  app.use('/api/bank-cards', bankCards.router);
+
   const safePay = createSafePay(features);
   app.use('/api/orders', safePay.router);
 
@@ -3761,28 +4174,40 @@ export async function createServerApp(options: AppServerOptions = {}) {
   }));
 
   // ==================== MERCHANT GATEWAY KEYS, WEBHOOKS & WORKBENCH ====================
-  function parseAllowedOriginsInput(raw: unknown): string[] {
+  /**
+   * A key's allowed sites, as origins (https://shop.sl, no path), "*" for any site, or http://localhost
+   * for testing. What is not one of these comes back in `invalid`.
+   */
+  function splitAllowedOrigins(raw: unknown): { valid: string[]; invalid: string[] } {
     const rawList: unknown[] = Array.isArray(raw)
       ? raw
       : typeof raw === 'string'
         ? raw.split(/[\s,]+/)
         : [];
-    return rawList
-      .map((o) => sanitizeText(o, 160))
-      .filter((o) => {
-        if (o === '*') return true;
+    const valid: string[] = [];
+    const invalid: string[] = [];
+    for (const item of rawList) {
+      const o = sanitizeText(item, 160);
+      if (!o) continue;
+      let origin: string | null = null;
+      if (o === '*') origin = '*';
+      else {
         try {
           const parsed = new URL(o);
-          return (
-            parsed.protocol === 'https:' ||
-            parsed.hostname === 'localhost' ||
-            parsed.hostname === '127.0.0.1'
-          );
+          const local = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+          if (parsed.protocol === 'https:' || (local && parsed.protocol === 'http:')) origin = parsed.origin;
         } catch {
-          return false;
+          origin = null;
         }
-      })
-      .slice(0, 10);
+      }
+      if (!origin) invalid.push(o);
+      else if (!valid.includes(origin)) valid.push(origin);
+    }
+    return { valid: valid.slice(0, 10), invalid };
+  }
+
+  function parseAllowedOriginsInput(raw: unknown): string[] {
+    return splitAllowedOrigins(raw).valid;
   }
 
   app.get('/api/gateway/keys', requireAuth, asyncHandler(async (_req, res) => {
@@ -3848,6 +4273,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
           events: [
             'checkout.session.created', 'payment.succeeded', 'payment.failed', 'payment.refunded',
             'payment.released', 'refund.payout.completed', 'refund.payout.failed', 'checkout.session.expired',
+            'payout.completed', 'payout.failed',
           ],
           active: true,
           createdAt,
@@ -3882,7 +4308,11 @@ export async function createServerApp(options: AppServerOptions = {}) {
       if (cleanLabel.length >= 2) key.label = cleanLabel;
     }
     if (req.body?.allowedOrigins !== undefined) {
-      const parsed = parseAllowedOriginsInput(req.body.allowedOrigins);
+      const { valid: parsed, invalid } = splitAllowedOrigins(req.body.allowedOrigins);
+      if (invalid.length > 0) {
+        res.status(400).json({ error: `Not a site address: ${invalid.slice(0, 3).join(', ')}. Use addresses like https://shop.sl.` });
+        return;
+      }
       if (parsed.length === 0) {
         res.status(400).json({ error: 'Provide at least one valid HTTPS origin (or * for sandbox testing).' });
         return;
@@ -4178,6 +4608,23 @@ export async function createServerApp(options: AppServerOptions = {}) {
         : 15;
     // DealGuard: hold the whole payment until the merchant releases it.
     const escrow = req.body?.escrow === true;
+    // The shop's own page that will show the checkout in a frame (embedded checkout). It must be
+    // listed exactly on this key's allowed origins; "*" on the key is not enough.
+    const rawEmbedOrigin = sanitizeText(req.body?.embedOrigin, 200);
+    let embedOrigin: string | undefined;
+    if (rawEmbedOrigin) {
+      try {
+        embedOrigin = new URL(rawEmbedOrigin).origin;
+      } catch {
+        embedOrigin = undefined;
+      }
+      if (!embedOrigin || embedAncestors({ parentOrigin: embedOrigin, allowedOrigins: key.allowedOrigins }).length === 0) {
+        res.status(400).json({
+          error: 'embedOrigin must be an https origin listed exactly in this API key\'s allowed origins.',
+        });
+        return;
+      }
+    }
 
     if (amount === null) {
       res.status(400).json({ error: 'Enter a valid positive amount (SLE).' });
@@ -4198,6 +4645,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       metadata,
       returnUrl,
       cancelUrl,
+      parentOrigin: embedOrigin,
       expiresInMinutes,
       escrow,
     });
@@ -4205,8 +4653,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const host = (req.get('x-forwarded-host') || req.get('host') || 'localhost:3000').split(',')[0].trim();
     const proto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
     const checkoutUrl = `${proto}://${host}/?mode=gateway&session=${encodeURIComponent(sessionRecord.id)}`;
+    const embedUrl = embedOrigin ? `${proto}://${host}/embed/checkout/${encodeURIComponent(sessionRecord.id)}` : undefined;
 
-    const responseBody = { session: toPublicSession(sessionRecord), checkoutUrl };
+    const responseBody = { session: toPublicSession(sessionRecord), checkoutUrl, ...(embedUrl ? { embedUrl } : {}) };
     res.status(201).json(responseBody);
   }));
 
@@ -4373,6 +4822,98 @@ export async function createServerApp(options: AppServerOptions = {}) {
     });
   }));
 
+  // Pays an Anbarr Pay wallet or an Orange Money / Afrimoney number from the merchant's balance.
+  app.post('/api/v1/payouts', requireSecretApiKey, asyncHandler(async (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    try {
+      const key = mobileMoney.idempotencyKeyFrom(req.headers['idempotency-key']);
+      const { payout, created } = await merchantPayouts.createPayout(merchant, req.body, key);
+      res.status(created ? 201 : 200).json({ payout: publicPayout(payout) });
+    } catch (err) {
+      sendPayoutError(res, err);
+    }
+  }));
+
+  // What a payout would cost, so the merchant can show the fee before asking.
+  app.get('/api/v1/payouts/quote', requireSecretApiKey, asyncHandler(async (req, res) => {
+    try {
+      res.json({ quote: merchantPayouts.quote({
+        amount: req.query.amount,
+        destination: req.query.destination,
+        feeBearer: req.query.feeBearer,
+      }) });
+    } catch (err) {
+      sendPayoutError(res, err);
+    }
+  }));
+
+  app.get('/api/v1/payouts', requireSecretApiKey, asyncHandler(async (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    const payouts = await merchantPayouts.listPayouts(merchant, {
+      reference: sanitizeText(req.query.reference, 64) || undefined,
+      status: sanitizeText(req.query.status, 20) || undefined,
+      limit: Number(req.query.limit) || 25,
+      offset: Number(req.query.offset) || 0,
+    });
+    res.json({ payouts: payouts.map(publicPayout) });
+  }));
+
+  app.get('/api/v1/payouts/:payoutId', requireSecretApiKey, asyncHandler(async (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    const payout = await merchantPayouts.getPayout(merchant, sanitizeText(req.params.payoutId, 48).toUpperCase());
+    if (!payout) {
+      res.status(404).json({ error: 'Payout not found.' });
+      return;
+    }
+    res.json({ payout: publicPayout(payout) });
+  }));
+
+  // ---------------- wallet links ----------------
+
+  function sendWalletLinkError(res: Response, err: unknown) {
+    if (err instanceof WalletLinkError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    throw err;
+  }
+
+  // Asks the account with this phone, email or @handle to approve, in their app, that this merchant
+  // may pay it. The answer is the same whether or not an account matched. Only merchants enabled
+  // for payouts may ask, so nobody else can send requests to people's apps.
+  app.post('/api/v1/wallet-links', requireSecretApiKey, asyncHandler(async (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    if (!(await merchantPayouts.isAllowed(merchant))) {
+      res.status(403).json({ error: 'Payouts are not enabled for this merchant account. Contact Anbarr Pay to turn them on.' });
+      return;
+    }
+    try {
+      res.status(201).json({ walletLink: await walletLinks.requestLink(merchant, req.body) });
+    } catch (err) {
+      sendWalletLinkError(res, err);
+    }
+  }));
+
+  app.get('/api/v1/wallet-links/:linkId', requireSecretApiKey, asyncHandler(async (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    const link = await walletLinks.getLink(merchant, sanitizeText(req.params.linkId, 48).toUpperCase());
+    if (!link) {
+      res.status(404).json({ error: 'Wallet link not found.' });
+      return;
+    }
+    res.json({ walletLink: link });
+  }));
+
+  app.delete('/api/v1/wallet-links/:linkId', requireSecretApiKey, asyncHandler(async (req, res) => {
+    const merchant = res.locals.merchantUser as StoredUser;
+    const link = await walletLinks.revokeLink(merchant, sanitizeText(req.params.linkId, 48).toUpperCase());
+    if (!link) {
+      res.status(404).json({ error: 'Wallet link not found.' });
+      return;
+    }
+    res.json({ walletLink: link });
+  }));
+
   app.get('/api/v1/webhooks/deliveries', requireSecretApiKey, asyncHandler(async (req, res) => {
     const merchant = res.locals.merchantUser as StoredUser;
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
@@ -4474,6 +5015,100 @@ export async function createServerApp(options: AppServerOptions = {}) {
     res.json({ session: toPublicGatewayCheckoutView(sessionRecord) });
   }));
 
+  // ==================== EMBEDDED CHECKOUT (pay inside the shop's page) ====================
+  // The page itself is served by GET /embed/checkout/:sessionId further down. These calls come from
+  // that page, on this site's own origin, so they need no CORS.
+  const embeddedCheckout = createEmbeddedCheckout({
+    db,
+    findAccountsByPhone,
+    normalizePhone: (raw) => accountPhone(raw) || null,
+    isClosed: (u) => isClosedAccount(u),
+    phoneCodesAvailable: () => otpChannels(IS_PROD).phone,
+    phoneCodeLabel: () => (otpChannels(IS_PROD).phoneVia === 'whatsapp' ? 'a WhatsApp message' : 'a text'),
+    sendCode: async ({ channel, destination, code, userName, fallbackEmail }) => {
+      const sent = await dispatchPinResetOtp({ channel, destination, code, userName, isProd: IS_PROD, fallbackEmail });
+      if (sent.ok === false) console.warn('[embed] checkout code not delivered:', sent.error);
+      return sent;
+    },
+    background: keepAlive,
+    hashCode: (code, salt) => hashPassword(code, salt),
+    checkCode: (code, salt, hash) => verifyPassword(code, salt, hash),
+    verifyPin: (user, pin) => verifyUserPinWithLockout(user, pin),
+    isValidPin: (pin) => isValidPin(pin),
+    verifyPasskey: (user, assertion) => verifyBiometricAssertionForUser(user, assertion),
+    settle: async (payer, sessionId, method) => {
+      // The buyer just passed a PIN or passkey check for this checkout, so issue the same one-use
+      // authorization the checkout page gets from /authorize and settle through the same code.
+      const sessionRecord = await db.getCheckoutSessionById(sessionId);
+      if (!sessionRecord) return { status: 404, body: { error: 'Checkout session not found.' } };
+      const scaToken = `sca_${crypto.randomBytes(24).toString('hex')}`;
+      await db.saveScaAuthorization(hashSha256(scaToken), {
+        userId: payer.id,
+        action: 'gateway_pay',
+        target: sessionRecord.id,
+        amountMinor: toMinor(sessionRecord.amount),
+        method,
+        expiresAt: Date.now() + SCA_TTL_MS,
+      });
+      await recordSecurityEvent(payer.id, 'sca_authorized', method, 'success',
+        `Embedded checkout confirmed for ${sessionRecord.id} (SLE ${sessionRecord.amount})`);
+      return settleGatewayPayment(payer, sessionRecord.id, scaToken, { snapshot: false });
+    },
+    recordSecurityEvent: (userId, type, method, outcome, detail) => recordSecurityEvent(userId, type, method, outcome, detail),
+    // Short balance: the same mobile-money top-up and KYC checks as the wallet's own "Add money".
+    topUp: {
+      available: (user) => mobileMoney.available() && mayUseMobileMoney(user),
+      checkOutflowLimits: (user, amount) => checkOutflowLimits(user, amount),
+      checkBalanceCap: (user, amount) => checkBalanceCap(user, amount),
+      start: async (user, { amount, idempotencyKey }) => {
+        try {
+          // No phone: an open code that any Orange Money or Afrimoney number can pay.
+          return await mobileMoney.startDeposit(user, { amount, idempotencyKey });
+        } catch (err) {
+          if (err instanceof MobileMoneyError) throw new EmbedError(err.message, err.status);
+          throw err;
+        }
+      },
+      findByKey: (userId, key) => db.getRailMovementByKey('deposit', userId, key),
+      get: (id) => db.getRailMovement(id),
+      view: (m) => publicMovement(m),
+    },
+    newId,
+  });
+
+  const embedRoute = (
+    handler: (req: Request, sessionId: string) => Promise<unknown>,
+  ) => asyncHandler(async (req, res) => {
+    const sessionId = sanitizeText(req.params.sessionId, 48).toUpperCase();
+    try {
+      res.json(await handler(req, sessionId));
+    } catch (err) {
+      if (err instanceof EmbedError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/embed/sessions/:sessionId/identify', embedIdentifyLimiter, embedRoute((req, id) =>
+    embeddedCheckout.identify(id, req.body?.identifier)));
+  app.post('/api/embed/sessions/:sessionId/verify', embedVerifyLimiter, embedRoute((req, id) =>
+    embeddedCheckout.verifyCode(id, sanitizeText(req.body?.challengeId, 48), req.body?.code)));
+  app.post('/api/embed/sessions/:sessionId/passkey-options', embedVerifyLimiter, embedRoute((req, id) =>
+    embeddedCheckout.passkeyOptions(id, sanitizeText(req.body?.challengeId, 48), req.body?.token, resolveRpContext(req).rpId)));
+  app.post('/api/embed/sessions/:sessionId/pay', embedPayLimiter, embedRoute((req, id) =>
+    embeddedCheckout.pay(id, sanitizeText(req.body?.challengeId, 48), req.body?.token, {
+      method: req.body?.method,
+      pin: req.body?.pin,
+      passkey: typeof req.body?.passkey === 'object' && req.body.passkey ? req.body.passkey : undefined,
+    })));
+  // Short balance: add the difference from mobile money, then pay with the PIN as usual.
+  app.post('/api/embed/sessions/:sessionId/top-up', embedTopUpLimiter, embedRoute((req, id) =>
+    embeddedCheckout.startTopUp(id, sanitizeText(req.body?.challengeId, 48), req.body?.token)));
+  app.post('/api/embed/sessions/:sessionId/top-up/status', embedTopUpStatusLimiter, embedRoute((req, id) =>
+    embeddedCheckout.topUpStatus(id, sanitizeText(req.body?.challengeId, 48), req.body?.token, sanitizeText(req.body?.topUpId, 48))));
+
   type Agreement = { ok: true; scaToken: string } | { ok: false; status: number; error: string; code?: string };
 
   /** The buyer agrees to one checkout with their PIN or fingerprint: good for that checkout and amount only. */
@@ -4555,7 +5190,22 @@ export async function createServerApp(options: AppServerOptions = {}) {
     const payer = res.locals.user as StoredUser;
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
     const scaToken = sanitizeText(req.body?.scaToken, 128);
+    const { status, body } = await settleGatewayPayment(payer, cleanId, scaToken, { snapshot: true });
+    res.status(status).json(body);
+  }));
 
+  /**
+   * Pays an open checkout from the payer's wallet once they passed a PIN or fingerprint check for
+   * exactly this checkout and amount (`scaToken`). The checkout page, the app's approval and the
+   * embedded checkout (server/embeddedCheckout.ts) all settle here, so DealGuard and the refund
+   * hold work the same whichever way the buyer paid.
+   */
+  async function settleGatewayPayment(
+    payer: StoredUser,
+    cleanId: string,
+    scaToken: string,
+    opts: { snapshot: boolean },
+  ): Promise<{ status: number; body: Record<string, unknown> }> {
     let auditFailureMessage: string | null = null;
 
     try {
@@ -4689,8 +5339,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       });
 
       if (result.ok === false) {
-        res.status(result.status).json({ error: result.error });
-        return;
+        return { status: result.status, body: { error: result.error } };
       }
 
       await dispatchMerchantWebhookEvent(
@@ -4700,12 +5349,15 @@ export async function createServerApp(options: AppServerOptions = {}) {
         result.sessionRecord.id,
       );
 
-      res.status(201).json({
-        session: toPublicSession(result.sessionRecord),
-        transaction: result.payerTx,
-        proofSignature: result.proofSignature,
-        snapshot: await buildSnapshot(result.freshPayer),
-      });
+      return {
+        status: 201,
+        body: {
+          session: toPublicSession(result.sessionRecord),
+          transaction: result.payerTx,
+          proofSignature: result.proofSignature,
+          ...(opts.snapshot ? { snapshot: await buildSnapshot(result.freshPayer) } : {}),
+        },
+      };
     } catch (err) {
       if (auditFailureMessage) {
         await recordSecurityEvent(payer.id, 'login_failed', 'gateway', 'blocked', auditFailureMessage).catch(() => {});
@@ -4714,24 +5366,19 @@ export async function createServerApp(options: AppServerOptions = {}) {
       const [code, ...rest] = rawMsg.split(':');
       const msg = rest.length > 0 ? rest.join(':') : rawMsg;
       const status = code === 'NOT_FOUND' ? 404 : code === 'FORBIDDEN' ? 403 : 400;
-      res.status(status).json({ error: msg });
+      return { status, body: { error: msg } };
     }
-  }));
+  }
 
   // ==================== APPROVE IN THE APP (no sign-in on the checkout page) ====================
   // The buyer types their phone number on the checkout page; the payment shows up in their
   // Anbarr Pay app, where they approve it with their PIN (the same /authorize and /pay as above).
   const APPROVAL_REQUESTS_PER_SESSION = 3;
 
+  // A number that more than one account uses names nobody: the request goes to no app.
   const findAccountByPhone = async (raw: unknown): Promise<StoredUser | null> => {
-    const e164 = accountPhone(raw);
-    if (!e164) return null;
-    const spellings = e164.startsWith('+232') ? [e164, '0' + e164.slice(4), e164.slice(4)] : [e164];
-    for (const spelling of spellings) {
-      const found = await db.getUserByPhone(spelling);
-      if (found) return found;
-    }
-    return null;
+    const open = (await findAccountsByPhone(raw)).filter((u) => !isClosedAccount(u));
+    return open.length === 1 ? open[0] : null;
   };
 
   /** Shows an open checkout in the app of the account with this phone number. */
@@ -4787,6 +5434,45 @@ export async function createServerApp(options: AppServerOptions = {}) {
     res.json({ requests: open.map(toShopApproval) });
   }));
 
+  // A shop asked to link this account for payouts; the holder answers in the app.
+  app.get('/api/wallet-links', requireAuth, asyncHandler(async (_req, res) => {
+    const user = res.locals.user as StoredUser;
+    res.json({ requests: await walletLinks.listRequests(user) });
+  }));
+
+  app.post('/api/wallet-links/:linkId/approve', pinVerifyLimiter, requireAuth, asyncHandler(async (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+    if (!isValidPin(pin)) {
+      res.status(400).json({ error: 'Enter your PIN to approve.' });
+      return;
+    }
+    const check = await verifyUserPinWithLockout(user, pin);
+    if (check.ok === false) {
+      res.status(check.status).json({ error: check.error });
+      return;
+    }
+    try {
+      const link = await walletLinks.decide(user, sanitizeText(req.params.linkId, 48).toUpperCase(), true);
+      const merchant = await db.getUserById(link.merchantId);
+      await recordSecurityEvent(user.id, 'merchant_payout', 'pin', 'success',
+        `Linked this account to ${merchant?.name ?? 'a shop'} for payouts (${link.id})`);
+      res.json({ approved: true });
+    } catch (err) {
+      sendWalletLinkError(res, err);
+    }
+  }));
+
+  app.post('/api/wallet-links/:linkId/decline', requireAuth, asyncHandler(async (req, res) => {
+    const user = res.locals.user as StoredUser;
+    try {
+      await walletLinks.decide(user, sanitizeText(req.params.linkId, 48).toUpperCase(), false);
+      res.json({ declined: true });
+    } catch (err) {
+      sendWalletLinkError(res, err);
+    }
+  }));
+
   app.post('/api/shop-approvals/:sessionId/decline', requireAuth, asyncHandler(async (req, res) => {
     const user = res.locals.user as StoredUser;
     const cleanId = sanitizeText(req.params.sessionId, 48).toUpperCase();
@@ -4836,6 +5522,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
             switches = null;
           },
         },
+        loans: loanAdmin(db, options.osusuToday),
       }),
     );
   }
@@ -4889,6 +5576,25 @@ export async function createServerApp(options: AppServerOptions = {}) {
   // A fundraiser's public page: the web app, with that fundraiser's title, story and photo in
   // the HTML head so shared links show a proper preview. (On Vercel, vercel.json sends /f/* here.)
   let devIndexHtml: ((url: string) => Promise<string>) | null = null;
+  // The embedded checkout page. Served here rather than as a static file so it can say which one
+  // site may show it in a frame: the shop origin this checkout was created for, and nobody else.
+  app.get('/embed/checkout/:sessionId', asyncHandler(async (req, res, next) => {
+    const host = (req.get('host') || 'anbarrpay.com').split(',')[0].trim();
+    const proto = /^(localhost|127\.0\.0\.1)(:|$)/.test(host) ? 'http' : 'https';
+    const template = devIndexHtml ? await devIndexHtml(req.originalUrl) : await loadIndexTemplate(`${proto}://${host}`);
+    if (!template) {
+      next();
+      return;
+    }
+    const sessionRecord = await db.getCheckoutSessionById(sanitizeText(req.params.sessionId, 48).toUpperCase());
+    const ancestors = embedAncestors(sessionRecord);
+    // An unknown checkout still gets the page (it shows its own error) but may not be framed at all.
+    for (const [name, value] of Object.entries(embedFrameHeaders(template, ancestors, { strict: IS_PROD }))) {
+      res.setHeader(name, value);
+    }
+    res.status(ancestors.length ? 200 : 404).send(template);
+  }));
+
   app.get('/f/:id', asyncHandler(async (req, res, next) => {
     const host = (req.get('host') || 'anbarrpay.com').split(',')[0].trim();
     const proto = /^(localhost|127\.0\.0\.1)(:|$)/.test(host) ? 'http' : 'https';

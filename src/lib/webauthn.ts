@@ -133,6 +133,43 @@ export interface FingerprintAnswer {
   signature: string;
 }
 
+interface FingerprintOptions {
+  challenge: string;
+  rpId: string;
+  timeout: number;
+  userVerification: UserVerificationRequirement;
+  allowCredentials: Array<{ id: string; transports?: AuthenticatorTransport[] }>;
+}
+
+/** Opens the phone's own fingerprint window. */
+async function readFinger(challengeId: string, options: FingerprintOptions, signal?: AbortSignal): Promise<FingerprintAnswer> {
+  const answer = (await withFingerprintWindow(() =>
+    navigator.credentials.get({
+      signal,
+      publicKey: {
+        challenge: base64UrlToUint8Array(options.challenge),
+        rpId: options.rpId,
+        timeout: options.timeout,
+        userVerification: options.userVerification,
+        allowCredentials: options.allowCredentials.map((c) => ({
+          id: base64UrlToUint8Array(c.id),
+          type: 'public-key' as const,
+          transports: c.transports,
+        })),
+      },
+    }),
+  )) as PublicKeyCredential | null;
+  if (!answer) throw new FingerprintError('cancelled', '');
+  const response = answer.response as AuthenticatorAssertionResponse;
+  return {
+    challengeId,
+    credentialId: answer.id,
+    clientDataJSON: bufferToBase64Url(response.clientDataJSON),
+    authenticatorData: bufferToBase64Url(response.authenticatorData),
+    signature: bufferToBase64Url(response.signature),
+  };
+}
+
 /** Asks for the finger. Only this phone's own fingerprint is offered when we know it. */
 export async function askFingerprint(handle: string, signal?: AbortSignal): Promise<FingerprintAnswer> {
   try {
@@ -147,38 +184,26 @@ export async function askFingerprint(handle: string, signal?: AbortSignal): Prom
       throw new FingerprintError('off', 'Fingerprint is not turned on for this phone any more. Use your PIN.');
     }
 
-    const answer = (await withFingerprintWindow(() =>
-      navigator.credentials.get({
-        signal,
-        publicKey: {
-          challenge: base64UrlToUint8Array(options.challenge),
-          rpId: options.rpId,
-          timeout: options.timeout,
-          userVerification: options.userVerification,
-          allowCredentials: (known.length > 0 ? known : options.allowCredentials).map((c) => ({
-            id: base64UrlToUint8Array(c.id),
-            type: 'public-key' as const,
-            transports: c.transports,
-          })),
-        },
-      }),
-    )) as PublicKeyCredential | null;
-    if (!answer) throw new FingerprintError('cancelled', '');
-
-    rememberFingerprint(handle, answer.id);
-    const response = answer.response as AuthenticatorAssertionResponse;
-    return {
-      challengeId,
-      credentialId: answer.id,
-      clientDataJSON: bufferToBase64Url(response.clientDataJSON),
-      authenticatorData: bufferToBase64Url(response.authenticatorData),
-      signature: bufferToBase64Url(response.signature),
-    };
+    const answer = await readFinger(challengeId, { ...options, allowCredentials: known.length > 0 ? known : options.allowCredentials }, signal);
+    rememberFingerprint(handle, answer.credentialId);
+    return answer;
   } catch (err) {
     if (err instanceof ApiError && err.status === 404) {
       forgetFingerprint(handle);
       throw new FingerprintError('off', err.message);
     }
+    throw explain(err);
+  }
+}
+
+/** The same inside a shop's page, where the server already knows who is paying. */
+export async function answerWithFinger(challengeId: string, options: FingerprintOptions): Promise<FingerprintAnswer> {
+  if (!(await phoneHasFingerprint())) {
+    throw new FingerprintError('unsupported', 'This phone cannot use fingerprint here. Use your PIN instead.');
+  }
+  try {
+    return await readFinger(challengeId, options);
+  } catch (err) {
     throw explain(err);
   }
 }

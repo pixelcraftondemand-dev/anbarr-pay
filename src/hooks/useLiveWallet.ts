@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError, formatSLE } from '../lib/api';
-import type { ShopApproval, WorkspaceSnapshot } from '../types';
+import type { ShopApproval, WalletLinkRequest, WorkspaceSnapshot } from '../types';
 
 const NORMALLY = 8_000;
 const MONEY_ON_THE_WAY = 4_000;
@@ -23,7 +23,7 @@ export function moneyThatArrived(before: WorkspaceSnapshot, after: WorkspaceSnap
   if (tx.type === 'deposit') return `${formatSLE(tx.amount)} added to your wallet`;
   if (tx.type === 'transfer_in') return `You received ${formatSLE(tx.amount)} from ${tx.counterpartyName}`;
   // Something that could not be done: it left the wallet before, so it is not new money.
-  if (['withdrawal', 'escrow_refund', 'airtime', 'bill_payment'].includes(tx.type)) return `${formatSLE(tx.amount)} is back in your wallet`;
+  if (['withdrawal', 'escrow_refund', 'airtime', 'bill_payment', 'osusu_return'].includes(tx.type)) return `${formatSLE(tx.amount)} is back in your wallet`;
   return `You received ${formatSLE(tx.amount)}`;
 }
 
@@ -37,12 +37,13 @@ interface LiveWalletOptions {
 }
 
 /**
- * Keeps the open wallet up to date by itself: top-ups, money from other people, and shops asking
- * for a payment. It asks one small question every few seconds, and loads the wallet again only
+ * Keeps the open wallet up to date by itself: top-ups, money from other people, and shops that ask
+ * to be paid or want to pay. It asks one small question every few seconds, and loads the wallet again only
  * when something changed. Nothing is asked while the app is in the background.
  */
 export function useLiveWallet({ snapshot, active, onChange, onSignedOut }: LiveWalletOptions) {
   const [approvals, setApprovals] = useState<ShopApproval[]>([]);
+  const [links, setLinks] = useState<WalletLinkRequest[]>([]);
   const [topUpsOnTheWay, setTopUpsOnTheWay] = useState(0);
   const latest = useRef({ snapshot, onChange, onSignedOut });
   latest.current = { snapshot, onChange, onSignedOut };
@@ -51,6 +52,7 @@ export function useLiveWallet({ snapshot, active, onChange, onSignedOut }: LiveW
   useEffect(() => {
     if (!active || !userId) {
       setApprovals([]);
+      setLinks([]);
       setTopUpsOnTheWay(0);
       return;
     }
@@ -76,6 +78,7 @@ export function useLiveWallet({ snapshot, active, onChange, onSignedOut }: LiveW
         if (stopped) return;
         setTopUpsOnTheWay(pulse.waitingTopUps);
         setApprovals((prev) => (JSON.stringify(prev) === JSON.stringify(pulse.approvals) ? prev : pulse.approvals));
+        setLinks((prev) => (JSON.stringify(prev) === JSON.stringify(pulse.links) ? prev : pulse.links));
         if (before && before === latest.current.snapshot && pulse.version !== before.version) {
           const after = await api.me();
           if (stopped) return;
@@ -123,5 +126,5 @@ export function useLiveWallet({ snapshot, active, onChange, onSignedOut }: LiveW
     };
   }, [active, userId]);
 
-  return { approvals, topUpsOnTheWay };
+  return { approvals, links, topUpsOnTheWay };
 }

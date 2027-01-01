@@ -10,10 +10,18 @@ import type {
   FundraiserCampaign,
   FundraiserCategory,
   FundraiserContribution,
+  FundraiserDirectoryPage,
   FundraiserStatus,
   FundraiserUpdate,
+  BankCard,
+  BankCardPayment,
+  BankCardsInfo,
+  Loan,
+  LoansInfo,
+  OsusuGroup,
   GatewayCheckoutSession,
   HelpMessage,
+  WalletLinkRequest,
   IntegrationOverview,
   KycDocumentType,
   KycSubmissionSummary,
@@ -32,9 +40,26 @@ import type {
   WebhookEndpointMode,
   WebhookEventType,
   WorkspaceSnapshot,
+  KycPhotoKind,
+  KycSelfieStep,
+  KycSetup,
 } from '../types';
 
 import { isCompleteNumber, networkFromStart } from './networks';
+
+/** What the embedded checkout shows about the buyer once their code is checked. */
+export interface EmbedPayer {
+  firstName: string;
+  handle: string;
+  enoughBalance: boolean;
+  shortBy: number;
+  hasPin: boolean;
+  hasPasskey: boolean;
+  /** Short balance: whether the difference can be added from mobile money right here. */
+  canTopUp?: boolean;
+  /** Short balance: why it cannot (a KYC limit, or mobile money not available). */
+  topUpBlocked?: string | null;
+}
 
 let authToken: string | null = null;
 
@@ -121,6 +146,13 @@ export type Proof =
     };
 
 type Moved = { transaction: LedgerTransaction; snapshot: WorkspaceSnapshot };
+function osusuPost(path: string, body: object = {}, headers: Record<string, string> = {}) {
+  return request<{ group: OsusuGroup; snapshot: WorkspaceSnapshot }>(`/api/osusu${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
+}
+
+function loanPost(path: string, body: object = {}, headers: Record<string, string> = {}) {
+  return request<{ loan: Loan; snapshot: WorkspaceSnapshot }>(`/api/loans${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
+}
 
 export const api = {
   register(payload: {
@@ -139,7 +171,7 @@ export const api = {
 
   authOptions() {
     return request<{
-      codes: { email: boolean; phone: boolean };
+      codes: { email: boolean; phone: boolean; phoneVia?: 'whatsapp' };
       google: boolean;
       mobileMoney: boolean;
     }>('/api/auth/options');
@@ -160,6 +192,7 @@ export const api = {
       channel: 'email' | 'phone';
       contact: string;
       destinationMasked: string;
+      sentVia?: 'whatsapp' | 'email';
       sandboxCode?: string;
       message?: string;
     }>('/api/auth/otp/start', {
@@ -243,6 +276,7 @@ export const api = {
     return request<{
       ok: boolean;
       destinationMasked: string;
+      sentVia?: 'whatsapp' | 'email';
       sandboxCode?: string;
     }>('/api/auth/pin-reset/request-otp', {
       method: 'POST',
@@ -345,7 +379,7 @@ export const api = {
 
   /** The small question the open app asks every few seconds: has anything changed? */
   pulse() {
-    return request<{ version: string; balance: number; waitingTopUps: number; approvals: ShopApproval[] }>('/api/me/pulse');
+    return request<{ version: string; balance: number; waitingTopUps: number; approvals: ShopApproval[]; links: WalletLinkRequest[] }>('/api/me/pulse');
   },
 
   /** Wakes the server while the PIN is still being typed. The answer does not matter. */
@@ -370,13 +404,35 @@ export const api = {
     city?: string;
     documentType?: KycDocumentType;
   }) {
-    return request<{ kycSubmission: KycSubmissionSummary; snapshot: WorkspaceSnapshot }>(
+    return request<{ kycSubmission: KycSubmissionSummary; snapshot: WorkspaceSnapshot; verificationUrl?: string }>(
       '/api/me/kyc',
       {
         method: 'PATCH',
         body: JSON.stringify(payload),
       },
     );
+  },
+
+  /** Which ID check this site runs: photos taken in the app, a provider's page, or typed details only. */
+  getKycSetup() {
+    return request<KycSetup>('/api/me/kyc/setup');
+  },
+
+  /** The selfie prompts, in the order the server picked. */
+  startKycSelfie() {
+    return request<{ token: string; steps: KycSelfieStep[] }>('/api/me/kyc/challenge', { method: 'POST' });
+  },
+
+  uploadKycPhoto(payload: { kind: KycPhotoKind; image: string; challengeToken?: string }) {
+    return request<{ staged: KycPhotoKind[] }>('/api/me/kyc/photos', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** Opens (or reopens) the provider's ID check for the details already sent. */
+  startKycProviderCheck() {
+    return request<{ verificationUrl: string }>('/api/me/kyc/provider-session', { method: 'POST' });
   },
 
   getTransactions(params: { limit?: number; offset?: number; q?: string; filter?: string } = {}) {
@@ -414,12 +470,12 @@ export const api = {
 
   /**
    * Adds money to the wallet. The answer is a `movement` to follow with getMovement: mobile money
-   * has a code to dial, a bank card or account has the address of the page to pay on. Without
+   * has a code to dial, a bank account has the address of the page to pay on. Without
    * a mobile-money company (local development) the money is there at once.
    */
   deposit({ idempotencyKey, ...body }: {
     amount: number;
-    channel: 'mobile_money' | 'card' | 'bank';
+    channel: 'mobile_money' | 'bank';
     /** The phone app opens the payment page in the phone's browser, so people must be sent back. */
     inApp?: boolean;
     idempotencyKey: string;
@@ -580,6 +636,18 @@ export const api = {
     }>('/api/fundraisers');
   },
 
+  /** The public fundraiser list: no sign-in needed. */
+  browseFundraisers(params: { q?: string; category?: FundraiserCategory | null; sort?: 'newest' | 'ending' | 'raised'; show?: 'open' | 'all'; page?: number }) {
+    const qs = new URLSearchParams();
+    if (params.q?.trim()) qs.set('q', params.q.trim());
+    if (params.category) qs.set('category', params.category);
+    if (params.sort && params.sort !== 'newest') qs.set('sort', params.sort);
+    if (params.show === 'all') qs.set('show', 'all');
+    if (params.page && params.page > 1) qs.set('page', String(params.page));
+    const query = qs.toString();
+    return request<FundraiserDirectoryPage>(`/api/fundraisers/browse${query ? `?${query}` : ''}`);
+  },
+
   getFundraiser(id: string) {
     return request<{
       campaign: FundraiserCampaign;
@@ -598,6 +666,8 @@ export const api = {
     goalAmount: number;
     story: string;
     endsAt?: string;
+    /** Show in the public fundraiser list. Defaults to yes. */
+    listed?: boolean;
   }) {
     return request<{ campaign: FundraiserCampaign; snapshot: WorkspaceSnapshot }>(
       '/api/fundraisers',
@@ -613,6 +683,7 @@ export const api = {
       title?: string;
       story?: string;
       endsAt?: string | null;
+      listed?: boolean;
     },
   ) {
     return request<{ campaign: FundraiserCampaign; snapshot: WorkspaceSnapshot }>(
@@ -636,10 +707,116 @@ export const api = {
     });
   },
 
-  /** Moves money the fundraiser holds into the organiser's own wallet. */
-  withdrawFromFundraiser(id: string, payload: { amount: number; scaToken: string; idempotencyKey: string }) {
+  // ---------------- bank cards the person already has ----------------
+
+  bankCards() {
+    return request<BankCardsInfo>('/api/bank-cards');
+  },
+
+  /** Starts a card payment; the answer carries the page where the card is typed. */
+  payByCard(payload: { amount: number; idempotencyKey: string }) {
+    return request<{ payment: BankCardPayment }>('/api/bank-cards/pay', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': payload.idempotencyKey },
+      body: JSON.stringify({ amount: payload.amount }),
+    });
+  },
+
+  cardPayment(id: string) {
+    return request<{ payment: BankCardPayment; cards?: BankCard[]; snapshot?: WorkspaceSnapshot }>(`/api/bank-cards/payments/${encodeURIComponent(id)}`);
+  },
+
+  removeBankCard(id: string) {
+    return request<{ cards: BankCard[] }>(`/api/bank-cards/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
+  // ---------------- microfinance ----------------
+
+  loans() {
+    return request<LoansInfo>('/api/loans');
+  },
+
+  askForLoan(body: { business: string; purpose: string; amount: number; every: Loan['every']; parts: number; scaToken: string }) {
+    return loanPost('', body);
+  },
+
+  cancelLoan(id: string) {
+    return loanPost(`/${encodeURIComponent(id)}/cancel`);
+  },
+
+  giveLoan(id: string, scaToken: string) {
+    return loanPost(`/${encodeURIComponent(id)}/approve`, { scaToken });
+  },
+
+  declineLoan(id: string, reason: string) {
+    return loanPost(`/${encodeURIComponent(id)}/decline`, { reason });
+  },
+
+  payLoan(id: string, payload: { amount: number; scaToken: string; idempotencyKey: string }) {
     const { idempotencyKey, ...body } = payload;
-    return request<{ transaction: LedgerTransaction; campaign: FundraiserCampaign; snapshot: WorkspaceSnapshot }>(
+    return loanPost(`/${encodeURIComponent(id)}/pay`, body, { 'Idempotency-Key': idempotencyKey });
+  },
+
+  // ---------------- osusu ----------------
+
+  listOsusu() {
+    return request<{ groups: OsusuGroup[] }>('/api/osusu');
+  },
+
+  getOsusu(id: string) {
+    return request<{ group: OsusuGroup }>(`/api/osusu/${encodeURIComponent(id)}`);
+  },
+
+  /** The group behind an invite code, to read before joining. */
+  findOsusu(code: string) {
+    return request<{ group: OsusuGroup }>(`/api/osusu/code/${encodeURIComponent(code.trim())}`);
+  },
+
+  startOsusu(body: { name: string; amount: number; size: number; every: OsusuGroup['every']; startsOn: string; keepBack: number }) {
+    return osusuPost('', body);
+  },
+
+  joinOsusu(code: string, scaToken: string) {
+    return osusuPost('/join', { code, scaToken });
+  },
+
+  /** `order`: draw lots, as they joined, or the handles in the organiser's own order. */
+  beginOsusu(id: string, order: 'draw' | 'joined' | string[], scaToken: string) {
+    return osusuPost(`/${encodeURIComponent(id)}/start`, { order, scaToken });
+  },
+
+  payOsusu(id: string, payload: { round: number; scaToken: string; idempotencyKey: string }) {
+    const { idempotencyKey, ...body } = payload;
+    return osusuPost(`/${encodeURIComponent(id)}/pay`, body, { 'Idempotency-Key': idempotencyKey });
+  },
+
+  /** Collects a waiting pot, or pays what this person owes. */
+  settleOsusu(id: string) {
+    return osusuPost(`/${encodeURIComponent(id)}/settle`);
+  },
+
+  cancelOsusu(id: string) {
+    return osusuPost(`/${encodeURIComponent(id)}/cancel`);
+  },
+
+  /** Leave, or as the organiser take someone out. Only before it starts. */
+  leaveOsusu(id: string, handle?: string) {
+    return request<{ ok: true }>(`/api/osusu/${encodeURIComponent(id)}/leave`, { method: 'POST', body: JSON.stringify({ handle }) });
+  },
+
+  /** Takes out money the fundraiser holds: to the organiser's wallet, or with `phone` on to that number. */
+  withdrawFromFundraiser(
+    id: string,
+    payload: { amount: number; scaToken: string; idempotencyKey: string; phone?: string; channel?: PaymentChannel },
+  ) {
+    const { idempotencyKey, ...body } = payload;
+    return request<{
+      transaction: LedgerTransaction;
+      campaign: FundraiserCampaign;
+      snapshot: WorkspaceSnapshot;
+      movement?: MobileMoneyMovement;
+      phoneError?: string;
+    }>(
       `/api/fundraisers/${encodeURIComponent(id)}/withdraw`,
       { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify(body) },
     );
@@ -883,11 +1060,100 @@ export const api = {
     );
   },
 
+  /** Embedded checkout (inside a shop's page): send a one-time code to the buyer's account. */
+  embedIdentify(sessionId: string, identifier: string) {
+    return request<{ challengeId: string; channel: 'email' | 'phone'; message: string; expiresAt: string }>(
+      `/api/embed/sessions/${encodeURIComponent(sessionId)}/identify`,
+      { method: 'POST', body: JSON.stringify({ identifier }) },
+    );
+  },
+
+  embedVerify(sessionId: string, challengeId: string, code: string) {
+    return request<{ token: string; payer: EmbedPayer }>(
+      `/api/embed/sessions/${encodeURIComponent(sessionId)}/verify`,
+      { method: 'POST', body: JSON.stringify({ challengeId, code }) },
+    );
+  },
+
+  embedPasskeyOptions(sessionId: string, challengeId: string, token: string) {
+    return request<{
+      challengeId: string;
+      options: {
+        challenge: string;
+        rpId: string;
+        timeout: number;
+        userVerification: UserVerificationRequirement;
+        allowCredentials: { id: string; type: 'public-key' }[];
+      };
+    }>(`/api/embed/sessions/${encodeURIComponent(sessionId)}/passkey-options`, {
+      method: 'POST',
+      body: JSON.stringify({ challengeId, token }),
+    });
+  },
+
+  embedPay(
+    sessionId: string,
+    payload: {
+      challengeId: string;
+      token: string;
+      method: 'pin' | 'passkey';
+      pin?: string;
+      passkey?: {
+        challengeId: string;
+        credentialId: string;
+        clientDataJSON: string;
+        authenticatorData: string;
+        signature: string;
+      };
+    },
+  ) {
+    return request<{
+      paid: boolean;
+      sessionId: string;
+      reference: string | null;
+      transactionId: string | null;
+      amount: number;
+      merchantName: string;
+    }>(`/api/embed/sessions/${encodeURIComponent(sessionId)}/pay`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** Embedded checkout, short balance: get a mobile-money code for exactly the difference. */
+  embedTopUp(sessionId: string, challengeId: string, token: string) {
+    return request<{ topUp: MobileMoneyMovement; payer: EmbedPayer }>(
+      `/api/embed/sessions/${encodeURIComponent(sessionId)}/top-up`,
+      { method: 'POST', body: JSON.stringify({ challengeId, token }) },
+    );
+  },
+
+  embedTopUpStatus(sessionId: string, challengeId: string, token: string, topUpId: string) {
+    return request<{ topUp: MobileMoneyMovement; payer: EmbedPayer }>(
+      `/api/embed/sessions/${encodeURIComponent(sessionId)}/top-up/status`,
+      { method: 'POST', body: JSON.stringify({ challengeId, token, topUpId }) },
+    );
+  },
+
   /** Checkout page: send this payment to the Anbarr Pay app on the account with this phone number. */
   requestGatewayApproval(sessionId: string, phone: string) {
     return request<{ sent: boolean; expiresAt: string }>(
       `/api/gateway/sessions/${encodeURIComponent(sessionId)}/request-approval`,
       { method: 'POST', body: JSON.stringify({ phone }) },
+    );
+  },
+
+  approveWalletLink(linkId: string, pin: string) {
+    return request<{ approved: boolean }>(
+      `/api/wallet-links/${encodeURIComponent(linkId)}/approve`,
+      { method: 'POST', body: JSON.stringify({ pin }) },
+    );
+  },
+
+  declineWalletLink(linkId: string) {
+    return request<{ declined: boolean }>(
+      `/api/wallet-links/${encodeURIComponent(linkId)}/decline`,
+      { method: 'POST' },
     );
   },
 
@@ -1006,5 +1272,7 @@ export function channelLabel(channel: PaymentChannel): string {
       return 'Bank card';
     case 'mobile_money':
       return 'Mobile money';
+    case 'card':
+      return 'Bank card';
   }
 }

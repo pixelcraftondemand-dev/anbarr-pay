@@ -194,7 +194,7 @@ body::before {
 
 /* How much of the screen's height is really free. The PIN keys take their size from it. */
 @utility phone-room {
-  --room: calc(100dvh - var(--clock) - max(env(safe-area-inset-bottom, 0px), var(--app-bottom, 0px)));
+  --room: var(--frame-room, calc(100dvh - var(--clock) - max(env(safe-area-inset-bottom, 0px), var(--app-bottom, 0px))));
 }
 
 /* A bar fixed to the bottom: its colour goes down to the edge, and what is on it stays 10px clear. */
@@ -259,6 +259,22 @@ body::before {
   body {
     background-color: #ffffff !important;
     color: #10282a !important;
+  }
+  /* The printed receipt always uses the light colours, with its logo and status colours kept. */
+  .receipt-print {
+    --color-surface-card: #ffffff;
+    --color-border: #dce8e7;
+    --color-ink: #10282a;
+    --color-ink-muted: #4d6366;
+    --color-ink-subtle: #577073;
+    --color-primary: #0e6e6b;
+    --color-primary-soft: #e3f1ef;
+    --color-success: #0b7a55;
+    --color-warning: #a35a00;
+    --color-danger: #c0362c;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+    break-inside: avoid;
   }
 }
 

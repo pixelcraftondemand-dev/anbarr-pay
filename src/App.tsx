@@ -6,6 +6,7 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { ScreenErrorBoundary } from './components/ScreenErrorBoundary';
 import { LockScreen } from './components/lock/LockScreen';
 import { ShopApprovalSheet, shopRequestId } from './components/ShopApprovalSheet';
+import { WalletLinkSheet } from './components/WalletLinkSheet';
 import { AuthEntryScreen } from './components/screens/AuthEntryScreen';
 import {
   APP_LOCK_CONFIG,
@@ -45,6 +46,8 @@ const PaySafelyScreen = lazy(() => import('./components/screens/PaySafelyScreen'
 const BillScreen = lazy(() => import('./components/screens/BillScreen').then((m) => ({ default: m.BillScreen })));
 const AgentsScreen = lazy(() => import('./components/screens/AgentsScreen').then((m) => ({ default: m.AgentsScreen })));
 const FundraisersScreen = lazy(() => import('./components/screens/FundraisersScreen').then((m) => ({ default: m.FundraisersScreen })));
+const OsusuHome = lazy(() => import('./components/osusu/OsusuHome').then((m) => ({ default: m.OsusuHome })));
+const LoansHome = lazy(() => import('./components/loans/LoansHome').then((m) => ({ default: m.LoansHome })));
 const BusinessScreen = lazy(() => import('./components/screens/BusinessScreen').then((m) => ({ default: m.BusinessScreen })));
 const ActivityScreen = lazy(() => import('./components/screens/ActivityScreen').then((m) => ({ default: m.ActivityScreen })));
 const ReceiptScreen = lazy(() => import('./components/screens/ReceiptScreen').then((m) => ({ default: m.ReceiptScreen })));
@@ -60,6 +63,12 @@ const GatewayCheckoutScreen = lazy(() =>
 const PublicFundraiser = lazy(() =>
   import('./components/fundraisers/PublicFundraiser').then((m) => ({ default: m.PublicFundraiser })),
 );
+const FundraiserDirectory = lazy(() =>
+  import('./components/fundraisers/FundraiserDirectory').then((m) => ({ default: m.FundraiserDirectory })),
+);
+
+/** anbarrpay.com/fundraisers: the list anybody can search, signed in or not. */
+const isFundraiserList = () => window.location.pathname.replace(/\/+$/, '') === '/fundraisers';
 
 /** anbarrpay.com/f/FND-1A2B3C4D → "FND-1A2B3C4D". */
 function fundraiserIdInPath(): string | null {
@@ -99,6 +108,7 @@ export default function App() {
   );
   const [isBackgroundHidden, setIsBackgroundHidden] = useState(false);
   const [publicFundraiserId] = useState<string | null>(() => fundraiserIdInPath());
+  const [onFundraiserList] = useState(isFundraiserList);
   const [isGatewayMode] = useState(() => new URLSearchParams(window.location.search).get('mode') === 'gateway');
   const [isAdminOpen, setIsAdminOpen] = useState(() => window.location.pathname.replace(/\/+$/, '') === '/admin');
   const [infoPage, setInfoPage] = useState<InfoPageId | null>(() => infoPageFor(window.location.pathname));
@@ -322,6 +332,9 @@ export default function App() {
 
   const shopAsking = live.approvals.find((shop) => !shopsClosed[shopRequestId(shop)]);
   const shopsForLater = live.approvals.filter((shop) => shopsClosed[shopRequestId(shop)] === 'later');
+  /** Shops that want to pay this person, once for each time they ask. */
+  const [linksClosed, setLinksClosed] = useState<string[]>([]);
+  const linkAsking = live.links.find((one) => !linksClosed.includes(one.id));
 
   const handleLogout = async () => {
     try {
@@ -373,7 +386,7 @@ export default function App() {
       return true;
     }
     if (closeTopmost()) return true;
-    if (publicFundraiserId) {
+    if (publicFundraiserId || onFundraiserList) {
       window.location.assign('/');
       return true;
     }
@@ -416,6 +429,14 @@ export default function App() {
           snapshot={snapshot && !isLocked ? snapshot : null}
           onSnapshotUpdate={handleSnapshotUpdate}
         />
+      </Suspense>
+    );
+  }
+
+  if (onFundraiserList) {
+    return (
+      <Suspense fallback={<ScreenFallback />}>
+        <FundraiserDirectory />
       </Suspense>
     );
   }
@@ -551,6 +572,8 @@ export default function App() {
               {(here.screen === 'airtime' || here.screen === 'electricity') && <BillScreen {...screen} kind={here.screen} />}
               {here.screen === 'agents' && <AgentsScreen {...screen} />}
               {here.screen === 'fundraisers' && <FundraisersScreen {...screen} />}
+              {here.screen === 'osusu' && <OsusuHome {...screen} />}
+              {here.screen === 'loans' && <LoansHome {...screen} />}
               {here.screen === 'business' && <BusinessScreen {...screen} />}
               {here.screen === 'activity' && <ActivityScreen {...screen} />}
               {here.screen === 'receipt' && <ReceiptScreen {...screen} />}
@@ -581,6 +604,10 @@ export default function App() {
           onClose={(answered) => setShopsClosed((all) => ({ ...all, [shopRequestId(shopAsking)]: answered ? 'answered' : 'later' }))}
           onSnapshotUpdate={handleSnapshotUpdate}
         />
+      )}
+
+      {linkAsking && !shopAsking && (
+        <WalletLinkSheet key={linkAsking.id} link={linkAsking} onClose={() => setLinksClosed((all) => [...all, linkAsking.id])} onDone={showToast} />
       )}
 
       {toast && (

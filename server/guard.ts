@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import { holdUncheckedIds, ID_CHECK_SCHEMA } from './idChecks.ts';
+import { KYC_MEDIA_SCHEMA } from './kycMedia.ts';
+import { KYC_PROVIDER_SCHEMA } from './kycProvider.ts';
 
 /**
  * Anbarr Pay's automated security team. Watchers look at every API request as it finishes, and a
@@ -51,14 +53,20 @@ export const GUARD_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS guard_blocks (
      ip TEXT PRIMARY KEY, reason TEXT NOT NULL, until BIGINT NOT NULL, blocked_by TEXT NOT NULL, at BIGINT NOT NULL
    )`,
+  // Merchants an admin turned on for payouts (/api/v1/payouts), on top of MERCHANT_PAYOUTS_ALLOWED.
+  `CREATE TABLE IF NOT EXISTS payout_merchants (
+     user_id TEXT PRIMARY KEY, added_by TEXT NOT NULL, at BIGINT NOT NULL
+   )`,
   `CREATE TABLE IF NOT EXISTS admin_log (
      id TEXT PRIMARY KEY, admin_id TEXT NOT NULL, action TEXT NOT NULL, target TEXT,
      detail TEXT NOT NULL, ip TEXT NOT NULL, at BIGINT NOT NULL
    )`,
   ...ID_CHECK_SCHEMA,
+  ...KYC_MEDIA_SCHEMA,
+  ...KYC_PROVIDER_SCHEMA,
 ];
 
-const GUARD_TABLES = ['guard_signals', 'guard_alerts', 'guard_state', 'account_holds', 'guard_blocks', 'admin_log', 'id_checks'];
+const GUARD_TABLES = ['guard_signals', 'guard_alerts', 'guard_state', 'account_holds', 'guard_blocks', 'payout_merchants', 'admin_log', 'id_checks'];
 
 /** Adds the monitoring tables and keeps them out of Supabase's public REST roles. */
 export async function ensureGuardSchema(pool: Queryable): Promise<boolean> {
@@ -775,6 +783,13 @@ export function createGuard({ db, perPaymentMax, notify, now = Date.now }: Guard
     async sweep(): Promise<void> {
       await claimSweep(0);
       await moneyController();
+    },
+
+    /** The money check for the frequent jobs: only when its 15-minute turn has come. True when it ran. */
+    async sweepIfDue(): Promise<boolean> {
+      if (!(await claimSweep(SWEEP_EVERY))) return false;
+      await moneyController();
+      return true;
     },
   };
 }

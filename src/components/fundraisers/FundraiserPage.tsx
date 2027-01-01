@@ -4,7 +4,6 @@ import { copyText } from '../../lib/copyText';
 import { cannotDialCodes, dialHref } from '../../lib/nativeApp';
 import type { FundraiserCampaign, FundraiserContribution, FundraiserUpdate, OpenScreen, WorkspaceSnapshot } from '../../types';
 import { PayFlow } from '../PayFlow';
-import { SecurityChallengeModal, type SecurityChallengeContext } from '../SecurityChallengeModal';
 import {
   amountFrom,
   AmountInput,
@@ -26,6 +25,7 @@ import {
   Waiting,
 } from '../ui';
 import { CoverImage, daysLeft, preparePhoto, ProgressBar, ShareButtons, statusLabel, StatusChip, timeAgo, wholeSLE } from './shared';
+import { WithdrawSheet } from './WithdrawSheet';
 
 interface FundraiserPageProps {
   fundraiserId: string;
@@ -38,6 +38,8 @@ interface FundraiserPageProps {
   onSignIn?: () => void;
   /** Opened right after somebody started it: say so and offer sharing. */
   justCreated?: boolean;
+  /** The organiser came to take money out. */
+  takeOut?: boolean;
 }
 
 interface Detail {
@@ -58,6 +60,7 @@ export const FundraiserPage: React.FC<FundraiserPageProps> = ({
   onBack,
   onSignIn,
   justCreated,
+  takeOut,
 }) => {
   const [detail, setDetail] = useState<Detail | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -172,7 +175,7 @@ export const FundraiserPage: React.FC<FundraiserPageProps> = ({
         }}
         plan={{
           title: 'Give',
-          to: { name: campaign.title, detail: 'They get all of it', icon: 'volunteer_activism' },
+          to: { name: campaign.title, detail: `By ${campaign.creatorName}`, icon: 'volunteer_activism' },
           confirm: 'Give to this fundraiser',
           detail: campaign.title,
           action: 'transfer',
@@ -268,6 +271,9 @@ export const FundraiserPage: React.FC<FundraiserPageProps> = ({
             <OwnerTools
               campaign={campaign}
               snapshot={snapshot}
+              phones={detail.mobileMoney}
+              takeOut={takeOut}
+              onUnsure={() => void load()}
               onChanged={(next) => setDetail({ ...detail, campaign: next })}
               onSnapshotUpdate={onSnapshotUpdate}
               onPosted={(update) => setDetail({ ...detail, updates: [update, ...updates] })}
@@ -453,7 +459,7 @@ const GiveByPhone: React.FC<{ campaign: FundraiserCampaign; open: boolean; onClo
         }}
       >
         {gift?.status === 'failed' && <Notice tone="bad">{gift.failureReason || 'It did not go through. No money left your phone.'}</Notice>}
-        <Field id="give-amount" label="How much?" hint="No fee. They get all of it.">
+        <Field id="give-amount" label="How much?" hint="You pay no fee.">
           <AmountInput id="give-amount" value={text} onChange={setText} />
         </Field>
         <QuickAmounts amounts={AMOUNTS} value={amount} onPick={(quick) => setText(String(quick))} />
@@ -490,23 +496,23 @@ const GiveByPhone: React.FC<{ campaign: FundraiserCampaign; open: boolean; onClo
 const OwnerTools: React.FC<{
   campaign: FundraiserCampaign;
   snapshot: WorkspaceSnapshot | null;
+  /** Orange Money and Afrimoney can be paid right now. */
+  phones: boolean;
+  takeOut?: boolean;
+  onUnsure: () => void;
   onChanged: (campaign: FundraiserCampaign) => void;
   onSnapshotUpdate?: (snapshot: WorkspaceSnapshot, toast?: string) => void;
   onPosted: (update: FundraiserUpdate) => void;
-}> = ({ campaign, snapshot, onChanged, onSnapshotUpdate, onPosted }) => {
-  const [open, setOpen] = useState<'money' | 'news' | 'close' | null>(null);
-  const [text, setText] = useState('');
-  const [news, setNews] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [challenge, setChallenge] = useState<SecurityChallengeContext | null>(null);
-  const photo = useRef<HTMLInputElement>(null);
-  const key = useRef(crypto.randomUUID());
+}> = ({ campaign, snapshot, phones, takeOut, onUnsure, onChanged, onSnapshotUpdate, onPosted }) => {
   const available = campaign.availableBalance ?? 0;
   const frozen = campaign.status === 'taken_down';
   const closed = campaign.status === 'completed';
-  const most = Math.min(available, snapshot?.user.limits.perTransactionMax ?? available);
-  const amount = amountFrom(text);
+  const canTake = Boolean(snapshot) && !frozen && available > 0;
+  const [open, setOpen] = useState<'money' | 'news' | 'close' | null>(takeOut && canTake ? 'money' : null);
+  const [news, setNews] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const photo = useRef<HTMLInputElement>(null);
 
   const run = async (work: () => Promise<void>) => {
     setBusy(true);
@@ -520,34 +526,12 @@ const OwnerTools: React.FC<{
       setBusy(false);
     }
   };
-  const change = (status: 'active' | 'paused' | 'completed') =>
+  const change = (changes: { status?: 'active' | 'paused' | 'completed'; listed?: boolean }) =>
     run(async () => {
-      const res = await api.updateFundraiser(campaign.id, { status });
+      const res = await api.updateFundraiser(campaign.id, changes);
       onChanged(res.campaign);
       onSnapshotUpdate?.(res.snapshot);
     });
-
-  const takeOut = () => {
-    if (!snapshot || !amount) return;
-    setChallenge({
-      mode: 'action-sca',
-      identifier: snapshot.user.handle,
-      displayName: snapshot.user.name,
-      biometricsEnrolled: snapshot.user.biometricsEnabled,
-      action: 'withdraw',
-      target: `fundraiser:${campaign.id.toLowerCase()}`,
-      amount,
-      title: 'Move to my wallet',
-      subtitle: campaign.title,
-      onAuthorized: (scaToken) =>
-        run(async () => {
-          const res = await api.withdrawFromFundraiser(campaign.id, { amount, scaToken, idempotencyKey: key.current });
-          key.current = crypto.randomUUID();
-          onChanged(res.campaign);
-          onSnapshotUpdate?.(res.snapshot, `${formatSLE(amount)} is in your wallet`);
-        }),
-    });
-  };
 
   return (
     <section className="space-y-4">
@@ -562,16 +546,9 @@ const OwnerTools: React.FC<{
         {(campaign.withdrawnAmount ?? 0) > 0 && (
           <p className="mt-1 text-[15px] text-ink-muted">You already took {formatSLE(campaign.withdrawnAmount ?? 0)}.</p>
         )}
-        {!frozen && available > 0 && (
-          <MainButton
-            className="mt-4"
-            onClick={() => {
-              setText(most.toFixed(2));
-              setError(null);
-              setOpen('money');
-            }}
-          >
-            Move it to my wallet
+        {canTake && (
+          <MainButton className="mt-4" onClick={() => setOpen('money')}>
+            Take it out
           </MainButton>
         )}
       </div>
@@ -587,7 +564,20 @@ const OwnerTools: React.FC<{
                 on={campaign.status === 'active'}
                 label="People can give"
                 disabled={busy}
-                onChange={() => void change(campaign.status === 'active' ? 'paused' : 'active')}
+                onChange={() => void change({ status: campaign.status === 'active' ? 'paused' : 'active' })}
+              />
+            }
+          />
+          <Row
+            icon="travel_explore"
+            title="Anybody can find it"
+            detail={campaign.listed === false ? 'Off. Only people with the link see it.' : 'On. It is in the public list.'}
+            end={
+              <Switch
+                on={campaign.listed !== false}
+                label="Anybody can find it"
+                disabled={busy}
+                onChange={() => void change({ listed: campaign.listed === false })}
               />
             }
           />
@@ -608,32 +598,18 @@ const OwnerTools: React.FC<{
       />
       {error && !open && <Notice tone="bad">{error}</Notice>}
 
-      {open === 'money' && (
-        <Sheet title="Move to my wallet" onClose={() => setOpen(null)}>
-          <form
-            className="space-y-5"
-            onSubmit={(e) => {
-              e.preventDefault();
-              takeOut();
-            }}
-          >
-            <Field
-              id="take-amount"
-              label="How much?"
-              error={amount && amount > most ? `The most you can move at one time is ${formatSLE(most)}.` : null}
-              hint={`${formatSLE(available)} is here. No fee.`}
-            >
-              <AmountInput id="take-amount" value={text} onChange={setText} />
-            </Field>
-            {most < available && (
-              <Notice>Show your ID in My account to move more at one time.</Notice>
-            )}
-            {error && <Notice tone="bad">{error}</Notice>}
-            <MainButton type="submit" missing={!amount ? 'Type how much.' : amount > most && 'Type a smaller amount.'} busy={busy && 'Moving…'}>
-              Continue
-            </MainButton>
-          </form>
-        </Sheet>
+      {open === 'money' && snapshot && (
+        <WithdrawSheet
+          campaign={campaign}
+          snapshot={snapshot}
+          phones={phones}
+          onClose={() => setOpen(null)}
+          onTaken={(next, wallet) => {
+            onChanged(next);
+            onSnapshotUpdate?.(wallet);
+          }}
+          onUnsure={onUnsure}
+        />
       )}
       {open === 'news' && (
         <Sheet title="Write some news" onClose={() => setOpen(null)}>
@@ -670,14 +646,13 @@ const OwnerTools: React.FC<{
           <div className="space-y-5">
             <p className="text-base text-ink">Nobody can give any more, and you cannot open it again. You can still take the money it holds.</p>
             {error && <Notice tone="bad">{error}</Notice>}
-            <QuietButton className="text-danger" busy={busy && 'Closing…'} onClick={() => void change('completed')}>
+            <QuietButton className="text-danger" busy={busy && 'Closing…'} onClick={() => void change({ status: 'completed' })}>
               Yes, close it
             </QuietButton>
             <MainButton onClick={() => setOpen(null)}>Keep it open</MainButton>
           </div>
         </Sheet>
       )}
-      <SecurityChallengeModal open={challenge !== null} context={challenge} onClose={() => setChallenge(null)} />
     </section>
   );
 };

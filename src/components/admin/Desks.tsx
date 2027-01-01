@@ -457,12 +457,11 @@ export const HeldTab: React.FC<TabProps> = ({ call, onOpenAccount }) => {
 
 // ---------------- what customers can use ----------------
 
-type Switches = Record<'airtime' | 'electricity' | 'fromCard' | 'fromBank', boolean> & { hours: string };
+type Switches = Record<'airtime' | 'electricity' | 'fromBank', boolean> & { hours: string };
 
 const SWITCH_WORDS: ReadonlyArray<readonly [keyof Omit<Switches, 'hours'>, string, string]> = [
   ['airtime', 'Buy airtime', 'Each order waits in “Airtime and electricity” until somebody here buys it.'],
   ['electricity', 'Buy electricity', 'Each order waits in “Airtime and electricity” until somebody here buys the units and types in the meter code.'],
-  ['fromCard', 'Add money from a bank card', 'Ask Monime first if cards are on for your account, and what each payment costs you. Customers need an approved ID.'],
   ['fromBank', 'Add money from a bank account', 'Ask Monime first if bank payments are on for your account, and what each payment costs you.'],
 ];
 

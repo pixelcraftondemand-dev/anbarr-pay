@@ -54,7 +54,7 @@ const fundraiser = (organiserId: string, over: Partial<StoredFundraiser> = {}): 
   id: 'FND-ONE', organiserId, organiserName: 'Person aminata', organiserHandle: '@aminata', title: 'School roof',
   story: 'The roof of our school fell in.', beneficiaryName: 'Aunty Mariama', location: 'Bo', category: 'education',
   goalAmount: 1000, raisedAmount: 100, balance: 0, withdrawnAmount: 100, donationCount: 1, photoVersion: 1,
-  status: 'completed', reportCount: 0, createdAt: at, updatedAt: at, ...over,
+  status: 'completed', reportCount: 0, listed: true, createdAt: at, updatedAt: at, ...over,
 });
 
 const movement = (userId: string, over: Partial<StoredRailMovement> = {}): StoredRailMovement => ({

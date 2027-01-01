@@ -1,49 +1,43 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useBackSteps } from '../../lib/backButton';
-import { api } from '../../lib/api';
+import { api, formatSLE } from '../../lib/api';
 import type { FundraiserCampaign, FundraiserCategory, OpenScreen, WorkspaceSnapshot } from '../../types';
-import { amountFrom, AmountInput, Empty, Field, inputLook, MainButton, Notice, Page, QuietButton, TextButton, Waiting } from '../ui';
+import { amountFrom, AmountInput, Field, inputLook, List, MainButton, Notice, Page, QuietButton, Row, Switch, TextButton } from '../ui';
 import { FundraiserPage } from './FundraiserPage';
+import { FundraiserSearch, NO_FILTERS } from './FundraiserSearch';
 import { CATEGORIES, FundraiserCard, Icon, preparePhoto } from './shared';
 
 interface FundraisersHomeProps {
   snapshot: WorkspaceSnapshot;
   /** Open this fundraiser first: from a shared link the person signed in to give to. */
   first: string | null;
+  /** They came to take money out of it. */
+  takeOut?: boolean;
   onSnapshotUpdate: (snapshot: WorkspaceSnapshot, toast?: string) => void;
   onOpen: OpenScreen;
   onBack: () => void;
 }
 
-/** With this many, people look for a kind. With fewer, they look at all of them. */
-const MANY = 8;
-
 /** Services → Fundraisers: start one, see your own, and find others to give to. */
-export const FundraisersHome: React.FC<FundraisersHomeProps> = ({ snapshot, first, onSnapshotUpdate, onOpen, onBack }) => {
-  const [found, setFound] = useState<{ others: FundraiserCampaign[]; mine: FundraiserCampaign[] } | null>(null);
-  const [problem, setProblem] = useState(false);
-  const [kind, setKind] = useState<FundraiserCategory | null>(null);
+export const FundraisersHome: React.FC<FundraisersHomeProps> = ({ snapshot, first, takeOut = false, onSnapshotUpdate, onOpen, onBack }) => {
+  const [mine, setMine] = useState<FundraiserCampaign[]>([]);
+  /** What they looked for is still there when they come back from one of them. */
+  const [filters, setFilters] = useState(NO_FILTERS);
   const [openId, setOpenId] = useState<string | null>(first);
   const [justStarted, setJustStarted] = useState(false);
+  const [taking, setTaking] = useState(takeOut);
   const [starting, setStarting] = useState(false);
   useBackSteps(openId ? 1 : 0);
 
-  const load = useCallback(async () => {
-    setProblem(false);
-    try {
-      const { campaigns, myCampaigns } = await api.listFundraisers();
-      setFound({ others: campaigns.filter((one) => !one.isOwner), mine: myCampaigns });
-    } catch {
-      setProblem(true);
-    }
+  const load = useCallback(() => {
+    // Without an answer, the list below says what is wrong.
+    api.listFundraisers().then(({ myCampaigns }) => setMine(myCampaigns), () => {});
   }, []);
+  useEffect(load, [load]);
 
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  const open = (id: string, started = false) => {
+  const open = (id: string, { started = false, take = false } = {}) => {
     setJustStarted(started);
+    setTaking(take);
     setOpenId(id);
     window.scrollTo({ top: 0, behavior: 'instant' });
   };
@@ -55,11 +49,12 @@ export const FundraisersHome: React.FC<FundraisersHomeProps> = ({ snapshot, firs
         fundraiserId={openId}
         snapshot={snapshot}
         justCreated={justStarted}
+        takeOut={taking}
         onSnapshotUpdate={onSnapshotUpdate}
         onOpen={onOpen}
         onBack={() => {
           setOpenId(null);
-          void load();
+          load();
         }}
       />
     );
@@ -72,65 +67,37 @@ export const FundraisersHome: React.FC<FundraisersHomeProps> = ({ snapshot, firs
         onStarted={(campaign, next) => {
           setStarting(false);
           onSnapshotUpdate(next);
-          open(campaign.id, true);
+          open(campaign.id, { started: true });
         }}
       />
     );
   }
-
-  const others = found?.others ?? [];
-  const kinds = others.length > MANY ? CATEGORIES.filter(({ id }) => others.some((one) => one.category === id)) : [];
-  const shown = kind ? others.filter((one) => one.category === kind) : others;
 
   return (
     <Page title="Fundraisers" hint="Ask people for help, or help someone." onBack={onBack}>
       <div className="space-y-8">
         <MainButton onClick={() => setStarting(true)}>Start a fundraiser</MainButton>
 
-        {problem ? (
-          <div className="space-y-4">
-            <Notice tone="bad">Fundraisers could not load. Check your internet.</Notice>
-            <QuietButton onClick={() => void load()}>Try again</QuietButton>
-          </div>
-        ) : !found ? (
-          <Waiting>Looking for fundraisers…</Waiting>
-        ) : (
-          <>
-            {found.mine.length > 0 && (
-              <section>
-                <h2 className="mb-3 font-display text-base font-semibold text-ink">Yours</h2>
-                <div className="space-y-4">
-                  {found.mine.map((one) => (
-                    <FundraiserCard key={one.id} campaign={one} onOpen={() => open(one.id)} showStatus />
-                  ))}
+        {mine.length > 0 && (
+          <section>
+            <h2 className="mb-3 font-display text-base font-semibold text-ink">Yours</h2>
+            <div className="space-y-4">
+              {mine.map((one) => (
+                <div key={one.id} className="space-y-3">
+                  <FundraiserCard campaign={one} onOpen={() => open(one.id)} showStatus />
+                  {one.status !== 'taken_down' && (one.availableBalance ?? 0) > 0 && (
+                    <QuietButton onClick={() => open(one.id, { take: true })}>Take out {formatSLE(one.availableBalance ?? 0)}</QuietButton>
+                  )}
                 </div>
-              </section>
-            )}
-            <section>
-              <h2 className="mb-3 font-display text-base font-semibold text-ink">Help someone</h2>
-              {kinds.length > 1 && (
-                <label className="mb-4 block">
-                  <span className="sr-only">Show only</span>
-                  <select value={kind ?? ''} onChange={(e) => setKind((e.target.value || null) as FundraiserCategory | null)} className={inputLook}>
-                    <option value="">All of them</option>
-                    {kinds.map(({ id }) => (
-                      <option key={id}>{id}</option>
-                    ))}
-                  </select>
-                </label>
-              )}
-              {shown.length === 0 ? (
-                <Empty>Nobody else is raising money right now.</Empty>
-              ) : (
-                <div className="space-y-4">
-                  {shown.map((one) => (
-                    <FundraiserCard key={one.id} campaign={one} onOpen={() => open(one.id)} />
-                  ))}
-                </div>
-              )}
-            </section>
-          </>
+              ))}
+            </div>
+          </section>
         )}
+
+        <section>
+          <h2 className="mb-3 font-display text-base font-semibold text-ink">Help someone</h2>
+          <FundraiserSearch filters={filters} onFilters={setFilters} onOpen={open} without={mine} />
+        </section>
       </div>
     </Page>
   );
@@ -151,6 +118,7 @@ const StartFundraiser: React.FC<{
   const [category, setCategory] = useState<FundraiserCategory>('Other');
   const [location, setLocation] = useState('');
   const [endsAt, setEndsAt] = useState('');
+  const [listed, setListed] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -186,6 +154,7 @@ const StartFundraiser: React.FC<{
         beneficiaryName: beneficiary.trim() || undefined,
         location: location.trim() || undefined,
         endsAt: endsAt || undefined,
+        listed,
       });
       // The fundraiser exists now. If the photo does not arrive, it can be added from its page.
       const withPhoto = photo && (await api.uploadFundraiserPhoto(made.campaign.id, photo.file).catch(() => null));
@@ -262,11 +231,21 @@ const StartFundraiser: React.FC<{
           </TextButton>
         )}
 
+        <List>
+          <Row
+            title="Anybody can find it"
+            detail={listed ? 'It is in the public list.' : 'Only people you send the link to see it.'}
+            end={<Switch on={listed} label="Anybody can find it" onChange={() => setListed(!listed)} />}
+          />
+        </List>
+
         {error && <Notice tone="bad">{error}</Notice>}
         <MainButton type="submit" busy={busy && 'Starting…'}>
           Start
         </MainButton>
-        <p className="text-[15px] text-ink-muted">No fee. The money waits on your fundraiser until you move it to your wallet.</p>
+        <p className="text-[15px] text-ink-muted">
+          The money waits on your fundraiser until you take it out. To your wallet is free. To Orange Money or Afrimoney costs 1%.
+        </p>
       </form>
     </Page>
   );

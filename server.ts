@@ -561,12 +561,12 @@ export async function createServerApp(options: AppServerOptions = {}) {
     keySuffix: perAccount,
     message: 'Too many tries with the PIN. Wait a few minutes and try again.',
   });
-  // One address trying PINs across many accounts.
-  const pinLoginAddressLimiter = createRateLimiter({
+  // One address going through many accounts, with a PIN or a fingerprint.
+  const signInAddressLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 300,
-    bucket: 'auth:login-pin-address',
-    message: 'Too many tries with the PIN. Wait a few minutes and try again.',
+    bucket: 'auth:sign-in-address',
+    message: 'Too many tries. Wait a few minutes and try again.',
   });
   const pinVerifyLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
@@ -614,6 +614,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
     bucket: 'auth:otp-verify',
     message: 'Too many tries with the code. Please wait 15 minutes and try again.',
   });
+  // Many buyers on mobile data share one address, so what happens on a payment page is counted for
+  // each payment.
+  const perCheckout = (req: Request) => sanitizeText(req.params.sessionId, 64);
   // Embedded checkout (server/embeddedCheckout.ts). These are per server instance; the hard caps
   // on codes per checkout and per phone or email live in the database.
   const embedIdentifyLimiter = createRateLimiter({
@@ -626,12 +629,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
     windowMs: 15 * 60 * 1000,
     max: 20,
     bucket: 'embed:verify',
+    keySuffix: perCheckout,
     message: 'Too many tries from this device. Wait a few minutes and try again.',
   });
   const embedPayLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 20,
     bucket: 'embed:pay',
+    keySuffix: perCheckout,
     message: 'Too many tries from this device. Wait a few minutes and try again.',
   });
   // Starting a top-up makes a mobile-money code, so it gets its own, tighter limit. Checking on one
@@ -640,12 +645,14 @@ export async function createServerApp(options: AppServerOptions = {}) {
     windowMs: 15 * 60 * 1000,
     max: 8,
     bucket: 'embed:top-up',
+    keySuffix: perCheckout,
     message: 'Too many top-up requests from this device. Wait a few minutes and try again.',
   });
   const embedTopUpStatusLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 400,
     bucket: 'embed:top-up-status',
+    keySuffix: perCheckout,
     message: 'Too many checks from this device. Wait a few minutes and try again.',
   });
   const publicLookupLimiter = createRateLimiter({
@@ -654,13 +661,12 @@ export async function createServerApp(options: AppServerOptions = {}) {
     bucket: 'public:lookup',
     message: 'Too many tries. Wait a moment and try again.',
   });
-  // The checkout page asks every few seconds whether the buyer approved in the app. Counted for each
-  // payment, because many buyers on mobile data share one address.
+  // The checkout page asks every few seconds whether the buyer approved in the app.
   const checkoutPollLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 400,
     bucket: 'gateway:poll',
-    keySuffix: (req) => sanitizeText(req.params.sessionId, 64),
+    keySuffix: perCheckout,
     message: 'Too many checks. Wait a moment and try again.',
   });
   const approvalRequestLimiter = createRateLimiter({
@@ -676,13 +682,12 @@ export async function createServerApp(options: AppServerOptions = {}) {
     keySuffix: perPhone,
     message: 'Too many tries. Wait a moment and try again.',
   });
-  const helpLimiter = createRateLimiter({
-    windowMs: 15 * 60 * 1000,
-    max: 10,
-    bucket: 'help:write',
-    keySuffix: perPhone,
-    message: 'We have your messages. Please wait a few minutes before you write again.',
-  });
+  const helpMessage = 'We have your messages. Please wait a few minutes before you write again.';
+  // People who cannot sign in write here too, so the address they come from has its own limit.
+  const helpLimiters = [
+    createRateLimiter({ windowMs: 15 * 60 * 1000, max: 60, bucket: 'help:address', message: helpMessage }),
+    createRateLimiter({ windowMs: 15 * 60 * 1000, max: 10, bucket: 'help:write', keySuffix: perPhone, message: helpMessage }),
+  ];
   const gatewaySessionCreateLimiter = createRateLimiter({
     windowMs: 5 * 60 * 1000,
     max: 60,
@@ -1008,10 +1013,16 @@ export async function createServerApp(options: AppServerOptions = {}) {
   }
 
   /** `code` tells the app what kind of refusal it is, so only a really wrong PIN counts as one. */
-  async function verifyUserPinWithLockout(
-    user: StoredUser,
-    pin: string,
-  ): Promise<{ ok: true } | { ok: false; status: number; error: string; code: 'no_pin' | 'wrong_pin' | 'pin_wait' | 'pin_blocked' }> {
+  type PinAnswer = { ok: true } | { ok: false; status: number; error: string; code: 'no_pin' | 'wrong_pin' | 'pin_wait' | 'pin_blocked' };
+
+  /** One try at a time for each account, from where the account stands at that moment. */
+  const verifyUserPinWithLockout = (user: StoredUser, pin: string): Promise<PinAnswer> =>
+    db.runInTransaction(async () => {
+      Object.assign(user, await db.getUserById(user.id, { forUpdate: true }));
+      return tryPin(user, pin);
+    });
+
+  async function tryPin(user: StoredUser, pin: string): Promise<PinAnswer> {
     if (!user.pinHash || !user.pinSalt) {
       return { ok: false, status: 400, code: 'no_pin', error: 'You have no PIN yet. Open Anbarr Pay and make one.' };
     }
@@ -1840,6 +1851,22 @@ export async function createServerApp(options: AppServerOptions = {}) {
     });
   }));
 
+  /** Checks a code we sent. Each try is counted first, and the fifth is the last. */
+  async function checkSentCode(key: string, code: string): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+    const record = await db.getPinResetOtp(key);
+    if (!record || Date.now() > Number(record.expires_at)) {
+      await db.deletePinResetOtp(key);
+      return { ok: false, status: 400, error: 'That code is too old. Ask for a new one.' };
+    }
+    if ((await db.incrementPinResetOtpAttempts(key)) > 5) {
+      await db.deletePinResetOtp(key);
+      return { ok: false, status: 429, error: 'Too many wrong codes. Ask for a new one.' };
+    }
+    return verifyPassword(code, record.otp_salt, record.otp_hash)
+      ? { ok: true }
+      : { ok: false, status: 401, error: 'That code is not right. Please try again.' };
+  }
+
   /** Checks the emailed or texted code and uses it up. Answers the request itself when it is wrong. */
   async function consumeContactCode(req: Request, res: Response) {
     const contact = parseAuthContact(req.body?.contact);
@@ -1850,20 +1877,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
 
     const otpKey = `ONB:${contact.channel}:${contact.normalized}`;
-    const record = await db.getPinResetOtp(otpKey);
-    if (!record || Date.now() > Number(record.expires_at)) {
-      await db.deletePinResetOtp(otpKey);
-      res.status(400).json({ error: 'That code is too old. Ask for a new one.' });
-      return null;
-    }
-    if (Number(record.attempts) >= 5) {
-      await db.deletePinResetOtp(otpKey);
-      res.status(429).json({ error: 'Too many wrong codes. Ask for a new one.' });
-      return null;
-    }
-    if (!verifyPassword(code, record.otp_salt, record.otp_hash)) {
-      await db.incrementPinResetOtpAttempts(otpKey);
-      res.status(401).json({ error: 'That code is not right. Please try again.' });
+    const check = await checkSentCode(otpKey, code);
+    if (check.ok === false) {
+      res.status(check.status).json({ error: check.error });
       return null;
     }
     await db.deletePinResetOtp(otpKey);
@@ -2189,7 +2205,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     });
   }));
 
-  app.post('/api/auth/login-pin', pinLoginAddressLimiter, pinLoginLimiter, asyncHandler(async (req, res) => {
+  app.post('/api/auth/login-pin', signInAddressLimiter, pinLoginLimiter, asyncHandler(async (req, res) => {
     const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
     const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
     if (!identifier || !isValidPin(pin)) {
@@ -2357,20 +2373,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
 
     const otp = sanitizeText(req.body?.otp, 12);
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const record = await db.getPinResetOtp(user.id);
-    if (!record || Date.now() > Number(record.expires_at)) {
-      await db.deletePinResetOtp(user.id);
-      res.status(400).json({ error: 'That code is too old. Ask for a new one.' });
-      return;
-    }
-    if (Number(record.attempts) >= 5) {
-      await db.deletePinResetOtp(user.id);
-      res.status(429).json({ error: 'Too many wrong codes. Ask for a new one.' });
-      return;
-    }
-    if (!otp || !verifyPassword(otp, record.otp_salt, record.otp_hash)) {
-      await db.incrementPinResetOtpAttempts(user.id);
-      res.status(401).json({ error: 'That code is not right. Please try again.' });
+    const check = await checkSentCode(user.id, otp);
+    if (check.ok === false) {
+      res.status(check.status).json({ error: check.error });
       return;
     }
     if (!password || !verifyPassword(password, user.passwordSalt, user.passwordHash)) {
@@ -2589,7 +2594,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     }
   }));
 
-  app.post('/api/auth/biometric/login/options', biometricAuthLimiter, asyncHandler(async (req, res) => {
+  app.post('/api/auth/biometric/login/options', signInAddressLimiter, biometricAuthLimiter, asyncHandler(async (req, res) => {
     const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
     const user = identifier ? await db.getUserByEmailOrHandle(identifier) : null;
 
@@ -2624,7 +2629,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     });
   }));
 
-  app.post('/api/auth/biometric/login/verify', biometricAuthLimiter, asyncHandler(async (req, res) => {
+  app.post('/api/auth/biometric/login/verify', signInAddressLimiter, asyncHandler(async (req, res) => {
     const challengeId = sanitizeText(req.body?.challengeId, 64);
     const credentialId = sanitizeText(req.body?.credentialId, 512);
     const clientDataJSON = typeof req.body?.clientDataJSON === 'string' ? req.body.clientDataJSON : '';
@@ -3684,6 +3689,12 @@ export async function createServerApp(options: AppServerOptions = {}) {
       res.status(400).json({ error: 'Enter who you want to pay.' });
       return;
     }
+    // Holding money moved from here to Pay safely. A phone that still has the old page open asked us
+    // to hold it, so it must never be sent straight away.
+    if (req.body?.useEscrow === true) {
+      res.status(409).json({ error: 'Anbarr Pay has changed. Close it and open it again, then use Pay safely. Nothing was taken from your wallet.' });
+      return;
+    }
     // Without a payout rail nobody would actually be paid, so production refuses, as cash-out does.
     const toMobileMoney = mobileMoney.available() && (channel === 'orange' || channel === 'africell');
     if (channel !== 'anbarr' && !toMobileMoney && IS_PROD && !process.env.PAYOUT_RAIL_WEBHOOK_URL?.trim()) {
@@ -3855,6 +3866,16 @@ export async function createServerApp(options: AppServerOptions = {}) {
   }));
 
   // ==================== FEATURES WITH THEIR OWN FILE ====================
+  /** Emails to the owner, at most 20 in a day. Past that somebody is at the console anyway, and the emails that carry people's codes must not run out. */
+  const ownerNotes = () => {
+    let sent: number[] = [];
+    return (title: string, detail: string) => {
+      sent = sent.filter((at) => at > Date.now() - 24 * 60 * 60 * 1000);
+      if (sent.length >= 20) return;
+      sent.push(Date.now());
+      keepAlive(sendOwnerNote(title, detail).catch((err) => console.error('[owner] note not sent:', err instanceof Error ? err.message : err)));
+    };
+  };
   const features: FeatureDeps = {
     db,
     requireAuth,
@@ -3865,8 +3886,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     checkBalanceCap,
     buildSnapshot,
     newId,
-    tellOwner: (title, detail) =>
-      keepAlive(sendOwnerNote(title, detail).catch((err) => console.error('[owner] note not sent:', err instanceof Error ? err.message : err))),
+    tellOwner: ownerNotes(),
   };
 
   app.use('/api/fundraisers', createFundraiserRouter({
@@ -3934,7 +3954,8 @@ export async function createServerApp(options: AppServerOptions = {}) {
   const bills = createBills(features);
   app.use('/api/bills', bills.router);
 
-  const help = createHelp({ ...features, limiter: helpLimiter, getSessionUser });
+  // Anybody can write to Help, so its emails are counted apart from orders that are waiting.
+  const help = createHelp({ ...features, tellOwner: ownerNotes(), limiters: helpLimiters, getSessionUser });
   app.use('/api/help', help.router);
 
   app.use('/api/cards', createCardsRouter({
@@ -5219,7 +5240,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
   }));
 
   // On a phone that knows the buyer, one PIN or one touch signs them in and agrees to the payment.
-  app.post('/api/gateway/sessions/:sessionId/sign-in', pinLoginAddressLimiter, pinLoginLimiter, asyncHandler(async (req, res) => {
+  app.post('/api/gateway/sessions/:sessionId/sign-in', signInAddressLimiter, pinLoginLimiter, asyncHandler(async (req, res) => {
     const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
     const user = identifier ? await db.getUserByEmailOrHandle(identifier) : null;
     if (!user) {

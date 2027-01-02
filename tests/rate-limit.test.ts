@@ -249,3 +249,27 @@ test('IP rate limiter protects login, PIN login, OTP reset, and keeps /api/healt
     await srv.stop();
   }
 });
+
+test('one address cannot go through many accounts with a PIN or a fingerprint', async () => {
+  const srv = await startTestServer();
+  try {
+    let n = 0;
+    const ask = (path: string, body: unknown) =>
+      fetch(`${srv.baseUrl}${path}`, {
+        method: 'POST',
+        // A made-up sign-in on every request must not count as another phone.
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.77', Authorization: `Bearer made-up-${(n += 1)}` },
+        body: JSON.stringify(body),
+      }).then((res) => res.status);
+    for (let i = 0; i < 300; i += 1) {
+      const status = i % 2 === 0
+        ? await ask('/api/auth/biometric/login/options', { identifier: `person${i}@example.com` })
+        : await ask('/api/auth/login-pin', { identifier: `person${i}@example.com`, pin: '4927' });
+      assert.ok(status === 404 || status === 401, String(status));
+    }
+    assert.equal(await ask('/api/auth/biometric/login/options', { identifier: 'one.more@example.com' }), 429);
+    assert.equal(await ask('/api/auth/login-pin', { identifier: 'one.more@example.com', pin: '4927' }), 429);
+  } finally {
+    await srv.stop();
+  }
+});

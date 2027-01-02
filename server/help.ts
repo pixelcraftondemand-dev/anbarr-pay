@@ -20,7 +20,7 @@ const ownMessage = (m: StoredHelpMessage) => ({
 
 interface HelpDeps extends Pick<FeatureDeps, 'requireAuth' | 'newId' | 'tellOwner'> {
   db: AnbarrDatabase;
-  limiter: FeatureDeps['requireAuth'];
+  limiters: Array<FeatureDeps['requireAuth']>;
   getSessionUser: (req: Request) => Promise<StoredUser | null>;
 }
 
@@ -28,8 +28,10 @@ export function createHelp(deps: HelpDeps) {
   const { db } = deps;
   const router = Router();
   const now = () => new Date().toISOString();
+  /** When the owner was last emailed. One email covers ten minutes: the console shows every message. */
+  let told = 0;
 
-  router.post('/', deps.limiter, run(async (req, res) => {
+  router.post('/', ...deps.limiters, run(async (req, res) => {
     const user = await deps.getSessionUser(req);
     const text = cleanText(req.body?.text, 1000, true);
     if (text.length < 5) throw new Refusal('Write what happened, so that we can help.');
@@ -42,7 +44,10 @@ export function createHelp(deps: HelpDeps) {
       createdAt: now(),
     };
     await db.insertHelpMessage(message);
-    deps.tellOwner('Somebody needs help', 'They wrote to you on the Help page. Open Messages in the admin console to read it and answer.');
+    if (Date.now() - told > 10 * 60_000) {
+      told = Date.now();
+      deps.tellOwner('Somebody needs help', 'They wrote to you on the Help page. Open Messages in the admin console to read it and answer.');
+    }
     res.status(201).json({ message: ownMessage(message) });
   }));
 

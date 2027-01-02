@@ -60,3 +60,32 @@ test('somebody who cannot sign in leaves a number to be called on, and nobody re
   assert.match((await desk('GET', '/log')).body.entries[0].detail, /Called \+23277333444/);
   assert.equal((await app.get('/api/admin/messages', aminata)).status, 404, 'a customer never sees the console');
 });
+
+test('many messages from one place are stopped, and the owner gets one email, not one for each', async (t) => {
+  const saved = { key: process.env.RESEND_API_KEY, from: process.env.OTP_FROM_EMAIL, to: process.env.SECURITY_ALERT_EMAIL };
+  const realFetch = globalThis.fetch;
+  const emails: string[] = [];
+  Object.assign(process.env, { RESEND_API_KEY: 're_test_key', OTP_FROM_EMAIL: 'Anbarr Pay <login@anbarrpay.com>', SECURITY_ALERT_EMAIL: 'owner@example.com' });
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (String(url) !== 'https://api.resend.com/emails') return realFetch(url, init);
+    emails.push(JSON.parse(String(init!.body)).subject);
+    return new Response('{}', { status: 200 });
+  }) as typeof fetch;
+  t.after(async () => {
+    globalThis.fetch = realFetch;
+    for (const [k, v] of [['RESEND_API_KEY', saved.key], ['OTP_FROM_EMAIL', saved.from], ['SECURITY_ALERT_EMAIL', saved.to]] as const) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+  const { app } = await start(t);
+  const answers: number[] = [];
+  for (let i = 0; i < 70; i += 1) {
+    // A made-up sign-in on every message must not count as another phone.
+    const res = await app.post('/api/help', null, { text: 'Please call me', phone: '077 333 444' }, { 'X-Forwarded-For': '198.51.100.7', Authorization: `Bearer made-up-${i}` });
+    answers.push(res.status);
+  }
+  assert.equal(answers.filter((s) => s === 201).length, 60);
+  assert.equal(answers.at(-1), 429);
+  assert.deepEqual(emails, ['Somebody needs help']);
+});

@@ -52,7 +52,7 @@ month on its free plan; check current prices before going live.
 
 ## Consent and data
 
-The photo step asks the customer to agree before anything is sent, and explains that photos are stored
-encrypted, seen only by staff checking the ID, and deleted if the check is declined or replaced. Only
-the fields needed for the check are collected. Sierra Leone's data protection law was still a bill when
+The photo step asks the customer to agree before anything is sent, and explains that photos are only for
+checking the ID, seen only by the people who check IDs, and deleted 30 days after an ID is not accepted.
+Only the fields needed for the check are collected. Sierra Leone's data protection law was still a bill when
 this was written; have the wording reviewed before launch.

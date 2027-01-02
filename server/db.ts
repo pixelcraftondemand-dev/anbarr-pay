@@ -4445,12 +4445,15 @@ export class AnbarrDatabase {
     }
   }
 
-  public async incrementPinResetOtpAttempts(userId: string): Promise<void> {
+  /** Counts one try at a code and answers with how many there are now: too many to go on when the code is gone. */
+  public async incrementPinResetOtpAttempts(userId: string): Promise<number> {
     try {
-      await this.conn
+      const rows = await this.conn
         .update(pinResetOtps)
         .set({ attempts: sql`${pinResetOtps.attempts} + 1` })
-        .where(eq(pinResetOtps.userId, userId));
+        .where(eq(pinResetOtps.userId, userId))
+        .returning({ attempts: pinResetOtps.attempts });
+      return rows[0] ? Number(rows[0].attempts) : Infinity;
     } catch (err) {
       this.wrapDbError('incrementPinResetOtpAttempts', err);
     }

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type {
   AnbarrDatabase,
   IdempotencyAcquireResult,
@@ -118,7 +119,7 @@ export class MemoryAnbarrDatabase {
   private settings = new Map<string, string>();
 
   private txQueue: Promise<void> = Promise.resolve();
-  private inTransaction = false;
+  private txScope = new AsyncLocalStorage<true>();
 
   public asAnbarrDatabase(): AnbarrDatabase {
     return this as unknown as AnbarrDatabase;
@@ -651,8 +652,9 @@ export class MemoryAnbarrDatabase {
     return minor / 100;
   }
 
+  /** One after the other, like rows that are locked. Only what is called from inside joins in. */
   public async runInTransaction<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.inTransaction) {
+    if (this.txScope.getStore()) {
       return fn();
     }
 
@@ -664,14 +666,12 @@ export class MemoryAnbarrDatabase {
     await prev;
 
     const snapshot = this.captureSnapshot();
-    this.inTransaction = true;
     try {
-      return await fn();
+      return await this.txScope.run(true, fn);
     } catch (err) {
       this.restoreSnapshot(snapshot);
       throw err;
     } finally {
-      this.inTransaction = false;
       releaseLock();
     }
   }
@@ -759,7 +759,7 @@ export class MemoryAnbarrDatabase {
   }
 
   public async updateUser(user: StoredUser): Promise<void> {
-    if (!this.inTransaction) {
+    if (!this.txScope.getStore()) {
       throw new Error('Financial user balance updates must execute inside an active database transaction.');
     }
     if (Math.round(user.balance * 100) < 0 || Math.round(user.reservedBalance * 100) < 0) {
@@ -890,7 +890,7 @@ export class MemoryAnbarrDatabase {
   /** Test helper: everything stored, as text, to look for details that should be gone. */
   public dump(opts: { except?: string[] } = {}): string {
     const all = Object.entries(this)
-      .filter(([name]) => !['txQueue', 'inTransaction', ...(opts.except ?? [])].includes(name))
+      .filter(([name]) => !['txQueue', 'txScope', ...(opts.except ?? [])].includes(name))
       .map(([name, value]) => [name, value instanceof Map ? Array.from(value.entries()) : value instanceof Set ? [...value] : value]);
     return JSON.stringify(Object.fromEntries(all));
   }
@@ -1572,9 +1572,9 @@ export class MemoryAnbarrDatabase {
     return otp ? clone(otp) : undefined;
   }
 
-  public async incrementPinResetOtpAttempts(userId: string): Promise<void> {
+  public async incrementPinResetOtpAttempts(userId: string): Promise<number> {
     const otp = this.pinResetOtps.get(userId);
-    if (otp) otp.attempts += 1;
+    return otp ? (otp.attempts += 1) : Infinity;
   }
 
   public async deletePinResetOtp(userId: string): Promise<void> {

@@ -100,6 +100,7 @@ export interface EmbedDeps {
     | 'getUserById'
     | 'getUserByEmailExact'
     | 'saveWebAuthnChallenge'
+    | 'runInTransaction'
   >;
   /** Every account on this phone number, in its usual spellings. */
   findAccountsByPhone: (raw: unknown) => Promise<StoredUser[]>;
@@ -367,8 +368,8 @@ export function createEmbeddedCheckout(deps: EmbedDeps) {
     };
   }
 
-  async function loadChallenge(sessionId: string, challengeId: string): Promise<StoredEmbedChallenge> {
-    const challenge = await deps.db.getEmbedChallenge(String(challengeId ?? '').slice(0, 48));
+  async function loadChallenge(sessionId: string, challengeId: string, opts: { forUpdate?: boolean } = {}): Promise<StoredEmbedChallenge> {
+    const challenge = await deps.db.getEmbedChallenge(String(challengeId ?? '').slice(0, 48), opts);
     if (!challenge || challenge.sessionId !== sessionId) throw new EmbedError('That code is not for this checkout. Ask for a new one.', 404);
     return challenge;
   }
@@ -378,25 +379,32 @@ export function createEmbeddedCheckout(deps: EmbedDeps) {
     const code = String(rawCode ?? '').replace(/\s/g, '');
     if (!/^\d{6}$/.test(code)) throw new EmbedError('Enter the 6-digit code.', 400);
     const session = await openSession(sessionId);
-    const challenge = await loadChallenge(session.id, challengeId);
-    if (challenge.verifiedAt) throw new EmbedError('That code was already used. Ask for a new one.', 409);
-    if (now() > Date.parse(challenge.expiresAt)) throw new EmbedError('That code has expired. Ask for a new one.', 410);
-    if (challenge.attempts >= EMBED_CODE_ATTEMPTS) throw new EmbedError('Too many wrong codes. Ask for a new one.', 429);
+    // One try at a time, so each one is counted.
+    const answer = await deps.db.runInTransaction(async () => {
+      const challenge = await loadChallenge(session.id, challengeId, { forUpdate: true });
+      if (challenge.verifiedAt) throw new EmbedError('That code was already used. Ask for a new one.', 409);
+      if (now() > Date.parse(challenge.expiresAt)) throw new EmbedError('That code has expired. Ask for a new one.', 410);
+      if (challenge.attempts >= EMBED_CODE_ATTEMPTS) throw new EmbedError('Too many wrong codes. Ask for a new one.', 429);
 
-    const user = challenge.userId ? await deps.db.getUserById(challenge.userId) : null;
-    if (!user || deps.isClosed(user) || !deps.checkCode(code, challenge.codeSalt, challenge.codeHash)) {
-      challenge.attempts += 1;
+      const user = challenge.userId ? await deps.db.getUserById(challenge.userId) : null;
+      if (!user || deps.isClosed(user) || !deps.checkCode(code, challenge.codeSalt, challenge.codeHash)) {
+        challenge.attempts += 1;
+        await deps.db.updateEmbedChallenge(challenge);
+        return { left: EMBED_CODE_ATTEMPTS - challenge.attempts };
+      }
+
+      const token = crypto.randomBytes(32).toString('hex');
+      challenge.tokenHash = sha256(token);
+      challenge.verifiedAt = new Date(now()).toISOString();
+      challenge.expiresAt = new Date(now() + EMBED_TOKEN_TTL_MS).toISOString();
       await deps.db.updateEmbedChallenge(challenge);
-      const left = EMBED_CODE_ATTEMPTS - challenge.attempts;
-      if (left <= 0) throw new EmbedError('Too many wrong codes. Ask for a new one.', 429);
-      throw new EmbedError(`That code is not right. ${left} ${left === 1 ? 'try' : 'tries'} left.`, 401);
+      return { token, user };
+    });
+    if (!answer.user) {
+      if (answer.left <= 0) throw new EmbedError('Too many wrong codes. Ask for a new one.', 429);
+      throw new EmbedError(`That code is not right. ${answer.left} ${answer.left === 1 ? 'try' : 'tries'} left.`, 401);
     }
-
-    const token = crypto.randomBytes(32).toString('hex');
-    challenge.tokenHash = sha256(token);
-    challenge.verifiedAt = new Date(now()).toISOString();
-    challenge.expiresAt = new Date(now() + EMBED_TOKEN_TTL_MS).toISOString();
-    await deps.db.updateEmbedChallenge(challenge);
+    const { token, user } = answer;
     await deps.recordSecurityEvent(user.id, 'login_success', 'system', 'success',
       `Confirmed a one-time code to pay ${session.merchantName} (${session.id}) inside its page`);
     return { token, payer: await payerWithTopUp(user, session) };

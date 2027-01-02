@@ -137,6 +137,7 @@ function harness(
       getUserById: async (id: string) => users.find((u) => u.id === id) ?? null,
       getUserByEmailExact: async (email: string) => users.find((u) => u.email === email) ?? null,
       saveWebAuthnChallenge: async () => {},
+      runInTransaction: <T>(fn: () => Promise<T>) => fn(),
     } as unknown as EmbedDeps['db'],
     findAccountsByPhone: async (raw) => users.filter((u) => u.phone === raw),
     normalizePhone: (raw) => {

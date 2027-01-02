@@ -124,3 +124,15 @@ test('two taps at once pay the seller once', async (t) => {
   assert.deepEqual(both.map((r) => r.status).sort(), [200, 409]);
   assert.equal(await app.balance(seller), 90);
 });
+
+test('a phone that still shows the old Send page never sends money it was asked to hold', async (t) => {
+  const { app, buyer, seller } = await start(t);
+  const sent = await app.post('/api/transfers', buyer, {
+    amount: 40, channel: 'anbarr', recipient: '@mo_kamara', note: 'Rice', useEscrow: true,
+    scaToken: await app.confirm(buyer, 'transfer', '@mo_kamara', 40),
+  });
+  assert.equal(sent.status, 409);
+  assert.match(sent.body.error, /open it again.*Pay safely/);
+  assert.equal(await app.balance(buyer), 500, 'nothing moved');
+  assert.equal(await app.balance(seller), 0);
+});

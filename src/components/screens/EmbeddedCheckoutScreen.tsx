@@ -1,29 +1,35 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { api, formatSLE, ussdCodeIn, type EmbedPayer, type MobileMoneyMovement } from '../../lib/api';
-import { captureAssertionFromOptions } from '../../lib/webauthn';
-import { CodeStep } from '../modals/AddMoneyFlow';
+import { api, ApiError, formatSLE, NoConnectionError, type EmbedPayer, type MobileMoneyMovement } from '../../lib/api';
+import { answerWithFinger, FingerprintError, phoneHasFingerprint } from '../../lib/webauthn';
 import type { GatewayCheckoutSession } from '../../types';
+import { CheckoutHead, CheckoutState, OrderAmount, whoHasIt } from '../checkoutParts';
+import { DialCode, howToApprove, useSecondsLeft } from '../modals/AddMoneyFlow';
+import { PinPad } from '../PinPad';
+import { Face, Field, inputLook, MainButton, Notice, TextButton, Waiting } from '../ui';
 
 /**
  * The checkout a shop shows inside its own page (anbarrpay.com/embed/checkout/:sessionId).
  *
  * The buyer types the phone or email of their Anbarr Pay account, types the code we send them, then
- * confirms with their PIN or passkey. If their balance is short, they can add exactly the difference
- * from Orange Money or Afrimoney right here (one code to dial), then confirm as usual, without
- * leaving the shop. Everything they type goes to Anbarr Pay only: the shop's page
- * around this frame cannot read it. The frame never signs in to the account and keeps nothing.
+ * confirms with their PIN or fingerprint. If their balance is short, they can add exactly the
+ * difference from Orange Money or Afrimoney right here (one code to dial), then confirm as usual,
+ * without leaving the shop. Everything they type goes to Anbarr Pay only: the shop's page around
+ * this frame cannot read it. The frame never signs in to the account and keeps nothing.
  *
  * Messages to the shop go only to the origin the shop named when it created the checkout, and the
  * shop must still check the payment on its own server (its webhook), never trust a message alone.
+ *
+ * The shop makes the frame as tall as this page says it is, so nothing here may stick to the screen
+ * or take its size from it.
  */
 
 type Step = 'loading' | 'error' | 'identify' | 'code' | 'confirm' | 'paid';
-type HostMessage =
-  | 'anbarr:embed.ready'
-  | 'anbarr:embed.resize'
-  | 'anbarr:payment.success'
-  | 'anbarr:payment.close'
-  | 'anbarr:payment.error';
+type HostMessage = 'anbarr:embed.ready' | 'anbarr:embed.resize' | 'anbarr:payment.success' | 'anbarr:payment.close';
+
+/** Before another code can be asked for, so nobody uses up the few they get. */
+const WAIT_FOR_CODE = 30;
+
+const wrong = (err: unknown) => (err instanceof Error && err.message ? err.message : 'That did not work. Please try again.');
 
 export function EmbeddedCheckoutScreen({ sessionId }: { sessionId: string }) {
   const [step, setStep] = useState<Step>('loading');
@@ -34,16 +40,17 @@ export function EmbeddedCheckoutScreen({ sessionId }: { sessionId: string }) {
   const [identifier, setIdentifier] = useState('');
   const [challengeId, setChallengeId] = useState('');
   const [sentMessage, setSentMessage] = useState('');
+  const [resendIn, setResendIn] = useState(0);
   const [code, setCode] = useState('');
   const [token, setToken] = useState('');
   const [payer, setPayer] = useState<EmbedPayer | null>(null);
   const [pin, setPin] = useState('');
-  const [reference, setReference] = useState<string | null>(null);
+  const [hasFinger, setHasFinger] = useState(false);
   const [topUp, setTopUp] = useState<MobileMoneyMovement | null>(null);
-  const [topUpAdded, setTopUpAdded] = useState<number | null>(null);
+  const [added, setAdded] = useState<number | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
 
-  const post = useCallback(
+  const tellShop = useCallback(
     (type: HostMessage, data?: unknown) => {
       const target = session?.parentOrigin;
       if (!target || window.parent === window) return;
@@ -53,46 +60,57 @@ export function EmbeddedCheckoutScreen({ sessionId }: { sessionId: string }) {
   );
 
   useEffect(() => {
-    let active = true;
-    api
-      .getGatewaySession(sessionId)
-      .then(({ session: s }) => {
-        if (!active) return;
-        setSession(s);
-        if (s.status === 'paid') setStep('paid');
-        else if (s.status !== 'open') {
-          setError('This checkout is no longer open. Go back to the shop and start again.');
+    let gone = false;
+    void phoneHasFingerprint().then((can) => !gone && setHasFinger(can));
+    api.getGatewaySession(sessionId).then(
+      ({ session: found }) => {
+        if (gone) return;
+        setSession(found);
+        if (found.status === 'paid') setStep('paid');
+        else if (found.status === 'open') setStep('identify');
+        else {
+          setError('This payment is no longer open.');
           setStep('error');
-        } else setStep('identify');
-      })
-      .catch((err: Error) => {
-        if (!active) return;
-        setError(err.message || 'We could not open this checkout.');
+        }
+      },
+      (err: unknown) => {
+        if (gone) return;
+        setError(wrong(err));
         setStep('error');
-      });
+      },
+    );
     return () => {
-      active = false;
+      gone = true;
     };
   }, [sessionId]);
 
   // Tell the shop we are ready, and keep the frame as tall as its content.
   useEffect(() => {
     if (!session) return;
-    post('anbarr:embed.ready');
+    tellShop('anbarr:embed.ready');
     const node = rootRef.current;
     if (!node || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(() => post('anbarr:embed.resize', { height: Math.ceil(node.scrollHeight) }));
+    const observer = new ResizeObserver(() => tellShop('anbarr:embed.resize', { height: Math.ceil(node.scrollHeight) }));
     observer.observe(node);
     return () => observer.disconnect();
-  }, [session, post]);
+  }, [session, tellShop]);
+
+  useEffect(() => {
+    if (resendIn <= 0) return;
+    const timer = window.setTimeout(() => setResendIn((left) => left - 1), 1000);
+    return () => window.clearTimeout(timer);
+  }, [resendIn]);
 
   const run = async (work: () => Promise<void>) => {
+    if (busy) return;
     setBusy(true);
     setError(null);
     try {
       await work();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Something went wrong. Try again.');
+      setPin('');
+      // Closing the phone's fingerprint window is a choice: the PIN is right here.
+      if (!(err instanceof FingerprintError && err.problem === 'cancelled')) setError(wrong(err));
     } finally {
       setBusy(false);
     }
@@ -103,36 +121,46 @@ export function EmbeddedCheckoutScreen({ sessionId }: { sessionId: string }) {
       const res = await api.embedIdentify(sessionId, identifier.trim());
       setChallengeId(res.challengeId);
       setSentMessage(res.message);
+      setResendIn(WAIT_FOR_CODE);
       setCode('');
       setStep('code');
     });
 
-  const checkCode = () =>
+  const checkCode = (typed: string) =>
     run(async () => {
-      const res = await api.embedVerify(sessionId, challengeId, code.trim());
+      const res = await api.embedVerify(sessionId, challengeId, typed);
       setToken(res.token);
       setPayer(res.payer);
       setStep('confirm');
     });
 
-  const finish = (res: { reference: string | null; transactionId: string | null }) => {
-    setReference(res.reference);
+  const finish = (reference: string | null, transactionId: string | null) => {
     setPin('');
     setToken('');
     setStep('paid');
-    post('anbarr:payment.success', { sessionId, reference: res.reference, transactionId: res.transactionId });
+    tellShop('anbarr:payment.success', { sessionId, reference, transactionId });
   };
 
-  const payWithPin = () =>
+  const pay = (proof: () => Promise<Parameters<typeof api.embedPay>[1]>) =>
     run(async () => {
-      finish(await api.embedPay(sessionId, { challengeId, token, method: 'pin', pin: pin.trim() }));
+      const agreed = await proof();
+      try {
+        const res = await api.embedPay(sessionId, agreed);
+        finish(res.reference, res.transactionId);
+      } catch (err) {
+        // The answer can get lost on the way back, and the order itself knows whether it is paid.
+        const now = await api.getGatewaySession(sessionId).catch(() => null);
+        if (now?.session.status !== 'paid') throw err;
+        finish(now.session.reference ?? null, now.session.transactionId ?? null);
+      }
     });
 
-  const payWithPasskey = () =>
-    run(async () => {
-      const { challengeId: webauthnId, options } = await api.embedPasskeyOptions(sessionId, challengeId, token);
-      const passkey = await captureAssertionFromOptions(webauthnId, options);
-      finish(await api.embedPay(sessionId, { challengeId, token, method: 'passkey', passkey }));
+  const payWithPin = (typed: string) => pay(async () => ({ challengeId, token, method: 'pin', pin: typed }));
+
+  const payWithFinger = () =>
+    pay(async () => {
+      const { challengeId: fingerId, options } = await api.embedPasskeyOptions(sessionId, challengeId, token);
+      return { challengeId, token, method: 'passkey', passkey: await answerWithFinger(fingerId, options) };
     });
 
   const startTopUp = () =>
@@ -151,22 +179,18 @@ export function EmbeddedCheckoutScreen({ sessionId }: { sessionId: string }) {
         const res = await api.embedTopUpStatus(sessionId, challengeId, token, topUp.id);
         if (stopped) return;
         if (res.topUp.status === 'completed') {
-          stopped = true;
-          window.clearInterval(timer);
           setPayer(res.payer);
-          setTopUpAdded(res.topUp.amount);
+          setAdded(res.topUp.amount);
           setTopUp(null);
         } else if (res.topUp.status !== topUp.status) {
           setTopUp(res.topUp);
         }
       } catch (err) {
-        // Mobile data drops often: keep asking. Anything else (the checkout closed, the token ran
-        // out) stops here and says why.
-        if (err instanceof TypeError) return;
-        stopped = true;
-        window.clearInterval(timer);
+        // Mobile data drops often: keep asking. A clear no (the checkout closed, the time ran out)
+        // stops here and says why.
+        if (stopped || err instanceof NoConnectionError || (err instanceof ApiError && !err.explained)) return;
         setTopUp(null);
-        setError(err instanceof Error ? err.message : 'Something went wrong. Try again.');
+        setError(wrong(err));
       }
     }, 4000);
     return () => {
@@ -177,7 +201,7 @@ export function EmbeddedCheckoutScreen({ sessionId }: { sessionId: string }) {
 
   const startOver = () => {
     setTopUp(null);
-    setTopUpAdded(null);
+    setAdded(null);
     setStep('identify');
     setChallengeId('');
     setCode('');
@@ -187,222 +211,218 @@ export function EmbeddedCheckoutScreen({ sessionId }: { sessionId: string }) {
     setError(null);
   };
 
-  const input =
-    'w-full rounded-2xl border border-border bg-surface px-4 py-3 text-base text-ink placeholder:text-ink-subtle focus:outline-none focus:ring-2 focus:ring-primary/40';
-  const primary =
-    'w-full rounded-2xl bg-primary hover:bg-primary-hover text-on-primary font-semibold py-3 text-sm disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed';
-  const quiet = 'text-xs font-semibold text-primary cursor-pointer disabled:opacity-50';
+  const bad = error && <Notice tone="bad">{error}</Notice>;
 
-  return (
-    <div ref={rootRef} className="bg-surface text-ink p-3">
-      <div className="w-full max-w-md mx-auto bg-surface-card border border-border rounded-3xl overflow-hidden">
-        <div className="bg-hero text-on-hero px-4 py-3 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2 min-w-0">
-            <img src="/icon.svg" alt="" className="w-7 h-7 rounded-lg shrink-0" />
-            <div className="font-display text-sm font-bold truncate">Pay with Anbarr Pay</div>
+  const todo = (order: GatewayCheckoutSession) => {
+    if (step === 'identify') {
+      return (
+        <form
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void sendCode();
+          }}
+        >
+          <Field id="buyer" label="Your phone number or email" hint="The one on your Anbarr Pay account">
+            <input
+              id="buyer"
+              className={inputLook}
+              value={identifier}
+              onChange={(e) => {
+                setIdentifier(e.target.value);
+                setError(null);
+              }}
+              autoComplete="username"
+              autoCapitalize="none"
+              spellCheck={false}
+              inputMode="email"
+              placeholder="076 123456"
+              maxLength={120}
+            />
+          </Field>
+          {bad}
+          <MainButton type="submit" missing={identifier.trim().length < 5 && 'Type your phone number or email.'} busy={busy && 'One moment…'}>
+            Continue
+          </MainButton>
+        </form>
+      );
+    }
+
+    if (step === 'code') {
+      return (
+        <form
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void checkCode(code);
+          }}
+        >
+          <Field id="buyer-code" label="Type the code we sent you" hint={sentMessage}>
+            <input
+              id="buyer-code"
+              className={`${inputLook} tabular-nums`}
+              value={code}
+              onChange={(e) => {
+                const typed = e.target.value.replace(/\D/g, '').slice(0, 6);
+                setCode(typed);
+                setError(null);
+                if (typed.length === 6 && typed !== code) void checkCode(typed);
+              }}
+              autoComplete="one-time-code"
+              inputMode="numeric"
+              autoFocus
+            />
+          </Field>
+          {bad}
+          <MainButton type="submit" missing={code.length < 6 && 'Type all 6 digits.'} busy={busy && 'Checking…'}>
+            Continue
+          </MainButton>
+          <p className="text-center">
+            <TextButton className="tabular-nums" disabled={busy || resendIn > 0} onClick={() => void sendCode()}>
+              {resendIn > 0 ? `Send it again in ${resendIn} s` : 'Send it again'}
+            </TextButton>
+            <TextButton disabled={busy} onClick={startOver}>
+              Change the number
+            </TextButton>
+          </p>
+        </form>
+      );
+    }
+
+    if (!payer) return null;
+    return (
+      <div className="space-y-5">
+        <div className="flex items-center gap-3">
+          <Face name={payer.firstName} />
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-[17px] leading-snug font-semibold text-ink">{payer.firstName}</p>
+            <p className="truncate text-[15px] text-ink-muted">{payer.handle}</p>
           </div>
-          {step !== 'paid' && (
-            <button
-              type="button"
-              onClick={() => post('anbarr:payment.close')}
-              className="text-xs font-semibold text-white/80 hover:text-white cursor-pointer"
-            >
-              Cancel
-            </button>
-          )}
+          <TextButton disabled={busy} onClick={startOver}>
+            Not you?
+          </TextButton>
         </div>
 
-        <div className="p-4 space-y-4">
-          {session && (
-            <div className="flex items-start justify-between gap-3 p-3 rounded-2xl bg-surface-muted border border-border">
-              <div className="min-w-0">
-                <div className="text-xs text-ink-muted truncate">Pay {session.merchantName}</div>
-                <div className="text-sm font-semibold truncate">{session.title}</div>
-                {session.escrow && (
-                  <div className="text-[11px] text-ink-muted mt-1">
-                    Held by Anbarr Pay until you receive your order.
-                  </div>
-                )}
-              </div>
-              <div className="font-display text-lg font-bold tabular-nums shrink-0">{formatSLE(session.amount)}</div>
-            </div>
-          )}
-
-          {step === 'loading' && <p className="text-sm text-ink-muted py-6 text-center">Opening your checkout…</p>}
-
-          {step === 'error' && (
-            <div className="py-4 text-center space-y-2">
-              <p className="text-sm font-semibold">We could not open this checkout</p>
-              <p className="text-xs text-ink-muted">{error}</p>
-              <p className="text-xs text-ink-muted">No money has left your wallet.</p>
-            </div>
-          )}
-
-          {step === 'identify' && (
-            <form
-              className="space-y-3"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void sendCode();
-              }}
-            >
-              <label className="block space-y-1.5">
-                <span className="text-xs font-semibold text-ink-muted">Phone number or email of your Anbarr Pay account</span>
-                <input
-                  className={input}
-                  value={identifier}
-                  onChange={(e) => setIdentifier(e.target.value)}
-                  autoComplete="username"
-                  inputMode="email"
-                  placeholder="076 123 456 or you@example.com"
-                  maxLength={120}
-                  required
-                />
-              </label>
-              <button type="submit" className={primary} disabled={busy || identifier.trim().length < 5}>
-                {busy ? 'Sending…' : 'Send me a code'}
-              </button>
-            </form>
-          )}
-
-          {step === 'code' && (
-            <form
-              className="space-y-3"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void checkCode();
-              }}
-            >
-              <p className="text-xs text-ink-muted">{sentMessage}</p>
-              <input
-                className={`${input} tracking-[0.4em] text-center font-mono`}
-                value={code}
-                onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                autoComplete="one-time-code"
-                inputMode="numeric"
-                placeholder="000000"
-                aria-label="6-digit code"
-                required
-              />
-              <button type="submit" className={primary} disabled={busy || code.length !== 6}>
-                {busy ? 'Checking…' : 'Continue'}
-              </button>
-              <div className="flex justify-between">
-                <button type="button" className={quiet} onClick={startOver} disabled={busy}>
-                  Use another number or email
-                </button>
-                <button type="button" className={quiet} onClick={() => void sendCode()} disabled={busy}>
-                  Send a new code
-                </button>
-              </div>
-            </form>
-          )}
-
-          {step === 'confirm' && payer && session && (
-            <div className="space-y-3">
-              <p className="text-sm">
-                Hi {payer.firstName} <span className="text-ink-muted">({payer.handle})</span>
-              </p>
-              {topUpAdded !== null && payer.enoughBalance && (
-                <p role="status" className="p-3 rounded-xl bg-success-soft text-xs font-medium text-ink">
-                  {formatSLE(topUpAdded)} added to your wallet. Now confirm the payment.
-                </p>
-              )}
-              {!payer.enoughBalance && topUp ? (
-                <CodeStep
-                  movement={topUp}
-                  code={ussdCodeIn(topUp.payerInstruction)}
-                  onNewCode={() => void startTopUp()}
-                  onClose={() => setTopUp(null)}
-                  closeLabel="Back"
-                />
-              ) : !payer.enoughBalance && payer.canTopUp ? (
-                <div className="space-y-3">
-                  <p role="status" className="p-3 rounded-xl bg-warning-soft text-xs font-medium text-ink leading-relaxed">
-                    You need {formatSLE(payer.shortBy)} more to pay this order. Add it from Orange Money or Afrimoney here:
-                    you dial one code, approve with your mobile money PIN, and come straight back to pay.
-                  </p>
-                  <button type="button" className={primary} onClick={() => void startTopUp()} disabled={busy}>
-                    {busy ? 'Getting your code…' : `Add ${formatSLE(payer.shortBy)} from mobile money`}
-                  </button>
-                </div>
-              ) : !payer.enoughBalance ? (
-                <div className="space-y-2">
-                  <p className="text-xs text-danger">
-                    {payer.topUpBlocked ||
-                      `Your balance is ${formatSLE(payer.shortBy)} short for this order. Add money in your Anbarr Pay app, then try again here.`}
-                  </p>
-                  <button type="button" className={quiet} onClick={startOver}>
-                    Start again
-                  </button>
-                </div>
-              ) : !payer.hasPin && !payer.hasPasskey ? (
-                <p className="text-xs text-danger">
-                  Set a PIN in your Anbarr Pay app first, then come back to pay.
-                </p>
-              ) : (
-                <form
-                  className="space-y-3"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void payWithPin();
-                  }}
-                >
-                  {payer.hasPin && (
+        {!payer.enoughBalance && topUp ? (
+          <AddWhatIsMissing movement={topUp} busy={busy} problem={error} onAgain={() => void startTopUp()} />
+        ) : !payer.enoughBalance && payer.canTopUp ? (
+          <>
+            <p className="text-center text-lg text-balance text-ink">Add {formatSLE(payer.shortBy)} from Orange Money or Afrimoney and you can pay.</p>
+            {bad}
+            <MainButton busy={busy && 'One moment…'} onClick={() => void startTopUp()}>
+              Add {formatSLE(payer.shortBy)}
+            </MainButton>
+          </>
+        ) : !payer.enoughBalance ? (
+          <Notice tone="careful">
+            {payer.topUpBlocked || `You need ${formatSLE(payer.shortBy)} more. Add it in your Anbarr Pay app, then start again here.`}
+          </Notice>
+        ) : !payer.hasPin && !payer.hasPasskey ? (
+          <Notice tone="careful">You have no PIN yet. Open your Anbarr Pay app and choose one, then start again here.</Notice>
+        ) : (
+          <>
+            {payer.hasPin ? (
+              <PinPad
+                value={pin}
+                onChange={(next) => {
+                  setPin(next);
+                  setError(null);
+                }}
+                onComplete={(typed) => void payWithPin(typed)}
+                disabled={busy}
+                error={error}
+                label={
+                  busy ? (
+                    'One moment…'
+                  ) : added !== null ? (
                     <>
-                      <label className="block space-y-1.5">
-                        <span className="text-xs font-semibold text-ink-muted">
-                          Enter your Anbarr Pay PIN to pay {formatSLE(session.amount)}
-                        </span>
-                        <input
-                          className={`${input} tracking-[0.4em] text-center`}
-                          type="password"
-                          value={pin}
-                          onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                          autoComplete="off"
-                          inputMode="numeric"
-                          aria-label="PIN"
-                        />
-                      </label>
-                      <button type="submit" className={primary} disabled={busy || pin.length < 4}>
-                        {busy ? 'Paying…' : `Pay ${formatSLE(session.amount)}`}
-                      </button>
+                      <span className="font-semibold text-ink">{formatSLE(added)} added.</span> Enter your PIN to pay.
                     </>
-                  )}
-                  {payer.hasPasskey && (
-                    <button
-                      type="button"
-                      className={payer.hasPin ? `${quiet} w-full text-center` : primary}
-                      onClick={() => void payWithPasskey()}
-                      disabled={busy}
-                    >
-                      Pay with fingerprint or passkey
-                    </button>
-                  )}
-                </form>
-              )}
+                  ) : (
+                    'Enter your PIN to pay. No fee.'
+                  )
+                }
+                onFingerprint={payer.hasPasskey && hasFinger ? () => void payWithFinger() : undefined}
+              />
+            ) : (
+              <>
+                {bad}
+                <MainButton busy={busy && 'One moment…'} onClick={() => void payWithFinger()}>
+                  Pay with your fingerprint
+                </MainButton>
+              </>
+            )}
+          </>
+        )}
+        <p className="text-center text-[15px] text-ink-muted">{order.merchantName} never sees your PIN.</p>
+      </div>
+    );
+  };
+
+  return (
+    // The PIN keys take their size from the room there is, and here the frame grows with them.
+    <div ref={rootRef} style={{ '--frame-room': '680px' } as React.CSSProperties} className="bg-surface-card pb-6 text-ink">
+      <div className="mx-auto w-full max-w-md">
+        <CheckoutHead onClose={session && step !== 'paid' ? () => tellShop('anbarr:payment.close') : undefined} />
+        <div className="px-5">
+          {step === 'loading' && (
+            <div className="py-16">
+              <Waiting>One moment…</Waiting>
             </div>
           )}
-
-          {step === 'paid' && (
-            <div className="py-4 text-center space-y-2">
-              <p className="font-display text-base font-bold">Payment sent</p>
-              {session?.escrow ? (
-                <p className="text-xs text-ink-muted">
-                  Anbarr Pay holds it until you confirm you received your order.
-                </p>
-              ) : null}
-              {reference && <p className="text-[11px] font-mono text-ink-subtle">Order ref: {reference}</p>}
-            </div>
+          {step === 'error' && (
+            <CheckoutState icon="error" tone="bad" title="We could not open this payment" detail={`${error} No money was taken. Go back to the shop and try again.`} />
           )}
-
-          {error && step !== 'error' && <p className="text-xs text-danger" role="alert">{error}</p>}
-
-          <p className="text-[11px] text-ink-subtle text-center">
-            You are typing into Anbarr Pay. {session?.merchantName || 'The shop'} cannot see your code or PIN.
-          </p>
+          {step === 'paid' && session && (
+            <CheckoutState icon="check" tone="good" title={`${formatSLE(session.amount)} paid`} detail={whoHasIt(session)} />
+          )}
+          {session && (step === 'identify' || step === 'code' || step === 'confirm') && (
+            <>
+              <OrderAmount order={session} />
+              <div className="mt-4 border-t border-border pt-4">{todo(session)}</div>
+            </>
+          )}
         </div>
       </div>
     </div>
   );
 }
+
+interface AddWhatIsMissingProps {
+  movement: MobileMoneyMovement;
+  busy: boolean;
+  problem: string | null;
+  onAgain: () => void;
+}
+
+/** The code to dial. The page goes on to the PIN by itself when the money is there. */
+const AddWhatIsMissing: React.FC<AddWhatIsMissingProps> = ({ movement, busy, problem, onAgain }) => {
+  const left = useSecondsLeft(movement);
+  if (movement.status === 'failed' || left === 0) {
+    return (
+      <div className="space-y-4">
+        <Notice tone="careful">
+          {movement.status === 'failed'
+            ? 'That did not go through. No money was taken.'
+            : 'This code no longer works. If you already approved it, this page goes on by itself in a moment.'}
+        </Notice>
+        {problem && <Notice tone="bad">{problem}</Notice>}
+        <MainButton busy={busy && 'One moment…'} onClick={onAgain}>
+          Get a new code
+        </MainButton>
+      </div>
+    );
+  }
+  const { title, hint } = howToApprove(movement);
+  return (
+    <div className="space-y-4">
+      <div className="text-center">
+        <h2 className="font-display text-xl font-bold text-ink">{title}</h2>
+        <p className="mt-1 text-base text-ink-muted">{hint}</p>
+      </div>
+      <DialCode movement={movement} left={left} />
+      {/* Some shops do not let what is in their page open the phone's dialler. */}
+      <p className="text-center text-[15px] text-ink-muted md:hidden">Nothing opens? Copy the code and dial it yourself.</p>
+    </div>
+  );
+};

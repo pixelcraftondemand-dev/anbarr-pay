@@ -1,7 +1,11 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type {
   AnbarrDatabase,
   IdempotencyAcquireResult,
   ScaAuthRecord,
+  StoredAgent,
+  StoredBill,
+  StoredHelpMessage,
   StoredCard,
   StoredCheckoutSession,
   StoredFundraiser,
@@ -31,8 +35,9 @@ import type {
   StoredWebhookDelivery,
   StoredWebhookEndpoint,
   WebAuthnChallengeRecord,
+  WithOwner,
 } from '../../server/db';
-import { emptyAccountShell, isClosedAccount, type ClosedAccount } from '../../server/db';
+import { emptyAccountShell, isClosedAccount, toMinor, walletPulse, type ClosedAccount, type WalletPulse } from '../../server/db';
 import { hashSha256 } from '../../server/security';
 import { inDirectory, sortDirectory, type DirectoryQuery } from '../../server/fundraiserDirectory';
 
@@ -108,9 +113,13 @@ export class MemoryAnbarrDatabase {
   private osusu = { groups: [] as StoredOsusuGroup[], members: [] as StoredOsusuMember[], payments: [] as StoredOsusuPayment[] };
 
   private closedAccounts = new Map<string, ClosedAccount>();
+  private agents = new Map<string, StoredAgent>();
+  private bills = new Map<string, StoredBill>();
+  private helpMessages = new Map<string, StoredHelpMessage>();
+  private settings = new Map<string, string>();
 
   private txQueue: Promise<void> = Promise.resolve();
-  private inTransaction = false;
+  private txScope = new AsyncLocalStorage<true>();
 
   public asAnbarrDatabase(): AnbarrDatabase {
     return this as unknown as AnbarrDatabase;
@@ -136,6 +145,10 @@ export class MemoryAnbarrDatabase {
       pinResetOtps: clone(Array.from(this.pinResetOtps.entries())),
       pinResetTokens: clone(Array.from(this.pinResetTokens.entries())),
       securityEvents: clone(this.securityEvents),
+      agents: clone(Array.from(this.agents.entries())),
+      bills: clone(Array.from(this.bills.entries())),
+      helpMessages: clone(Array.from(this.helpMessages.entries())),
+      settings: clone(Array.from(this.settings.entries())),
     };
   }
 
@@ -158,11 +171,20 @@ export class MemoryAnbarrDatabase {
     this.pinResetOtps = new Map(snap.pinResetOtps);
     this.pinResetTokens = new Map(snap.pinResetTokens);
     this.securityEvents = snap.securityEvents;
+    this.agents = new Map(snap.agents);
+    this.bills = new Map(snap.bills);
+    this.helpMessages = new Map(snap.helpMessages);
+    this.settings = new Map(snap.settings);
   }
 
   public async updateTransactionStatus(id: string, status: StoredTransaction['status']): Promise<void> {
     const tx = this.transactions.get(id);
     if (tx) this.transactions.set(id, { ...tx, status });
+  }
+
+  public async setReceiptToken(id: string, receiptToken: string): Promise<void> {
+    const tx = this.transactions.get(id);
+    if (tx) this.transactions.set(id, { ...tx, receiptToken });
   }
 
   // ---------------- mobile-money rail movements ----------------
@@ -244,15 +266,39 @@ export class MemoryAnbarrDatabase {
       .map((m) => clone(m));
   }
 
-  public async listWaitingCollections(beforeIso: string, limit = 50, where: { userId?: string; sessionId?: string } = {}): Promise<StoredRailMovement[]> {
+  public async getWalletPulse(userId: string): Promise<WalletPulse | null> {
+    const u = this.users.get(userId);
+    if (!u) return null;
+    const payments = Array.from(this.transactions.values()).filter((t) => t.userId === userId);
+    const newest = [...payments].sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+    const latest = (stamps: string[]) => stamps.sort().at(-1);
+    const moves = Array.from(this.railMovements.values()).filter((m) => m.userId === userId);
+    const since = new Date(Date.now() - 24 * 60 * 60_000).toISOString();
+    const waiting = moves.filter((m) => m.kind === 'deposit' && m.status === 'processing' && m.providerRef && m.createdAt >= since);
+    return walletPulse({
+      balanceMinor: toMinor(u.balance),
+      waitingTopUps: waiting.length,
+      newAnswers: Array.from(this.helpMessages.values()).filter((m) => m.userId === userId && m.status === 'answered' && !m.readAt).length,
+      marks: [
+        toMinor(u.reservedBalance), u.kycTier, u.name, newest?.id,
+        payments.filter((t) => t.status === 'pending' || t.status === 'in_escrow').length,
+        latest(Array.from(this.orders.values()).filter((o) => o.buyerId === userId || o.sellerId === userId).map((o) => o.updatedAt)),
+        latest(moves.filter((m) => m.status !== 'processing').map((m) => m.updatedAt)), this.agents.get(userId)?.updatedAt,
+      ],
+    });
+  }
+
+  public async listWaitingCollections(beforeIso: string, limit = 50, where: { userId?: string; sessionId?: string; since?: string } = {}): Promise<StoredRailMovement[]> {
     return Array.from(this.railMovements.values())
       .filter(
         (m) =>
           (m.kind === 'deposit' || m.kind === 'checkout_collection' || m.kind === 'fundraiser_donation') &&
           m.status === 'processing' &&
           m.providerRef &&
+          !m.failureReason &&
           m.network !== 'card' &&
           m.updatedAt < beforeIso &&
+          (!where.since || m.createdAt >= where.since) &&
           (!where.userId || m.userId === where.userId) &&
           (!where.sessionId || m.sessionId === where.sessionId),
       )
@@ -606,8 +652,9 @@ export class MemoryAnbarrDatabase {
     return minor / 100;
   }
 
+  /** One after the other, like rows that are locked. Only what is called from inside joins in. */
   public async runInTransaction<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.inTransaction) {
+    if (this.txScope.getStore()) {
       return fn();
     }
 
@@ -619,14 +666,12 @@ export class MemoryAnbarrDatabase {
     await prev;
 
     const snapshot = this.captureSnapshot();
-    this.inTransaction = true;
     try {
-      return await fn();
+      return await this.txScope.run(true, fn);
     } catch (err) {
       this.restoreSnapshot(snapshot);
       throw err;
     } finally {
-      this.inTransaction = false;
       releaseLock();
     }
   }
@@ -696,18 +741,17 @@ export class MemoryAnbarrDatabase {
     return null;
   }
 
-  public async searchDirectoryUsers(excludeId: string, q: string): Promise<StoredUser[]> {
-    const lower = q.toLowerCase();
-    return Array.from(this.users.values())
-      .filter(
-        (u) =>
-          u.id !== excludeId &&
-          !isClosedAccount(u) &&
-          (!q || u.handle.toLowerCase().includes(lower) || u.name.toLowerCase().includes(lower)),
-      )
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .slice(0, 20)
-      .map(clone);
+  public async getUserByAccountNumber(number: string): Promise<StoredUser | null> {
+    for (const u of this.users.values()) if (u.accountNumber === number) return clone(u);
+    return null;
+  }
+
+  public async giveAccountNumber(userId: string, number: string): Promise<string | null> {
+    const user = this.users.get(userId);
+    if (!user || user.accountNumber) return user?.accountNumber ?? null;
+    if (await this.getUserByAccountNumber(number)) return null;
+    user.accountNumber = number;
+    return number;
   }
 
   public async insertUser(user: StoredUser): Promise<void> {
@@ -715,7 +759,7 @@ export class MemoryAnbarrDatabase {
   }
 
   public async updateUser(user: StoredUser): Promise<void> {
-    if (!this.inTransaction) {
+    if (!this.txScope.getStore()) {
       throw new Error('Financial user balance updates must execute inside an active database transaction.');
     }
     if (Math.round(user.balance * 100) < 0 || Math.round(user.reservedBalance * 100) < 0) {
@@ -812,6 +856,8 @@ export class MemoryAnbarrDatabase {
       if (l.lenderId === id) l.lenderName = shell.name;
     }
     drop(this.listings, (l) => l.sellerId === id);
+    drop(this.agents, (a) => a.userId === id);
+    drop(this.helpMessages, (m) => m.userId === id);
     drop(this.paymentRequests, (p) => p.creatorId === id);
     drop(this.webhookEndpoints, (w) => w.ownerId === id);
     drop(this.webhookDeliveries, (d) => d.ownerId === id);
@@ -844,7 +890,7 @@ export class MemoryAnbarrDatabase {
   /** Test helper: everything stored, as text, to look for details that should be gone. */
   public dump(opts: { except?: string[] } = {}): string {
     const all = Object.entries(this)
-      .filter(([name]) => !['txQueue', 'inTransaction', ...(opts.except ?? [])].includes(name))
+      .filter(([name]) => !['txQueue', 'txScope', ...(opts.except ?? [])].includes(name))
       .map(([name, value]) => [name, value instanceof Map ? Array.from(value.entries()) : value instanceof Set ? [...value] : value]);
     return JSON.stringify(Object.fromEntries(all));
   }
@@ -862,6 +908,7 @@ export class MemoryAnbarrDatabase {
         tx.userId === userId &&
         tx.direction === 'debit' &&
         tx.status !== 'refunded' &&
+        tx.status !== 'failed' &&
         tx.createdAt >= sinceIso
       ) {
         total += tx.amount + tx.fee;
@@ -961,16 +1008,101 @@ export class MemoryAnbarrDatabase {
     return Math.round(sum * 100) / 100;
   }
 
-  public async updateOrderStatus(
-    id: string,
-    status: StoredOrder['status'],
-    updatedAt: string,
-  ): Promise<void> {
-    const o = this.orders.get(id);
-    if (o) {
-      o.status = status;
-      o.updatedAt = updatedAt;
+  public async updateOrder(order: StoredOrder): Promise<void> {
+    this.orders.set(order.id, clone(order));
+  }
+
+  public async listProblemOrders(limit = 50): Promise<StoredOrder[]> {
+    return Array.from(this.orders.values())
+      .filter((o) => o.status === 'in_escrow' && o.problemAt)
+      .sort((a, b) => a.problemAt!.localeCompare(b.problemAt!))
+      .slice(0, limit)
+      .map(clone);
+  }
+
+  private withOwner<T extends { userId: string }>(row: T): WithOwner<T> {
+    const owner = this.users.get(row.userId)!;
+    return { ...clone(row), ownerName: owner.name, ownerHandle: owner.handle };
+  }
+
+  public async getAgent(userId: string): Promise<StoredAgent | null> {
+    const agent = this.agents.get(userId);
+    return agent ? clone(agent) : null;
+  }
+
+  public async saveAgent(agent: StoredAgent): Promise<void> {
+    this.agents.set(agent.userId, clone(agent));
+  }
+
+  public async listAgents(status: StoredAgent['status'], limit = 200): Promise<Array<WithOwner<StoredAgent>>> {
+    return Array.from(this.agents.values())
+      .filter((a) => a.status === status)
+      .sort((a, b) => a.area.localeCompare(b.area) || a.shopName.localeCompare(b.shopName))
+      .slice(0, limit)
+      .map((a) => this.withOwner(a));
+  }
+
+  public async insertBill(bill: StoredBill): Promise<void> {
+    this.bills.set(bill.id, clone(bill));
+  }
+
+  public async updateBill(bill: StoredBill): Promise<void> {
+    this.bills.set(bill.id, clone(bill));
+  }
+
+  public async getBill(id: string): Promise<StoredBill | null> {
+    const bill = this.bills.get(id);
+    return bill ? clone(bill) : null;
+  }
+
+  public async listBills(opts: { status?: StoredBill['status']; userId?: string; limit?: number } = {}): Promise<Array<WithOwner<StoredBill>>> {
+    const oldestFirst = opts.status === 'waiting' ? 1 : -1;
+    return Array.from(this.bills.values())
+      .filter((b) => (!opts.status || b.status === opts.status) && (!opts.userId || b.userId === opts.userId))
+      .sort((a, b) => oldestFirst * a.createdAt.localeCompare(b.createdAt))
+      .slice(0, opts.limit ?? 50)
+      .map((b) => this.withOwner(b));
+  }
+
+  public async insertHelpMessage(message: StoredHelpMessage): Promise<void> {
+    this.helpMessages.set(message.id, clone(message));
+  }
+
+  public async updateHelpMessage(message: StoredHelpMessage): Promise<void> {
+    this.helpMessages.set(message.id, clone(message));
+  }
+
+  public async getHelpMessage(id: string): Promise<StoredHelpMessage | null> {
+    const message = this.helpMessages.get(id);
+    return message ? clone(message) : null;
+  }
+
+  public async listHelpMessages(
+    opts: { status?: StoredHelpMessage['status']; userId?: string; limit?: number } = {},
+  ): Promise<Array<StoredHelpMessage & { ownerName?: string; ownerHandle?: string }>> {
+    const oldestFirst = opts.status === 'waiting' ? 1 : -1;
+    return Array.from(this.helpMessages.values())
+      .filter((m) => (!opts.status || m.status === opts.status) && (!opts.userId || m.userId === opts.userId))
+      .sort((a, b) => oldestFirst * a.createdAt.localeCompare(b.createdAt))
+      .slice(0, opts.limit ?? 50)
+      .map((m) => {
+        const owner = m.userId ? this.users.get(m.userId) : undefined;
+        return { ...clone(m), ownerName: owner?.name, ownerHandle: owner?.handle };
+      });
+  }
+
+  public async markHelpAnswersRead(userId: string, at: string): Promise<void> {
+    for (const m of this.helpMessages.values()) {
+      if (m.userId === userId && m.status === 'answered' && !m.readAt) m.readAt = at;
     }
+  }
+
+  public async getSettings(): Promise<Record<string, string>> {
+    return Object.fromEntries(this.settings);
+  }
+
+  public async setSetting(name: string, value: string): Promise<void> {
+    this.settings.set(name, value);
   }
 
   public async getActiveListings(opts: {
@@ -1043,6 +1175,13 @@ export class MemoryAnbarrDatabase {
       pr.paidByHandle = paidByHandle;
       pr.paidAt = paidAt;
     }
+  }
+
+  public async cancelPaymentRequest(code: string, creatorId: string): Promise<boolean> {
+    const pr = this.paymentRequests.get(code);
+    if (!pr || pr.creatorId !== creatorId || pr.status !== 'open') return false;
+    pr.status = 'cancelled';
+    return true;
   }
 
   public async getUserCards(userId: string): Promise<StoredCard[]> {
@@ -1433,9 +1572,9 @@ export class MemoryAnbarrDatabase {
     return otp ? clone(otp) : undefined;
   }
 
-  public async incrementPinResetOtpAttempts(userId: string): Promise<void> {
+  public async incrementPinResetOtpAttempts(userId: string): Promise<number> {
     const otp = this.pinResetOtps.get(userId);
-    if (otp) otp.attempts += 1;
+    return otp ? (otp.attempts += 1) : Infinity;
   }
 
   public async deletePinResetOtp(userId: string): Promise<void> {

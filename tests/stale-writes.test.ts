@@ -69,7 +69,7 @@ test('freezing a card does not put back a balance that changed since it was read
   try {
     const user = await app.register('buyer');
     const card: StoredCard = {
-      id: 'CARD-STALE', userId: user.userId, label: 'Shopping', last4: '4242',
+      id: 'CARD-STALE', userId: user.userId, label: 'Shopping', currency: 'SLE', last4: '4242',
       maskedNumber: '•••• 4242', fullNumber: '4000000000004242', expiry: '12/29', cvv: '123',
       balance: 100, monthlyLimit: 500, frozen: false, createdAt: new Date().toISOString(),
     };

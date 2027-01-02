@@ -183,7 +183,7 @@ test('phone donations land once Monime confirms; withdrawals follow account limi
       });
     const tooMuch = await withdraw(3000, 'fnd-w-1');
     assert.equal(tooMuch.status, 403);
-    assert.match(((await tooMuch.json()) as { error: string }).error, /ID approved/);
+    assert.match(((await tooMuch.json()) as { error: string }).error, /Show your ID/);
     assert.equal((await withdraw(2500, 'fnd-w-2')).status, 201);
     const rest = await withdraw(1500, 'fnd-w-3');
     assert.equal(rest.status, 201);
@@ -193,18 +193,24 @@ test('phone donations land once Monime confirms; withdrawals follow account limi
     // More than what is held is refused.
     assert.equal((await withdraw(1, 'fnd-w-4')).status, 400);
 
-    // Someone reports it; the admin takes it down.
-    const report = await fetch(`${baseUrl}/api/fundraisers/${campaign.id}/report`, {
+    // Someone reports it. The admin finds nothing wrong; after a second report they take it down.
+    const report = (details: string) => fetch(`${baseUrl}/api/fundraisers/${campaign.id}/report`, {
       method: 'POST',
       headers: json(),
-      body: JSON.stringify({ reason: 'scam', details: 'I know this family, it is not real.' }),
+      body: JSON.stringify({ reason: 'scam', details }),
     });
-    assert.equal(report.status, 201);
     const admin = fundraiserAdmin(memDb.asAnbarrDatabase());
+    assert.equal((await report('I do not like it.')).status, 201);
+    assert.equal(await admin.reported(), 1);
+    assert.equal(await admin.setStatus(campaign.id, 'keep', ''), true);
+    assert.equal(await admin.reported(), 0);
+    assert.equal((await fetch(`${baseUrl}/api/fundraisers/${campaign.id}`)).status, 200);
+    assert.equal((await report('I know this family, it is not real.')).status, 201);
     const reported = await admin.list('reported');
     assert.equal(reported.length, 1);
     assert.equal(reported[0].reportCount, 1);
     assert.equal(await admin.setStatus(campaign.id, 'take_down', 'Reported and could not be confirmed'), true);
+    assert.equal(await admin.reported(), 0);
 
     assert.equal((await fetch(`${baseUrl}/api/fundraisers/${campaign.id}`)).status, 404);
     const own = (await (await fetch(`${baseUrl}/api/fundraisers/${campaign.id}`, { headers: json(organiser) })).json()) as {

@@ -187,7 +187,7 @@ export function createLoans(deps: LoanDeps) {
     const amount = Math.round(Number(req.body?.amount) * 100) / 100;
     const parts = Number(req.body?.parts);
     const every = String(req.body?.every ?? '') as LoanEvery;
-    if (user.kycTier !== 'verified') throw new LoanError('Get your ID approved first, under Bank & ID. A lender must know who they are lending to.', 403);
+    if (user.kycTier !== 'verified') throw new LoanError('Show your ID first, in My account. A lender must know who they are lending to.', 403);
     if (await db.isLender(user.id)) throw new LoanError('This is a lender account, so it cannot ask for a loan.', 403);
     if (business.length < 3) throw new LoanError('Write what your business is called or what you sell.');
     if (purpose.length < 10) throw new LoanError('Write what the money is for, in a sentence.');

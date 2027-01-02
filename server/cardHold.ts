@@ -43,6 +43,18 @@ export async function cardMoneyOnHold(db: CardHoldDb, userId: string, at = Date.
   return { minor: held, until };
 }
 
+/** What a customer sees under their balance: how much still waits, and when the last of it can be used. */
+export async function cardHoldSummary(
+  db: CardHoldDb,
+  user: Pick<StoredUser, 'id' | 'balance'>,
+  at = Date.now(),
+): Promise<{ amount: number; until: string } | null> {
+  const balance = minor(user.balance);
+  if (balance <= 0) return null;
+  const hold = await cardMoneyOnHold(db, user.id, at);
+  return hold.minor > 0 ? { amount: Math.min(hold.minor, balance) / 100, until: new Date(hold.until!).toISOString() } : null;
+}
+
 /**
  * Whether `amount` can leave the wallet without touching card money on hold. When the balance is
  * short anyway, it says yes and leaves the caller's own balance check to give its usual answer.

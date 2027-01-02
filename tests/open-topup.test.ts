@@ -21,6 +21,12 @@ test('Add Money: a code any Orange Money or Afrimoney number can pay, credited o
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', () => {
+      if (req.method === 'GET') {
+        // Asked where a code stands: still waiting. (This test drives everything by webhook.)
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ success: true, messages: [], result: { status: 'pending' } }));
+        return;
+      }
       const b = JSON.parse(body || '{}');
       asked.push(b);
       res.setHeader('content-type', 'application/json');

@@ -66,6 +66,7 @@ function harness(
     phoneCodes?: boolean;
     phoneLabel?: string;
     topUp?: Partial<EmbedTopUpDeps>;
+    freeBalance?: EmbedDeps['freeBalance'];
     now?: () => number;
   } = {},
 ) {
@@ -136,6 +137,7 @@ function harness(
       getUserById: async (id: string) => users.find((u) => u.id === id) ?? null,
       getUserByEmailExact: async (email: string) => users.find((u) => u.email === email) ?? null,
       saveWebAuthnChallenge: async () => {},
+      runInTransaction: <T>(fn: () => Promise<T>) => fn(),
     } as unknown as EmbedDeps['db'],
     findAccountsByPhone: async (raw) => users.filter((u) => u.phone === raw),
     normalizePhone: (raw) => {
@@ -160,6 +162,7 @@ function harness(
     },
     recordSecurityEvent: async () => {},
     topUp,
+    freeBalance: opts.freeBalance,
     newId: (prefix) => `${prefix}-${++n}`,
     randomCode: () => '123456',
     now: opts.now,
@@ -356,6 +359,28 @@ describe('embedded checkout: adding the difference from mobile money', () => {
     assert.equal(paid.paid, true);
     assert.equal(h.settled.length, 1);
     await assert.rejects(h.checkout.startTopUp('CHK-0001', challengeId, token), (e: EmbedError) => e.status === 409);
+  });
+
+  it('counts only the money that can be spent now, so money that has to wait is topped up instead', async () => {
+    const asked: number[] = [];
+    const h = harness({
+      users: [user({ balance: 500 })],
+      freeBalance: async (u) => u.balance - 450,
+      topUp: {
+        checkOutflowLimits: async (u) => {
+          asked.push(u.balance);
+          return { ok: true };
+        },
+      },
+    });
+    const { challengeId, token, payer } = await verified(h);
+    assert.deepEqual([payer.enoughBalance, payer.shortBy, payer.canTopUp], [false, 70, true]);
+    assert.equal(asked.at(-1), 570, 'the limits are checked as if the top-up were already there');
+    const made = await h.checkout.startTopUp('CHK-0001', challengeId, token);
+    assert.equal(made.topUp.amount, 70);
+    h.land(String(made.topUp.id));
+    const landed = await h.checkout.topUpStatus('CHK-0001', challengeId, token, made.topUp.id);
+    assert.equal(landed.payer.enoughBalance, true);
   });
 
   it('does not offer a top-up when the order is over the account limit, and makes no code', async () => {

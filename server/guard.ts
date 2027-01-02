@@ -114,7 +114,7 @@ interface Finding {
   subject: string;
   userId?: string;
   ip?: string;
-  /** How long to stay quiet about the same subject after someone closes the alert. */
+  /** How long to stay quiet about the same subject after a person closes the alert. */
   quietMs?: number;
 }
 
@@ -146,7 +146,7 @@ const PROBE_PATH = /\.(env|git|php|aspx?|sql|bak)\b|wp-(admin|login|content)|php
 const HOSTILE =
   /<script\b|\bunion\s+(all\s+)?select\b|['"]\s*or\s+['"]?\d+['"]?\s*=\s*['"]?\d|;\s*(drop|alter|truncate)\s+table\b|\$\{jndi:|(\.\.[\\/]){2,}|\bxp_cmdshell\b/i;
 const MONEY_PATH =
-  /^\/api\/(wallet\/withdraw|transfers|payment-requests\/[^/]+\/pay|marketplace\/checkout|gateway\/sessions\/[^/]+\/pay)$/;
+  /^\/api\/(wallet\/withdraw|transfers|orders|bills|agents\/cash-(in|out)|payment-requests\/[^/]+\/pay|gateway\/sessions\/[^/]+\/pay)$/;
 
 /** True when a request carries a known attack pattern. Secrets in the body are not inspected. */
 export function looksHostile(url: string, body: unknown): boolean {
@@ -255,11 +255,26 @@ export interface GuardOptions {
   /** Largest single payment for a limit tier, in SLE. */
   perPaymentMax: (tier: string) => number;
   /** Told about each new high or critical alert, once. */
-  notify?: (alert: { title: string; detail: string; advice: string; severity: Severity }) => Promise<void>;
+  notify?: (alert: { rule: string; title: string; detail: string; advice: string; severity: Severity }) => Promise<void>;
+  /** Whether Monime lets us send money out, and its own words when it does not. */
+  moneyOut?: () => Promise<{ open: boolean; said: string }>;
   now?: () => number;
 }
 
-export function createGuard({ db, perPaymentMax, notify, now = Date.now }: GuardOptions) {
+/** The owner has to change this at Monime; nothing in the app can. */
+const sendingClosed = (said: string): Finding => ({
+  unit: 'money',
+  rule: 'sending_closed',
+  severity: 'high',
+  subject: 'payouts',
+  title: 'Monime does not let us send money out',
+  detail: `Cash-outs to phones and banks are closed in the app until this is fixed. Nobody loses money. Monime said: ${said.slice(0, 300)}`,
+  advice:
+    'In Monime, open Access Tokens and press Create token. Under Roles & Permissions choose payouts (read and write) as well as everything the token has now. Put the new token in Vercel as MONIME_ACCESS_TOKEN and redeploy. If Monime offers no payouts to choose, ask its support to turn them on for your Space.',
+  quietMs: DAY,
+});
+
+export function createGuard({ db, perPaymentMax, notify, moneyOut, now = Date.now }: GuardOptions) {
   const n = (value: unknown) => Number(value ?? 0);
   const one = async (sql: string, params: unknown[] = []): Promise<any> => (await db.query(sql, params)).rows[0] ?? {};
 
@@ -330,7 +345,8 @@ export function createGuard({ db, perPaymentMax, notify, now = Date.now }: Guard
   async function raise(f: Finding): Promise<void> {
     const at = now();
     const quiet = await one(
-      `SELECT id FROM guard_alerts WHERE rule = $1 AND subject = $2 AND status = 'closed' AND closed_at > $3 LIMIT 1`,
+      `SELECT id FROM guard_alerts WHERE rule = $1 AND subject = $2 AND status = 'closed' AND closed_at > $3
+          AND COALESCE(closed_by, '') <> 'automatic' LIMIT 1`,
       [f.rule, f.subject, at - (f.quietMs ?? HOUR)],
     );
     if (quiet.id) return;
@@ -489,17 +505,19 @@ export function createGuard({ db, perPaymentMax, notify, now = Date.now }: Guard
     const at = now();
     const user = await one(`SELECT id, kyc_tier, created_at FROM users WHERE id = $1`, [userId]);
     if (!user.id) return;
+    // The customer's side of an agent payment counts. An approved agent passing cash on all day is just their work.
     const [out, incoming, changes] = await Promise.all([
       db.query(
         `SELECT amount_minor, created_at FROM transactions
           WHERE user_id = $1 AND direction = 'debit' AND status NOT IN ('failed', 'refunded')
-            AND type IN ('withdrawal', 'transfer_out', 'gateway_checkout', 'escrow_hold') AND created_at >= $2
+            AND type IN ('withdrawal', 'transfer_out', 'gateway_checkout', 'escrow_hold', 'airtime', 'bill_payment', 'agent_cash_out')
+            AND created_at >= $2
           ORDER BY created_at DESC LIMIT 300`,
         [userId, iso(at - DAY)],
       ),
       one(
         `SELECT COALESCE(SUM(amount_minor), 0) AS total FROM transactions
-          WHERE user_id = $1 AND direction = 'credit' AND type IN ('deposit', 'transfer_in')
+          WHERE user_id = $1 AND direction = 'credit' AND type IN ('deposit', 'transfer_in', 'agent_cash_in')
             AND status = 'completed' AND created_at >= $2`,
         [userId, iso(at - 2 * HOUR)],
       ),
@@ -632,7 +650,20 @@ export function createGuard({ db, perPaymentMax, notify, now = Date.now }: Guard
 
   // ---------------- Money Controller ----------------
 
+  async function checkMoneyOut(): Promise<void> {
+    const out = await moneyOut?.().catch(() => null);
+    if (out && !out.open && out.said) await raise(sendingClosed(out.said));
+    if (out?.open) {
+      await db.query(
+        `UPDATE guard_alerts SET status = 'closed', resolution = 'confirmed', note = 'Monime lets us send again.', closed_at = $1, closed_by = 'automatic'
+          WHERE rule = 'sending_closed' AND status <> 'closed'`,
+        [now()],
+      );
+    }
+  }
+
   async function moneyController(): Promise<void> {
+    await checkMoneyOut();
     const at = now();
     const [negative, mismatch, stuck, failed, phones, stuckIn, unpaidRefunds] = await Promise.all([
       db.query(`SELECT id FROM users WHERE balance_minor < 0 OR reserved_balance_minor < 0 LIMIT 20`),
@@ -822,6 +853,23 @@ export function createGuard({ db, perPaymentMax, notify, now = Date.now }: Guard
       const { rows } = await db.query(`UPDATE guard_blocks SET until = $1 WHERE ip = $2 AND until > $1 RETURNING ip`, [now(), ip]);
       blockCache?.until.delete(ip);
       return rows.length > 0;
+    },
+
+    /** Monime refused to send one payment out. Its own words are kept here, where only staff read them. */
+    async payoutRefused(said: string, notAllowed: boolean): Promise<void> {
+      await raise(
+        notAllowed
+          ? sendingClosed(said)
+          : {
+              unit: 'money',
+              rule: 'payout_refused',
+              severity: 'medium',
+              subject: 'payouts',
+              title: 'Monime refused a payment',
+              detail: `The money went back to the wallet it came from. Monime said: ${said.slice(0, 300)}`,
+              advice: 'Often the number or account cannot be paid. If it keeps happening, look at the payment in Monime.',
+            },
+      );
     },
 
     /** The full money check, for the daily cron and the admin's "Check now". */

@@ -39,8 +39,8 @@ const LIMITS = {
 const MESSAGES: Record<PhotoProblem, Record<'id' | 'selfie', string>> = {
   dark: { id: 'Too dark. Move to better light and try again.', selfie: 'Too dark. Face a window or a light and try again.' },
   bright: { id: 'Too bright. Move out of direct sun and try again.', selfie: 'Too bright. Move out of direct sun and try again.' },
-  blur: { id: 'Blurry. Hold the phone still until the text is sharp.', selfie: 'Blurry. Hold the phone still and try again.' },
-  glare: { id: 'There is a glare on the card. Tilt it a little away from the light.', selfie: '' },
+  blur: { id: 'Not clear. Hold the phone still and try again.', selfie: 'Not clear. Hold the phone still and try again.' },
+  glare: { id: 'Light is shining on it. Tilt it a little and try again.', selfie: '' },
 };
 
 function grey(px: Pixels): Float32Array {

@@ -96,7 +96,7 @@ test('Deleting an account needs the PIN, ends every session and removes the pers
     assert.equal((await call('POST', '/api/me/deletion', a.token, {})).status, 400);
     const wrong = await call('POST', '/api/me/deletion', a.token, { pin: '111222' });
     assert.equal(wrong.status, 401);
-    assert.match(wrong.data.error, /Incorrect PIN/);
+    assert.match(wrong.data.error, /PIN is wrong/);
     assert.equal((await call('GET', '/api/me', a.token)).status, 200, 'a wrong PIN deletes nothing');
 
     assert.deepEqual((await call('GET', '/api/me/deletion', a.token)).data.blockers, []);
@@ -143,7 +143,7 @@ test('Deleting an account needs the PIN, ends every session and removes the pers
     assert.equal((await call('GET', '/api/fundraisers/FND-ONE')).status, 404);
     assert.equal((await call('GET', '/api/fundraisers/FND-ONE/photo')).status, 404);
     assert.equal((await call('GET', `/api/payment-requests/${link.data.paymentRequest?.code ?? 'X'}`)).status, 404);
-    const directory = await call('GET', '/api/directory?q=closed', b.token);
+    const directory = await call('GET', `/api/directory?q=${(await db.getUserById(a.id))!.handle}`, b.token);
     assert.equal(directory.data.users.length, 0);
   } finally {
     await stop();
@@ -194,9 +194,9 @@ test('Each unfinished thing refuses the deletion and says what to do first', asy
       await app.db.insertRailMovement(movement(me, { kind: 'withdrawal', status: 'processing', transactionId: 'TXN-W' }));
       await app.db.insertTransaction({ id: 'TXN-W', userId: me, type: 'withdrawal', status: 'pending', amount: 50, fee: 0, direction: 'debit', channel: 'orange', counterpartyName: '076', note: '', createdAt: at, balanceAfter: 0 } as any);
     } },
-    { name: 'an order they are buying', code: 'PROTECTED_ORDER', says: /open protected order.*Confirm you received/, set: (app, me) => app.db.insertOrder(order(me, 'USR-X')) },
-    { name: 'an order they are selling', code: 'PROTECTED_ORDER', says: /open protected order.*Wait until/, set: (app, me) => app.db.insertOrder(order('USR-X', me)) },
-    { name: 'a shop checkout they paid', code: 'PROTECTED_ORDER', says: /open protected order/, set: (app, me) => app.db.insertCheckoutSession(checkout('USR-X', { payerId: me, escrow: true, escrowStatus: 'held' })) },
+    { name: 'an order they are buying', code: 'PROTECTED_ORDER', says: /safe payment that is not finished.*say you got what you paid for/, set: (app, me) => app.db.insertOrder(order(me, 'USR-X')) },
+    { name: 'an order they are selling', code: 'PROTECTED_ORDER', says: /safe payment that is not finished.*Wait until/, set: (app, me) => app.db.insertOrder(order('USR-X', me)) },
+    { name: 'a shop checkout they paid', code: 'PROTECTED_ORDER', says: /safe payment that is not finished/, set: (app, me) => app.db.insertCheckoutSession(checkout('USR-X', { payerId: me, escrow: true, escrowStatus: 'held' })) },
     { name: 'an active fundraiser', code: 'ACTIVE_FUNDRAISER', says: /fundraiser that is not closed.*close it/, set: (app, me) => app.db.insertFundraiser(fundraiser(me, { status: 'active' })) },
     { name: 'a paused fundraiser', code: 'ACTIVE_FUNDRAISER', says: /not closed/, set: (app, me) => app.db.insertFundraiser(fundraiser(me, { status: 'paused' })) },
     { name: 'money in a closed fundraiser', code: 'FUNDRAISER_BALANCE', says: /still has money.*withdraw/, set: (app, me) => app.db.insertFundraiser(fundraiser(me, { balance: 10 })) },
@@ -257,5 +257,6 @@ test('The public page has its own address, and the phone app can step back out o
     assert.equal(rewrites.find((r) => r.source === page.path)?.destination, `/${id}.html`);
   }
   const dialog = fs.readFileSync('src/components/modals/DeleteAccountFlow.tsx', 'utf8');
-  assert.match(dialog, /aria-label=\{inPin \? 'Back' : 'Close'\}/);
+  // Closing the PIN page goes one step back, and never while the account is being deleted.
+  assert.match(dialog, /<Sheet title="Enter your PIN" onClose=\{\(\) => !busy && setStep\('explain'\)\}>/);
 });

@@ -307,7 +307,7 @@ test('DealGuard checkout: a phone pays, the whole amount is held, released once;
     // Partial refund while held comes out of the hold and is paid back to the phone.
     const refund = await api('/api/v1/refunds', { sessionId, amount: 50, reason: 'Item missing' });
     assert.equal(refund.status, 201, await refund.clone().text());
-    assert.equal(app.rail.payouts.at(-1)!.phoneE164, '+23277123456');
+    assert.deepEqual(app.rail.payouts.at(-1)!.to, { network: 'africell', phoneE164: '+23277123456' });
     assert.equal(app.rail.payouts.at(-1)!.amountMinor, 5000);
     assert.deepEqual(await balanceOf(app.memDb, merchant.userId), { balance: 0, reserved: 200 });
 
@@ -468,7 +468,7 @@ test('send to an Afrimoney number: paid through the rail, named as a payment, an
       [transaction.type, transaction.status, transaction.channel, transaction.counterpartyName, transaction.note],
       ['transfer_out', 'pending', 'africell', 'Mariama', 'School fees'],
     );
-    assert.deepEqual([app.rail.payouts[0].network, app.rail.payouts[0].phoneE164, app.rail.payouts[0].amountMinor], ['africell', '+23277555444', 4000]);
+    assert.deepEqual([app.rail.payouts[0].to, app.rail.payouts[0].amountMinor], [{ network: 'africell', phoneE164: '+23277555444' }, 4000]);
     assert.equal((await balanceOf(app.memDb, user.userId)).balance, 59.6);
     await monime(app.baseUrl, 'payout.completed', 'pyt-1', {});
     const after = (await app.memDb.getUserTransactions(user.userId, { limit: 5, offset: 0 })).transactions;
@@ -530,7 +530,7 @@ test('a refund the network refuses is held again on the checkout, and the shop c
     const again = await api('/api/v1/refunds', { sessionId, amount: 50, reason: 'Item missing' });
     assert.equal(again.status, 201, await again.clone().text());
     assert.equal(app.rail.payouts.length, 2);
-    assert.equal(app.rail.payouts[1].phoneE164, '+23277123456');
+    assert.deepEqual(app.rail.payouts[1].to, { network: 'africell', phoneE164: '+23277123456' });
     assert.deepEqual(await balanceOf(app.memDb, merchant.userId), { balance: 0, reserved: 200 });
   } finally {
     await app.stop();
@@ -554,7 +554,7 @@ test('a checkout paid twice pays the second payment back to the phone that made 
 
     await monime(app.baseUrl, 'payment_code.completed', 'pmc-1', { amount: { currency: 'SLE', value: 8000 } });
     assert.equal(app.rail.payouts.length, 1, 'the phone payment is paid back');
-    assert.equal(app.rail.payouts[0].phoneE164, '+23276555444');
+    assert.deepEqual(app.rail.payouts[0].to, { network: 'orange', phoneE164: '+23276555444' });
     assert.equal(app.rail.payouts[0].amountMinor, 8000);
     assert.equal((await app.memDb.getCheckoutSessionById(sessionId))!.status, 'paid');
   } finally {

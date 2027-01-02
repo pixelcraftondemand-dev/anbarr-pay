@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
+import { isNativeApp } from '../../lib/nativeApp';
 import type { KycPhotoKind, KycSelfieStep } from '../../types';
+import { Icon } from '../ui';
+import { CameraButton, CameraPage, CameraWords } from './CameraPage';
 import { grabGuide, judgeCanvas, toPhoto, useCamera } from './camera';
 
 interface SelfieCaptureProps {
@@ -10,16 +13,15 @@ interface SelfieCaptureProps {
 
 const KIND: Record<KycSelfieStep, KycPhotoKind> = { center: 'selfie', left: 'selfie_left', right: 'selfie_right' };
 const PROMPT: Record<KycSelfieStep, { text: string; icon: string }> = {
-  center: { text: 'Look straight at the camera', icon: 'face' },
-  left: { text: 'Slowly turn your head to your left', icon: 'arrow_back' },
-  right: { text: 'Slowly turn your head to your right', icon: 'arrow_forward' },
+  center: { text: 'Look straight at the phone', icon: 'face' },
+  left: { text: 'Turn your head to the left, slowly', icon: 'arrow_back' },
+  right: { text: 'Turn your head to the right, slowly', icon: 'arrow_forward' },
 };
 const COUNTDOWN = 3;
 
 /**
- * The live selfie: the server picks the order of the head turns, and each frame is taken a few
- * seconds after its prompt and sent at once. A reviewer (or the provider) checks the frames follow
- * the prompts, which a printed photo or a replayed video cannot do on cue.
+ * Photos of a living face: the server picks the order of the head turns, and each photo is taken a
+ * few seconds after its prompt and sent at once, so somebody can check that they follow the prompts.
  */
 export const SelfieCapture: React.FC<SelfieCaptureProps> = ({ onDone, onCancel }) => {
   const { videoRef, state } = useCamera('user');
@@ -87,53 +89,40 @@ export const SelfieCapture: React.FC<SelfieCaptureProps> = ({ onDone, onCancel }
   const step = challenge?.steps[stepIndex];
 
   return (
-    <div className="fixed inset-0 z-[60] bg-black text-white flex flex-col" role="dialog" aria-modal="true" aria-label="Live selfie">
-      <div className="flex items-center justify-between px-4 py-3">
-        <button type="button" onClick={onCancel} aria-label="Close camera" className="w-11 h-11 rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer">
-          <span className="material-symbols-outlined">close</span>
-        </button>
-        <p className="text-sm font-semibold">Live selfie</p>
-        <span className="w-11 text-right text-xs text-white/70">
-          {started && challenge ? `${stepIndex + 1}/${challenge.steps.length}` : ''}
-        </span>
-      </div>
-
-      <div className="relative flex-1 overflow-hidden">
-        <video ref={videoRef} playsInline muted autoPlay className="absolute inset-0 w-full h-full object-cover -scale-x-100" />
-        <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-          <div ref={guideRef} className="w-[70%] max-w-[360px] aspect-[3/4] rounded-[50%] border-[3px] border-white shadow-[0_0_0_9999px_rgba(0,0,0,0.55)]" />
-        </div>
-        {started && step && (
-          <div className="absolute inset-x-0 top-6 flex flex-col items-center gap-2" aria-live="assertive">
-            <span className="material-symbols-outlined text-[40px]">{PROMPT[step].icon}</span>
-            <p className="text-lg font-bold text-center px-6">{PROMPT[step].text}</p>
-            {count !== null && <p className="text-4xl font-bold tabular-nums">{count}</p>}
+    <CameraPage
+      title="Your face"
+      count={started && challenge ? `${stepIndex + 1}/${challenge.steps.length}` : undefined}
+      onClose={onCancel}
+      picture={
+        <>
+          <video ref={videoRef} playsInline muted autoPlay className="absolute inset-0 h-full w-full -scale-x-100 object-cover" />
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+            <div ref={guideRef} className="aspect-[3/4] h-[94%] max-h-[480px] max-w-[78%] rounded-[50%] border-[3px] border-white shadow-[0_0_0_9999px_rgba(0,0,0,0.55)]" />
           </div>
-        )}
-      </div>
-
-      <div className="px-5 pt-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-3 bg-black">
-        {problem && <p role="alert" className="text-sm text-center font-semibold text-amber-300">{problem}</p>}
-        {!started && (
-          <>
-            <p className="text-sm text-center text-white/80">
-              {state === 'denied'
-                ? 'Camera access is off. Allow the camera for Anbarr Pay in your phone settings, then try again.'
-                : state === 'unavailable'
-                ? 'This device cannot open its front camera here. Try on your phone in the Anbarr Pay app or Chrome.'
-                : 'Remove glasses or a hat if you can, and face a light. We will ask you to look straight, then turn your head.'}
-            </p>
-            <button
-              type="button"
-              disabled={state !== 'ready'}
-              onClick={() => void begin()}
-              className="w-full min-h-[48px] rounded-2xl bg-white text-black text-sm font-semibold cursor-pointer disabled:opacity-50"
-            >
-              {state === 'starting' ? 'Opening camera…' : 'Start'}
-            </button>
-          </>
-        )}
-      </div>
-    </div>
+        </>
+      }
+    >
+      {started && step ? (
+        <div className="flex min-h-24 items-center justify-center gap-4" aria-live="assertive">
+          <Icon name={PROMPT[step].icon} className="text-[40px]" />
+          <p className="text-xl font-bold">{PROMPT[step].text}</p>
+          {count !== null && <p className="w-8 text-center text-4xl font-bold tabular-nums">{count}</p>}
+        </div>
+      ) : (
+        <CameraWords problem={problem}>
+          {state === 'denied' || state === 'unavailable'
+            ? isNativeApp()
+              ? 'The camera cannot open here. Open anbarrpay.com in your phone’s browser and do this part there.'
+              : 'The camera cannot open here. Allow the camera for this page, or try on another phone.'
+            : 'Face a light. Take off your glasses or hat. We ask you to look straight, then turn your head.'}
+        </CameraWords>
+      )}
+      {started && problem && <CameraWords problem={problem}>{null}</CameraWords>}
+      {!started && (state === 'starting' || state === 'ready') && (
+        <CameraButton disabled={state !== 'ready'} onClick={() => void begin()}>
+          {state === 'starting' ? 'Opening the camera…' : 'Start'}
+        </CameraButton>
+      )}
+    </CameraPage>
   );
 };

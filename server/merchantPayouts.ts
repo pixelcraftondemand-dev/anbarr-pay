@@ -437,10 +437,8 @@ export function createMerchantPayouts(deps: MerchantPayoutDeps) {
         amount,
         fee,
         idempotencyKey: MERCHANT_PAYOUT_KEY_PREFIX + payout.id,
-        payment: {
-          name: request.recipientName || maskPhone(phone),
-          note: (request.description || `Payout ${payout.id}${request.reference ? ` · ${request.reference}` : ''}`).slice(0, 120),
-        },
+        payeeName: request.recipientName || maskPhone(phone),
+        paymentNote: (request.description || `Payout ${payout.id}${request.reference ? ` · ${request.reference}` : ''}`).slice(0, 120),
       });
       return { payout: (await applyMovement(payout.id, movement)) ?? payout, created: true };
     } catch (err) {

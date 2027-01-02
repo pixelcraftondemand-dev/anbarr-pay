@@ -115,7 +115,7 @@ test('the organiser sends fundraiser money straight to their phone, once', async
     assert.equal(body.snapshot.user.balance, 0);
     assert.equal(rail.payouts.length, 1);
     assert.equal(rail.payouts[0].amountMinor, 9901);
-    assert.equal(rail.payouts[0].phoneE164, '+23276123456');
+    assert.deepEqual(rail.payouts[0].to, { network: 'orange', phoneE164: '+23276123456' });
     // The same key never pays twice.
     const again = await t.withdraw(100, '076 123 456', { key: 'same-key-0001' });
     assert.equal(again.status, 422);

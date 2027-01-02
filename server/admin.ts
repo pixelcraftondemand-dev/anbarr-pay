@@ -1,10 +1,16 @@
 import crypto from 'node:crypto';
 import { Router, type NextFunction, type Request, type Response } from 'express';
-import type { StoredUser } from './db.ts';
+import type { AgentsAdmin } from './agents.ts';
+import type { BillsAdmin } from './bills.ts';
+import type { HelpAdmin } from './help.ts';
+import type { StoredAgent, StoredUser } from './db.ts';
+import { run } from './features.ts';
 import type { fundraiserAdmin } from './fundraisers.ts';
 import type { loanAdmin } from './loans.ts';
 import { guardId, UNITS, type Guard, type Queryable } from './guard.ts';
 import { decideIdCheck, getIdCheck, listIdChecks } from './idChecks.ts';
+import type { SafePayAdmin } from './safePay.ts';
+import { SWITCHES, type Switch } from './switches.ts';
 import { listSubmittedMedia, mediaKey, readMedia } from './kycMedia.ts';
 import { latestProviderSession } from './kycProvider.ts';
 import { exportFileName, readExportFilter, writeTransactionsCsv } from './transactionExport.ts';
@@ -70,6 +76,16 @@ interface AdminDeps {
   clientIp: (req: Request) => string;
   /** Fundraisers: list, read reports, pause or take one down. */
   fundraisers?: ReturnType<typeof fundraiserAdmin>;
+  /** Safe payments the two sides disagree about. */
+  safePay: SafePayAdmin;
+  /** Shops that give out and take in cash. */
+  agents: AgentsAdmin;
+  /** Airtime and electricity to buy for customers. */
+  bills: BillsAdmin;
+  /** What people wrote on the Help page. */
+  help: HelpAdmin;
+  /** What customers can use, and whether it is on. */
+  switches: { all(): Promise<Record<Switch, boolean> & { hours: string }>; set(name: Switch, on: boolean): Promise<void> };
   /** Microfinance: who may lend, and every loan. */
   loans?: ReturnType<typeof loanAdmin>;
 }
@@ -99,10 +115,6 @@ export function createAdminRouter(deps: AdminDeps): Router {
   };
 
   const notFound = (res: Response) => res.status(404).json({ error: 'API endpoint not found.' });
-  const run =
-    (fn: (req: Request, res: Response) => Promise<unknown>) => (req: Request, res: Response, next: NextFunction) => {
-      fn(req, res).catch(next);
-    };
   const text = (value: unknown, max: number) =>
     (typeof value === 'string' ? value : '').replace(/[\u0000-\u001f<>]/g, ' ').trim().slice(0, max);
   const offsetOf = (req: Request) => Math.min(100_000, Math.max(0, Math.trunc(Number(req.query.offset) || 0)));
@@ -152,7 +164,7 @@ export function createAdminRouter(deps: AdminDeps): Router {
     const now = Date.now();
     const twoWeeks = new Date(now - 13 * DAY).toISOString().slice(0, 10);
     const dayAgo = new Date(now - DAY).toISOString();
-    const [users, signups, flows, pending, held, alerts, sweep, units, idWaiting] = await Promise.all([
+    const [users, signups, flows, pending, held, alerts, sweep, units, idWaiting, toBuy, newAgents, disagreements, questions, reported] = await Promise.all([
       rows(
         `SELECT COUNT(*) AS total, SUM(CASE WHEN created_at >= $1 THEN 1 ELSE 0 END) AS today,
                 SUM(CASE WHEN role = 'merchant' THEN 1 ELSE 0 END) AS merchants,
@@ -179,6 +191,11 @@ export function createAdminRouter(deps: AdminDeps): Router {
       rows(`SELECT at FROM guard_state WHERE key = 'sweep'`),
       rows(`SELECT unit, COUNT(*) AS n FROM guard_alerts WHERE status <> 'closed' GROUP BY unit`),
       rows(`SELECT COUNT(*) AS n FROM id_checks WHERE status = 'pending'`),
+      deps.bills.orders('waiting'),
+      deps.agents.list('waiting'),
+      deps.safePay.problems(),
+      deps.help.list('waiting'),
+      deps.fundraisers?.reported() ?? 0,
     ]);
     const days = Array.from({ length: 14 }, (_, i) => new Date(now - (13 - i) * DAY).toISOString().slice(0, 10));
     const open = Object.fromEntries(alerts.map((a) => [a.severity, num(a.n)]));
@@ -204,6 +221,11 @@ export function createAdminRouter(deps: AdminDeps): Router {
       })),
       lastMoneyCheck: sweep[0] ? num(sweep[0].at) : null,
       idChecksWaiting: num(idWaiting[0]?.n),
+      toBuy: toBuy.length,
+      agentsWaiting: newAgents.length,
+      safePaymentsWaiting: disagreements.length,
+      messagesWaiting: questions.length,
+      fundraisersReported: reported,
     });
   }));
 
@@ -610,7 +632,7 @@ export function createAdminRouter(deps: AdminDeps): Router {
     if (!deps.fundraisers) return notFound(res);
     const id = text(req.params.id, 40).toUpperCase();
     const action = req.params.action;
-    if (action !== 'pause' && action !== 'take-down' && action !== 'restore') return notFound(res);
+    if (action !== 'pause' && action !== 'take-down' && action !== 'restore' && action !== 'keep') return notFound(res);
     const reason = text(req.body?.reason, 200);
     if (action === 'take-down' && reason.length < 4) {
       return res.status(400).json({ error: 'Write why you are taking this fundraiser down. The organiser sees it.' });
@@ -619,6 +641,107 @@ export function createAdminRouter(deps: AdminDeps): Router {
     if (!done) return notFound(res);
     await log(req, res, `fundraiser_${action.replace('-', '_')}`, id, reason || action);
     return res.json({ ok: true });
+  }));
+
+  // ---------------- airtime and electricity: buy it for the customer, or give the money back ----------------
+
+  const adminOf = (res: Response) => (res.locals.user as StoredUser).name;
+
+  router.get('/bills', run(async (req, res) => {
+    const [desk, orders] = await Promise.all([
+      deps.bills.options(),
+      deps.bills.orders(req.query.view === 'finished' ? 'finished' : 'waiting'),
+    ]);
+    res.json({ desk, orders });
+  }));
+
+  router.get('/switches', run(async (_req, res) => {
+    res.json(await deps.switches.all());
+  }));
+
+  router.post('/switches', run(async (req, res) => {
+    for (const name of SWITCHES) {
+      const on = req.body?.[name];
+      if (typeof on !== 'boolean') continue;
+      await deps.switches.set(name, on);
+      await log(req, res, `switched_${on ? 'on' : 'off'}`, name, on ? 'Customers can use it' : 'Customers see that it is not open');
+    }
+    if (typeof req.body?.hours === 'string') {
+      const hours = text(req.body.hours, 120);
+      await deps.bills.setHours(hours);
+      await log(req, res, 'desk_hours', null, hours || 'No hours shown');
+    }
+    res.json(await deps.switches.all());
+  }));
+
+  router.post('/bills/:id/take', run(async (req, res) => {
+    await deps.bills.take(text(req.params.id, 40), adminOf(res));
+    res.json({ ok: true });
+  }));
+
+  router.post('/bills/:id/done', run(async (req, res) => {
+    const bill = await deps.bills.done(text(req.params.id, 40), adminOf(res), req.body?.code);
+    await log(req, res, 'bill_done', bill.id, `${bill.kind} for ${bill.account}: SLE ${bill.amount.toFixed(2)}`);
+    res.json({ ok: true });
+  }));
+
+  router.post('/bills/:id/give-back', run(async (req, res) => {
+    const reason = text(req.body?.reason, 200);
+    if (reason.length < 4) return res.status(400).json({ error: 'Write why. The customer sees it.' });
+    const bill = await deps.bills.giveBack(text(req.params.id, 40), adminOf(res), reason);
+    await log(req, res, 'bill_given_back', bill.id, `SLE ${bill.amount.toFixed(2)}: ${reason}`);
+    return res.json({ ok: true });
+  }));
+
+  // ---------------- agents: who may take in and give out cash ----------------
+
+  router.get('/agents', run(async (req, res) => {
+    const wanted = String(req.query.status ?? '') as StoredAgent['status'];
+    const status = ['approved', 'paused', 'declined'].includes(wanted) ? wanted : 'waiting';
+    res.json({ agents: await deps.agents.list(status) });
+  }));
+
+  router.post('/agents/:id/:action', run(async (req, res) => {
+    const action = req.params.action;
+    const status = action === 'approve' ? 'approved' : action === 'decline' ? 'declined' : action === 'pause' ? 'paused' : null;
+    if (!status) return notFound(res);
+    const reason = text(req.body?.reason, 200);
+    if (status !== 'approved' && reason.length < 4) return res.status(400).json({ error: 'Write why. The shop sees it.' });
+    const id = text(req.params.id, 60);
+    if (!(await deps.agents.decide(id, status, (res.locals.user as StoredUser).id, reason))) {
+      return res.status(409).json({ error: `This shop is already ${status}, or it no longer exists.` });
+    }
+    await log(req, res, `agent_${status}`, id, reason || 'Can take in and give out cash');
+    return res.json({ ok: true });
+  }));
+
+  // ---------------- safe payments the two sides disagree about ----------------
+
+  router.get('/safe-payments', run(async (_req, res) => {
+    res.json({ orders: await deps.safePay.problems() });
+  }));
+
+  router.post('/safe-payments/:id/settle', run(async (req, res) => {
+    const to = req.body?.to;
+    const reason = text(req.body?.reason, 200);
+    if (to !== 'buyer' && to !== 'seller') return res.status(400).json({ error: 'Choose who gets the money.' });
+    if (reason.length < 4) return res.status(400).json({ error: 'Write why, for our records.' });
+    const order = await deps.safePay.settle(text(req.params.id, 40), to);
+    await log(req, res, 'safe_payment_settled', order.id,
+      `SLE ${order.totalAmount.toFixed(2)} to ${to === 'buyer' ? order.buyerHandle : order.sellerHandle}: ${reason}`);
+    return res.json({ ok: true });
+  }));
+
+  // ---------------- what people wrote on the Help page ----------------
+
+  router.get('/messages', run(async (req, res) => {
+    res.json({ messages: await deps.help.list(req.query.view === 'answered' ? 'answered' : 'waiting') });
+  }));
+
+  router.post('/messages/:id/answer', run(async (req, res) => {
+    const message = await deps.help.answer(text(req.params.id, 40), adminOf(res), req.body?.answer);
+    await log(req, res, 'message_answered', message.id, message.userId ? 'Answered in the app' : `Called ${message.phone}`);
+    res.json({ ok: true });
   }));
 
   router.get('/log', run(async (_req, res) => {

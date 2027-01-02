@@ -13,11 +13,16 @@ import {
   lt,
   lte,
   ne,
+  notInArray,
   or,
   sql,
 } from 'drizzle-orm';
 import { db as defaultDrizzleDb, type AppDrizzleDb } from '../src/db/index.ts';
 import {
+  agents,
+  appSettings,
+  billOrders,
+  helpMessages,
   cards,
   checkoutSessions,
   closedAccounts,
@@ -69,6 +74,12 @@ export function fromMinor(minor: number): number {
   return Math.round(minor) / 100;
 }
 
+/** Postgres said a value that must be unique is already there. */
+function isDuplicate(err: unknown): boolean {
+  const e = err as { code?: string; cause?: { code?: string } } | null;
+  return e?.code === '23505' || e?.cause?.code === '23505';
+}
+
 export interface StoredBiometricCredential {
   id: string;
   publicKeySpki: string;
@@ -101,6 +112,7 @@ export interface StoredUser {
   balance: number;
   reservedBalance: number;
   createdAt: string;
+  accountNumber?: string;
 }
 
 /** Who a deleted account belonged to, kept with its payment records until `keepUntil`. */
@@ -156,6 +168,9 @@ export interface StoredTransaction {
     | 'card_load'
     | 'card_unload'
     | 'bill_payment'
+    | 'airtime'
+    | 'agent_cash_in'
+    | 'agent_cash_out'
     | 'gateway_checkout'
     | 'reserve_release'
     | 'fundraiser_contribution'
@@ -212,7 +227,72 @@ export interface StoredOrder {
   status: 'in_escrow' | 'completed' | 'refunded';
   createdAt: string;
   updatedAt: string;
+  /** The seller said yes: from now on the buyer cannot simply take the money back. */
+  acceptedAt?: string;
+  deliveredAt?: string;
+  /** Somebody reported a problem: the money stays held until it is settled. */
+  problem?: string;
+  problemBy?: string;
+  problemAt?: string;
 }
+
+/** A shop that takes in and gives out cash for customers. */
+export interface StoredAgent {
+  userId: string;
+  status: 'waiting' | 'approved' | 'declined' | 'paused';
+  shopName: string;
+  area: string;
+  address: string;
+  phone: string;
+  hours: string;
+  /** The agent's own switch: ready to serve people now. */
+  isOpen: boolean;
+  /** Why it was declined or paused, in words the agent reads. */
+  reason?: string;
+  appliedAt: string;
+  reviewedAt?: string;
+  reviewedBy?: string;
+  updatedAt: string;
+}
+
+/** Airtime or electricity somebody paid for. The money has left the wallet; `failed` gave it back. */
+export interface StoredBill {
+  id: string;
+  userId: string;
+  kind: 'airtime' | 'electricity';
+  /** The phone (+232…) or the meter it is for. */
+  account: string;
+  network?: string;
+  amount: number;
+  status: 'waiting' | 'done' | 'failed';
+  /** The code to type into the meter. */
+  token?: string;
+  transactionId: string;
+  failureReason?: string;
+  /** The person at the desk who is buying it now. */
+  handledBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Something a person wrote on the Help page, and the answer to it. */
+export interface StoredHelpMessage {
+  id: string;
+  /** Missing when the person was not signed in. */
+  userId?: string;
+  phone: string;
+  text: string;
+  status: 'waiting' | 'answered';
+  answer?: string;
+  answeredBy?: string;
+  createdAt: string;
+  answeredAt?: string;
+  /** When the person saw the answer. */
+  readAt?: string;
+}
+
+/** Whose agent desk or bill it is, for the admin console and the list of agents. */
+export type WithOwner<T> = T & { ownerName: string; ownerHandle: string };
 
 export interface StoredPaymentRequest {
   code: string;
@@ -240,6 +320,8 @@ export interface StoredCard {
   monthlyLimit: number;
   frozen: boolean;
   createdAt: string;
+  /** What `balance` and `monthlyLimit` are counted in. */
+  currency: 'SLE' | 'USD';
 }
 
 export interface StoredRecipient {
@@ -400,6 +482,10 @@ export interface StoredRailMovement {
   failureReason?: string;
   createdAt: string;
   updatedAt: string;
+  /** For `network` 'bank': the rail's id of the bank. `phone` then holds the account number. */
+  bankId?: string;
+  /** The name of the bank or person being paid, as shown to the customer. */
+  payeeName?: string;
 }
 
 export type MerchantPayoutDestination = 'anbarr_wallet' | 'mobile_money';
@@ -668,6 +754,26 @@ export interface WebAuthnChallengeRecord {
   expiresAt: number;
 }
 
+/** What the open app compares to know whether to load the wallet again. */
+export interface WalletPulse {
+  version: string;
+  balance: number;
+  /** Top-ups from the last day that still wait for a phone. */
+  waitingTopUps: number;
+  /** Answers from the Help page that the person has not read yet. */
+  newAnswers: number;
+}
+
+export function walletPulse(input: { balanceMinor: number; waitingTopUps: number; newAnswers: number; marks: unknown[] }): WalletPulse {
+  const text = JSON.stringify([input.balanceMinor, input.newAnswers, ...input.marks.map((m) => (m === null || m === undefined ? '' : String(m)))]);
+  return {
+    version: hashSha256(text).slice(0, 16),
+    balance: fromMinor(input.balanceMinor),
+    waitingTopUps: input.waitingTopUps,
+    newAnswers: input.newAnswers,
+  };
+}
+
 export type IdempotencyAcquireResult =
   | { outcome: 'acquired' }
   | { outcome: 'replay'; status: number; body: unknown }
@@ -714,6 +820,8 @@ export class AnbarrDatabase {
       failureReason: row.failureReason ?? undefined,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
+      bankId: row.bankId ?? undefined,
+      payeeName: row.payeeName ?? undefined,
     };
   }
 
@@ -740,6 +848,8 @@ export class AnbarrDatabase {
           failureReason: m.failureReason ?? null,
           createdAt: m.createdAt,
           updatedAt: m.updatedAt,
+          bankId: m.bankId ?? null,
+          payeeName: m.payeeName ?? null,
         })
         .onConflictDoNothing()
         .returning({ id: railMovements.id });
@@ -761,6 +871,9 @@ export class AnbarrDatabase {
           transactionId: m.transactionId ?? null,
           failureReason: m.failureReason ?? null,
           updatedAt: m.updatedAt,
+          // An open top-up code learns only later which network and phone paid it.
+          network: m.network,
+          phone: m.phone,
         })
         .where(eq(railMovements.id, m.id));
     } catch (err) {
@@ -872,11 +985,16 @@ export class AnbarrDatabase {
   }
 
   /**
-   * Phone collections (top-ups, checkouts, donations) that Monime accepted but has not reported
-   * finished, least recently checked first so one that cannot be read never blocks the rest.
-   * Card payments have their own check (bankCards.settleWaiting).
+   * Payments a phone or a bank was asked for (top-ups, checkouts, gifts) that have no final answer
+   * yet, least recently asked about first so one that cannot be read never blocks the rest. One
+   * whose amount did not match waits for a person and is left out. Card payments have their own
+   * check (bankCards.settleWaiting).
    */
-  public async listWaitingCollections(beforeIso: string, limit = 50, where: { userId?: string; sessionId?: string } = {}): Promise<StoredRailMovement[]> {
+  public async listWaitingCollections(
+    beforeIso: string,
+    limit = 50,
+    where: { userId?: string; sessionId?: string; since?: string } = {},
+  ): Promise<StoredRailMovement[]> {
     try {
       const rows = await this.conn
         .select()
@@ -886,8 +1004,10 @@ export class AnbarrDatabase {
             inArray(railMovements.kind, ['deposit', 'checkout_collection', 'fundraiser_donation']),
             eq(railMovements.status, 'processing'),
             isNotNull(railMovements.providerRef),
+            isNull(railMovements.failureReason),
             ne(railMovements.network, 'card'),
             lt(railMovements.updatedAt, beforeIso),
+            where.since ? gte(railMovements.createdAt, where.since) : undefined,
             where.userId ? eq(railMovements.userId, where.userId) : undefined,
             where.sessionId ? eq(railMovements.sessionId, where.sessionId) : undefined,
           ),
@@ -897,6 +1017,37 @@ export class AnbarrDatabase {
       return rows.map((r) => this.mapRailMovementRow(r));
     } catch (err) {
       this.wrapDbError('listWaitingCollections', err);
+    }
+  }
+
+  /**
+   * One small question the open app asks every few seconds: has anything in this wallet changed?
+   * `version` is different whenever the balance, payments, orders or phone payments are.
+   */
+  public async getWalletPulse(userId: string): Promise<WalletPulse | null> {
+    try {
+      const since = new Date(Date.now() - 24 * 60 * 60_000).toISOString();
+      const res = await this.conn.execute(sql`
+        SELECT u.balance_minor AS balance, u.reserved_balance_minor AS reserved, u.kyc_tier AS tier, u.name AS name,
+          (SELECT t.id FROM transactions t WHERE t.user_id = u.id ORDER BY t.created_at DESC LIMIT 1) AS last_payment,
+          (SELECT COUNT(*) FROM transactions t WHERE t.user_id = u.id AND t.status IN ('pending', 'in_escrow')) AS open_payments,
+          (SELECT MAX(o.updated_at) FROM orders o WHERE o.buyer_id = u.id OR o.seller_id = u.id) AS last_order,
+          (SELECT MAX(m.updated_at) FROM rail_movements m WHERE m.user_id = u.id AND m.status <> 'processing') AS last_phone_payment,
+          (SELECT a.updated_at FROM agents a WHERE a.user_id = u.id) AS agent_change,
+          (SELECT COUNT(*) FROM help_messages h WHERE h.user_id = u.id AND h.status = 'answered' AND h.read_at IS NULL) AS answers,
+          (SELECT COUNT(*) FROM rail_movements m WHERE m.user_id = u.id AND m.kind = 'deposit'
+             AND m.status = 'processing' AND m.provider_ref IS NOT NULL AND m.created_at >= ${since}) AS waiting
+        FROM users u WHERE u.id = ${userId}`);
+      const row = res.rows[0] as Record<string, unknown> | undefined;
+      if (!row) return null;
+      return walletPulse({
+        balanceMinor: Number(row.balance ?? 0),
+        waitingTopUps: Number(row.waiting ?? 0),
+        newAnswers: Number(row.answers ?? 0),
+        marks: [row.reserved, row.tier, row.name, row.last_payment, row.open_payments, row.last_order, row.last_phone_payment, row.agent_change],
+      });
+    } catch (err) {
+      this.wrapDbError('getWalletPulse', err);
     }
   }
 
@@ -1954,6 +2105,7 @@ export class AnbarrDatabase {
       balance: fromMinor(Number(row.balanceMinor)),
       reservedBalance: fromMinor(Number(row.reservedBalanceMinor)),
       createdAt: row.createdAt,
+      accountNumber: row.accountNumber ?? undefined,
     };
   }
 
@@ -2079,26 +2231,32 @@ export class AnbarrDatabase {
     }
   }
 
-  public async searchDirectoryUsers(excludeId: string, q: string): Promise<StoredUser[]> {
+  public async getUserByAccountNumber(number: string): Promise<StoredUser | null> {
     try {
-      const pattern = `%${q}%`;
-      const notClosed = sql`${users.email} NOT LIKE '%@closed.invalid'`;
-      const rows = q
-        ? await this.conn
-            .select()
-            .from(users)
-            .where(and(ne(users.id, excludeId), notClosed, or(ilike(users.handle, pattern), ilike(users.name, pattern))))
-            .orderBy(desc(users.createdAt))
-            .limit(20)
-        : await this.conn
-            .select()
-            .from(users)
-            .where(and(ne(users.id, excludeId), notClosed))
-            .orderBy(desc(users.createdAt))
-            .limit(20);
-      return rows.map((r) => this.mapUserRow(r)!);
+      const rows = await this.conn.select().from(users).where(eq(users.accountNumber, number)).limit(1);
+      return this.mapUserRow(rows[0]);
     } catch (err) {
-      this.wrapDbError('searchDirectoryUsers', err);
+      this.wrapDbError('getUserByAccountNumber', err);
+    }
+  }
+
+  /**
+   * Gives an account its number if it has none yet. Answers with the number the account has now,
+   * or null when somebody else already has this one. Not for use inside a transaction.
+   */
+  public async giveAccountNumber(userId: string, number: string): Promise<string | null> {
+    try {
+      const given = await this.conn
+        .update(users)
+        .set({ accountNumber: number })
+        .where(and(eq(users.id, userId), isNull(users.accountNumber)))
+        .returning({ id: users.id });
+      if (given.length > 0) return number;
+      const rows = await this.conn.select({ number: users.accountNumber }).from(users).where(eq(users.id, userId)).limit(1);
+      return rows[0]?.number ?? null;
+    } catch (err) {
+      if (isDuplicate(err)) return null;
+      this.wrapDbError('giveAccountNumber', err);
     }
   }
 
@@ -2127,6 +2285,7 @@ export class AnbarrDatabase {
         balanceMinor: toMinor(user.balance),
         reservedBalanceMinor: toMinor(user.reservedBalance),
         createdAt: user.createdAt,
+        accountNumber: user.accountNumber ?? null,
       });
     } catch (err) {
       this.wrapDbError('insertUser', err);
@@ -2352,6 +2511,7 @@ export class AnbarrDatabase {
           pinLockoutTier: 0,
           biometricPreviewEnabled: false,
           biometricCredentialsJson: '[]',
+          accountNumber: null,
         })
         .where(eq(users.id, id));
 
@@ -2372,6 +2532,8 @@ export class AnbarrDatabase {
       await this.conn.delete(bankCards).where(eq(bankCards.userId, id));
       await this.conn.delete(loanLenders).where(eq(loanLenders.userId, id));
       await this.conn.delete(listings).where(eq(listings.sellerId, id));
+      await this.conn.delete(agents).where(eq(agents.userId, id));
+      await this.conn.delete(helpMessages).where(eq(helpMessages.userId, id));
       await this.conn.delete(paymentRequests).where(eq(paymentRequests.creatorId, id));
       await this.conn.delete(securityEvents).where(eq(securityEvents.userId, id));
       await this.conn.delete(webhookEndpoints).where(eq(webhookEndpoints.ownerId, id));
@@ -2435,7 +2597,8 @@ export class AnbarrDatabase {
           and(
             eq(transactions.userId, userId),
             eq(transactions.direction, 'debit'),
-            ne(transactions.status, 'refunded'),
+            // A payment that failed or was given back did not leave the wallet.
+            notInArray(transactions.status, ['refunded', 'failed']),
             gte(transactions.createdAt, sinceIso),
           ),
         );
@@ -2450,6 +2613,15 @@ export class AnbarrDatabase {
       await this.conn.update(transactions).set({ status }).where(eq(transactions.id, id));
     } catch (err) {
       this.wrapDbError('updateTransactionStatus', err);
+    }
+  }
+
+  /** The code a payment brought: electricity units, or what an agent and a customer both see. */
+  public async setReceiptToken(id: string, receiptToken: string): Promise<void> {
+    try {
+      await this.conn.update(transactions).set({ receiptToken }).where(eq(transactions.id, id));
+    } catch (err) {
+      this.wrapDbError('setReceiptToken', err);
     }
   }
 
@@ -2610,6 +2782,12 @@ export class AnbarrDatabase {
       status: row.status as StoredOrder['status'],
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
+      // Orders from before sellers were asked count as agreed from the start.
+      acceptedAt: row.acceptedAt === '' ? row.createdAt : (row.acceptedAt ?? undefined),
+      deliveredAt: row.deliveredAt ?? undefined,
+      problem: row.problem ?? undefined,
+      problemBy: row.problemBy ?? undefined,
+      problemAt: row.problemAt ?? undefined,
     };
   }
 
@@ -2631,6 +2809,7 @@ export class AnbarrDatabase {
         status: order.status,
         createdAt: order.createdAt,
         updatedAt: order.updatedAt,
+        acceptedAt: order.acceptedAt ?? null,
       });
     } catch (err) {
       this.wrapDbError('insertOrder', err);
@@ -2674,15 +2853,265 @@ export class AnbarrDatabase {
     }
   }
 
-  public async updateOrderStatus(
-    id: string,
-    status: StoredOrder['status'],
-    updatedAt: string,
-  ): Promise<void> {
+  /** Saves where an order stands. Who, what and how much never change. */
+  public async updateOrder(order: StoredOrder): Promise<void> {
     try {
-      await this.conn.update(orders).set({ status, updatedAt }).where(eq(orders.id, id));
+      await this.conn
+        .update(orders)
+        .set({
+          status: order.status,
+          updatedAt: order.updatedAt,
+          acceptedAt: order.acceptedAt ?? null,
+          deliveredAt: order.deliveredAt ?? null,
+          problem: order.problem ?? null,
+          problemBy: order.problemBy ?? null,
+          problemAt: order.problemAt ?? null,
+        })
+        .where(eq(orders.id, order.id));
     } catch (err) {
-      this.wrapDbError('updateOrderStatus', err);
+      this.wrapDbError('updateOrder', err);
+    }
+  }
+
+  /** Orders somebody reported a problem with and whose money is still held, oldest first. */
+  public async listProblemOrders(limit = 50): Promise<StoredOrder[]> {
+    try {
+      const rows = await this.conn
+        .select()
+        .from(orders)
+        .where(and(eq(orders.status, 'in_escrow'), isNotNull(orders.problemAt)))
+        .orderBy(asc(orders.problemAt))
+        .limit(limit);
+      return rows.map((r) => this.mapOrderRow(r));
+    } catch (err) {
+      this.wrapDbError('listProblemOrders', err);
+    }
+  }
+
+  // --- Agents (server/agents.ts) ---
+  private mapAgentRow(row: typeof agents.$inferSelect): StoredAgent {
+    return {
+      ...row,
+      status: row.status as StoredAgent['status'],
+      reason: row.reason ?? undefined,
+      reviewedAt: row.reviewedAt ?? undefined,
+      reviewedBy: row.reviewedBy ?? undefined,
+    };
+  }
+
+  public async getAgent(userId: string): Promise<StoredAgent | null> {
+    try {
+      const rows = await this.conn.select().from(agents).where(eq(agents.userId, userId));
+      return rows[0] ? this.mapAgentRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getAgent', err);
+    }
+  }
+
+  public async saveAgent(agent: StoredAgent): Promise<void> {
+    const values = { ...agent, reason: agent.reason ?? null, reviewedAt: agent.reviewedAt ?? null, reviewedBy: agent.reviewedBy ?? null };
+    try {
+      await this.conn.insert(agents).values(values).onConflictDoUpdate({ target: agents.userId, set: values });
+    } catch (err) {
+      this.wrapDbError('saveAgent', err);
+    }
+  }
+
+  public async listAgents(status: StoredAgent['status'], limit = 200): Promise<Array<WithOwner<StoredAgent>>> {
+    try {
+      const rows = await this.conn
+        .select({ agent: agents, ownerName: users.name, ownerHandle: users.handle })
+        .from(agents)
+        .innerJoin(users, eq(users.id, agents.userId))
+        .where(eq(agents.status, status))
+        .orderBy(asc(agents.area), asc(agents.shopName))
+        .limit(limit);
+      return rows.map((r) => ({ ...this.mapAgentRow(r.agent), ownerName: r.ownerName, ownerHandle: r.ownerHandle }));
+    } catch (err) {
+      this.wrapDbError('listAgents', err);
+    }
+  }
+
+  // --- Airtime and electricity (server/bills.ts) ---
+  private mapBillRow(row: typeof billOrders.$inferSelect): StoredBill {
+    return {
+      id: row.id,
+      userId: row.userId,
+      kind: row.kind as StoredBill['kind'],
+      account: row.account,
+      network: row.network ?? undefined,
+      amount: fromMinor(Number(row.amountMinor)),
+      status: row.status as StoredBill['status'],
+      token: row.token ?? undefined,
+      transactionId: row.transactionId,
+      failureReason: row.failureReason ?? undefined,
+      handledBy: row.handledBy ?? undefined,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    };
+  }
+
+  public async insertBill(bill: StoredBill): Promise<void> {
+    const { amount, ...rest } = bill;
+    try {
+      await this.conn.insert(billOrders).values({ ...rest, amountMinor: toMinor(amount) });
+    } catch (err) {
+      this.wrapDbError('insertBill', err);
+    }
+  }
+
+  public async updateBill(bill: StoredBill): Promise<void> {
+    try {
+      await this.conn
+        .update(billOrders)
+        .set({
+          status: bill.status,
+          token: bill.token ?? null,
+          failureReason: bill.failureReason ?? null,
+          handledBy: bill.handledBy ?? null,
+          updatedAt: bill.updatedAt,
+        })
+        .where(eq(billOrders.id, bill.id));
+    } catch (err) {
+      this.wrapDbError('updateBill', err);
+    }
+  }
+
+  public async getBill(id: string, opts: { forUpdate?: boolean } = {}): Promise<StoredBill | null> {
+    try {
+      const base = this.conn.select().from(billOrders).where(eq(billOrders.id, id));
+      const rows = opts.forUpdate && this.txStorage.getStore() ? await base.for('update') : await base;
+      return rows[0] ? this.mapBillRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getBill', err);
+    }
+  }
+
+  /** Oldest first for what is waiting, so nobody is served out of turn; newest first otherwise. */
+  public async listBills(opts: { status?: StoredBill['status']; userId?: string; limit?: number } = {}): Promise<Array<WithOwner<StoredBill>>> {
+    try {
+      const rows = await this.conn
+        .select({ bill: billOrders, ownerName: users.name, ownerHandle: users.handle })
+        .from(billOrders)
+        .innerJoin(users, eq(users.id, billOrders.userId))
+        .where(
+          and(
+            opts.status ? eq(billOrders.status, opts.status) : undefined,
+            opts.userId ? eq(billOrders.userId, opts.userId) : undefined,
+          ),
+        )
+        .orderBy(opts.status === 'waiting' ? asc(billOrders.createdAt) : desc(billOrders.createdAt))
+        .limit(opts.limit ?? 50);
+      return rows.map((r) => ({ ...this.mapBillRow(r.bill), ownerName: r.ownerName, ownerHandle: r.ownerHandle }));
+    } catch (err) {
+      this.wrapDbError('listBills', err);
+    }
+  }
+
+  // --- Messages from the Help page (server/help.ts) ---
+  private mapHelpRow(row: typeof helpMessages.$inferSelect): StoredHelpMessage {
+    return {
+      id: row.id,
+      userId: row.userId ?? undefined,
+      phone: row.phone,
+      text: row.message,
+      status: row.status as StoredHelpMessage['status'],
+      answer: row.answer ?? undefined,
+      answeredBy: row.answeredBy ?? undefined,
+      createdAt: row.createdAt,
+      answeredAt: row.answeredAt ?? undefined,
+      readAt: row.readAt ?? undefined,
+    };
+  }
+
+  public async insertHelpMessage({ text, ...rest }: StoredHelpMessage): Promise<void> {
+    try {
+      await this.conn.insert(helpMessages).values({ ...rest, message: text });
+    } catch (err) {
+      this.wrapDbError('insertHelpMessage', err);
+    }
+  }
+
+  public async updateHelpMessage(message: StoredHelpMessage): Promise<void> {
+    try {
+      await this.conn
+        .update(helpMessages)
+        .set({
+          status: message.status,
+          answer: message.answer ?? null,
+          answeredBy: message.answeredBy ?? null,
+          answeredAt: message.answeredAt ?? null,
+          readAt: message.readAt ?? null,
+        })
+        .where(eq(helpMessages.id, message.id));
+    } catch (err) {
+      this.wrapDbError('updateHelpMessage', err);
+    }
+  }
+
+  public async getHelpMessage(id: string, opts: { forUpdate?: boolean } = {}): Promise<StoredHelpMessage | null> {
+    try {
+      const base = this.conn.select().from(helpMessages).where(eq(helpMessages.id, id));
+      const rows = opts.forUpdate && this.txStorage.getStore() ? await base.for('update') : await base;
+      return rows[0] ? this.mapHelpRow(rows[0]) : null;
+    } catch (err) {
+      this.wrapDbError('getHelpMessage', err);
+    }
+  }
+
+  /** Oldest first for what is waiting, so nobody is served out of turn; newest first otherwise. */
+  public async listHelpMessages(
+    opts: { status?: StoredHelpMessage['status']; userId?: string; limit?: number } = {},
+  ): Promise<Array<StoredHelpMessage & { ownerName?: string; ownerHandle?: string }>> {
+    try {
+      const rows = await this.conn
+        .select({ message: helpMessages, ownerName: users.name, ownerHandle: users.handle })
+        .from(helpMessages)
+        .leftJoin(users, eq(users.id, helpMessages.userId))
+        .where(
+          and(
+            opts.status ? eq(helpMessages.status, opts.status) : undefined,
+            opts.userId ? eq(helpMessages.userId, opts.userId) : undefined,
+          ),
+        )
+        .orderBy(opts.status === 'waiting' ? asc(helpMessages.createdAt) : desc(helpMessages.createdAt))
+        .limit(opts.limit ?? 50);
+      return rows.map((r) => ({ ...this.mapHelpRow(r.message), ownerName: r.ownerName ?? undefined, ownerHandle: r.ownerHandle ?? undefined }));
+    } catch (err) {
+      this.wrapDbError('listHelpMessages', err);
+    }
+  }
+
+  public async markHelpAnswersRead(userId: string, at: string): Promise<void> {
+    try {
+      await this.conn
+        .update(helpMessages)
+        .set({ readAt: at })
+        .where(and(eq(helpMessages.userId, userId), eq(helpMessages.status, 'answered'), isNull(helpMessages.readAt)));
+    } catch (err) {
+      this.wrapDbError('markHelpAnswersRead', err);
+    }
+  }
+
+  // --- What the owner switches on and off ---
+  public async getSettings(): Promise<Record<string, string>> {
+    try {
+      const rows = await this.conn.select().from(appSettings);
+      return Object.fromEntries(rows.map((r) => [r.name, r.value]));
+    } catch (err) {
+      this.wrapDbError('getSettings', err);
+    }
+  }
+
+  public async setSetting(name: string, value: string): Promise<void> {
+    const updatedAt = new Date().toISOString();
+    try {
+      await this.conn
+        .insert(appSettings)
+        .values({ name, value, updatedAt })
+        .onConflictDoUpdate({ target: appSettings.name, set: { value, updatedAt } });
+    } catch (err) {
+      this.wrapDbError('setSetting', err);
     }
   }
 
@@ -2862,6 +3291,20 @@ export class AnbarrDatabase {
     }
   }
 
+  /** Its owner takes back a request nobody has paid. False when it is not theirs or already paid. */
+  public async cancelPaymentRequest(code: string, creatorId: string): Promise<boolean> {
+    try {
+      const rows = await this.conn
+        .update(paymentRequests)
+        .set({ status: 'cancelled' })
+        .where(and(eq(paymentRequests.code, code), eq(paymentRequests.creatorId, creatorId), eq(paymentRequests.status, 'open')))
+        .returning({ code: paymentRequests.code });
+      return rows.length === 1;
+    } catch (err) {
+      this.wrapDbError('cancelPaymentRequest', err);
+    }
+  }
+
   // --- Virtual Cards (encrypted PAN & CVV at rest) ---
   private mapCardRow(row: typeof cards.$inferSelect): StoredCard {
     return {
@@ -2877,6 +3320,7 @@ export class AnbarrDatabase {
       monthlyLimit: fromMinor(Number(row.monthlyLimitMinor)),
       frozen: Boolean(row.frozen),
       createdAt: row.createdAt,
+      currency: row.currency as StoredCard['currency'],
     };
   }
 
@@ -2927,6 +3371,7 @@ export class AnbarrDatabase {
         monthlyLimitMinor: toMinor(card.monthlyLimit),
         frozen: Boolean(card.frozen),
         createdAt: card.createdAt,
+        currency: card.currency,
       });
     } catch (err) {
       this.wrapDbError('insertCard', err);
@@ -4000,12 +4445,15 @@ export class AnbarrDatabase {
     }
   }
 
-  public async incrementPinResetOtpAttempts(userId: string): Promise<void> {
+  /** Counts one try at a code and answers with how many there are now: too many to go on when the code is gone. */
+  public async incrementPinResetOtpAttempts(userId: string): Promise<number> {
     try {
-      await this.conn
+      const rows = await this.conn
         .update(pinResetOtps)
         .set({ attempts: sql`${pinResetOtps.attempts} + 1` })
-        .where(eq(pinResetOtps.userId, userId));
+        .where(eq(pinResetOtps.userId, userId))
+        .returning({ attempts: pinResetOtps.attempts });
+      return rows[0] ? Number(rows[0].attempts) : Infinity;
     } catch (err) {
       this.wrapDbError('incrementPinResetOtpAttempts', err);
     }

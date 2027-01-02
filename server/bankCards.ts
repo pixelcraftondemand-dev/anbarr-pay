@@ -196,5 +196,5 @@ export function createBankCards(deps: BankCardDeps) {
     return settled;
   }
 
-  return { router, onWebhook, settleWaiting };
+  return { router, onWebhook, settleWaiting, check, usable };
 }

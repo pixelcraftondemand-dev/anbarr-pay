@@ -6,9 +6,10 @@ import {
   useAppLock,
 } from '../../hooks/useAppLock';
 import { api, setAuthToken } from '../../lib/api';
-import { registerPreviewBiometricPrompt } from '../../lib/biometrics';
-import { RememberedUserProfile } from '../../lib/pinCrypto';
+import { useBackSteps } from '../../lib/backButton';
+import { forgetLastSignIn, RememberedUserProfile } from '../../lib/pinCrypto';
 import { UserProfile, WorkspaceSnapshot } from '../../types';
+import { Choices, Field, inputLook, MainButton, Notice, QuietButton, Sheet, TextButton } from '../ui';
 import { Keypad } from './Keypad';
 import { PinDots } from './PinDots';
 
@@ -18,41 +19,36 @@ interface LockScreenProps {
   user: LockScreenUser;
   initialMode: LockFlowMode;
   hasActiveSession?: boolean;
-  onUnlockSuccess: (snapshot?: WorkspaceSnapshot) => void;
+  /** Why the wallet is locked, when that needs saying (the PIN was changed on another phone). */
+  notice?: string | null;
+  onUnlockSuccess: (snapshot: WorkspaceSnapshot) => void;
+  /** Opens at once with a PIN this phone knows; the caller confirms it with the server. */
+  onQuickUnlock?: (pin: string) => void;
   onSetupSuccess: (snapshot: WorkspaceSnapshot) => void;
   onRequireFullLogin: () => void;
   onCancelChange?: () => void;
-}
-
-interface PreviewPromptRequest {
-  reason: string;
-  deviceLabel: string;
-  resolve: (approved: boolean) => void;
 }
 
 export const LockScreen: React.FC<LockScreenProps> = ({
   user,
   initialMode,
   hasActiveSession = true,
+  notice = null,
   onUnlockSuccess,
+  onQuickUnlock = () => {},
   onSetupSuccess,
   onRequireFullLogin,
   onCancelChange,
 }) => {
-  const [fadingOut, setFadingOut] = useState(false);
   const [resetToken, setResetToken] = useState<string | null>(null);
   const [accountPassword, setAccountPassword] = useState('');
-  const [codeChannels, setCodeChannels] = useState<{ email: boolean; phone: boolean; phoneVia?: 'whatsapp' }>({
-    email: false,
-    phone: false,
-  });
+  const [codeChannels, setCodeChannels] = useState<{ email: boolean; phone: boolean; phoneVia?: 'whatsapp' }>({ email: false, phone: false });
   const [flowModeOverride, setFlowModeOverride] = useState<LockFlowMode | null>(null);
-
-  // Preview biometric confirmation overlay (used only if iframe policy blocks native WebAuthn)
-  const [previewPrompt, setPreviewPrompt] = useState<PreviewPromptRequest | null>(null);
 
   // Forgot PIN identity re-verification state
   const [forgotOpen, setForgotOpen] = useState(false);
+  /** Families share phones: somebody else wants to use this one. */
+  const [notMe, setNotMe] = useState(false);
   const [otpChannel, setOtpChannel] = useState<'email' | 'phone'>('email');
   const [otpSent, setOtpSent] = useState(false);
   const [otpDestination, setOtpDestination] = useState('');
@@ -62,17 +58,9 @@ export const LockScreen: React.FC<LockScreenProps> = ({
   const [forgotError, setForgotError] = useState<string | null>(null);
   const [forgotBusy, setForgotBusy] = useState(false);
 
-  useEffect(() => {
-    registerPreviewBiometricPrompt(
-      (ctx) =>
-        new Promise<boolean>((resolve) => {
-          setPreviewPrompt({ ...ctx, resolve });
-        }),
-    );
-    return () => {
-      registerPreviewBiometricPrompt(null);
-    };
-  }, []);
+  // While the PIN is being typed, the server wakes up, so checking the PIN does not wait for it.
+  useEffect(() => api.wake(), []);
+  useBackSteps(onCancelChange ? 1 : 0);
 
   const effectiveMode = flowModeOverride ?? initialMode;
 
@@ -84,18 +72,9 @@ export const LockScreen: React.FC<LockScreenProps> = ({
     initialMode: effectiveMode,
     pinLength: APP_LOCK_CONFIG.pinLength,
     resetToken,
-    onUnlockSuccess: (snap) => {
-      setFadingOut(true);
-      window.setTimeout(() => {
-        onUnlockSuccess(snap);
-      }, APP_LOCK_CONFIG.unlockFadeOutMs);
-    },
-    onSetupSuccess: (snap) => {
-      setFadingOut(true);
-      window.setTimeout(() => {
-        onSetupSuccess(snap);
-      }, APP_LOCK_CONFIG.unlockFadeOutMs);
-    },
+    onUnlockSuccess,
+    onQuickUnlock,
+    onSetupSuccess,
     onRequireFullLogin,
     accountPassword,
   });
@@ -113,10 +92,11 @@ export const LockScreen: React.FC<LockScreenProps> = ({
       });
   }, [forgotOpen]);
 
-  // Physical keyboard support (disabled when Forgot PIN dialog or preview prompt is open)
+  // Physical keyboard support (not while a sheet is open)
+  const sheetOpen = forgotOpen || notMe;
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (forgotOpen || previewPrompt) return;
+      if (sheetOpen) return;
       const activeTag = document.activeElement?.tagName;
       if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') {
         return;
@@ -134,31 +114,28 @@ export const LockScreen: React.FC<LockScreenProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [forgotOpen, previewPrompt, lock]);
+  }, [sheetOpen, lock]);
 
   const firstName = user.name.trim().split(/\s+/)[0] || user.name;
 
   let headingText = `Welcome back, ${firstName}`;
-  let helperText = 'Enter your PIN to continue';
+  let helperText = lock.busy ? 'Opening your wallet…' : (notice ?? 'Enter your PIN');
 
   if (lock.mode === 'setup-create') {
-    headingText = 'Create your PIN';
-    helperText = `Choose a ${lock.pinLength}-digit PIN to protect your account`;
-  } else if (lock.mode === 'setup-confirm') {
-    headingText = 'Confirm your PIN';
-    helperText = 'Re-enter your new PIN';
+    headingText = 'Make a PIN';
+    helperText = `${lock.pinLength} numbers only you know. You need them to open the app and to pay.`;
+  } else if (lock.mode === 'setup-confirm' || lock.mode === 'change-confirm') {
+    headingText = 'Type it again';
+    helperText = 'So we know it is right';
   } else if (lock.mode === 'change-current') {
     headingText = 'Change your PIN';
-    helperText = 'Enter your current PIN to continue';
+    helperText = 'First, the PIN you use now';
   } else if (lock.mode === 'change-new') {
-    headingText = 'Create your new PIN';
-    helperText = `Choose a ${lock.pinLength}-digit PIN`;
-  } else if (lock.mode === 'change-confirm') {
-    headingText = 'Confirm your new PIN';
-    helperText = 'Re-enter your new PIN';
+    headingText = 'Your new PIN';
+    helperText = `${lock.pinLength} numbers only you know`;
   } else if (lock.requiresFullLogin) {
-    headingText = 'Account verification required';
-    helperText = 'Too many incorrect PIN attempts';
+    headingText = 'Sign in with your password';
+    helperText = 'The PIN was wrong too many times.';
   }
 
   const handleRequestOtp = async () => {
@@ -172,14 +149,14 @@ export const LockScreen: React.FC<LockScreenProps> = ({
       setOtpSent(true);
       setOtpDestination(
         res.sentVia === 'whatsapp'
-          ? `${res.destinationMasked} on WhatsApp`
+          ? `${res.destinationMasked} on WhatsApp.`
           : res.sentVia === 'email'
-            ? `${res.destinationMasked} (WhatsApp could not reach your phone, so we emailed it)`
-            : res.destinationMasked,
+            ? `${res.destinationMasked}, because WhatsApp could not reach your phone.`
+            : `${res.destinationMasked}.`,
       );
-      setSandboxOtpNotice(res.sandboxCode ? `Preview verification code: ${res.sandboxCode}` : null);
+      setSandboxOtpNotice(res.sandboxCode ? `Test mode, nothing was sent. Code: ${res.sandboxCode}` : null);
     } catch (err) {
-      setForgotError(err instanceof Error ? err.message : 'Unable to send verification code.');
+      setForgotError(err instanceof Error ? err.message : 'We could not send the code. Please try again.');
     } finally {
       setForgotBusy(false);
     }
@@ -225,7 +202,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
       setPasswordInput('');
       setSandboxOtpNotice(null);
     } catch (err) {
-      setForgotError(err instanceof Error ? err.message : 'Verification failed.');
+      setForgotError(err instanceof Error ? err.message : 'That did not work. Please try again.');
     } finally {
       setForgotBusy(false);
     }
@@ -233,24 +210,34 @@ export const LockScreen: React.FC<LockScreenProps> = ({
 
   return (
     <div
-      className={`fixed inset-0 z-50 h-[100dvh] w-full overflow-hidden bg-surface text-ink transition-opacity duration-[220ms] motion-reduce:transition-none ${
-        fadingOut ? 'opacity-0 pointer-events-none' : 'opacity-100'
-      }`}
+      {...(onCancelChange && { role: 'dialog', 'aria-modal': true, 'aria-label': headingText })}
+      className="fixed inset-0 z-50 h-[100dvh] w-full pt-phone overflow-y-auto bg-surface text-ink"
     >
-      <div className="mx-auto h-full w-full max-w-[430px] min-w-[320px] px-6 pb-safe flex flex-col justify-between">
-        {/* Top section (~35% height): 48px top space, 48px logo, greeting, helper, PIN dots */}
-        <div className="pt-[48px] flex flex-col items-center justify-start text-center">
+      {onCancelChange && (
+        <button
+          type="button"
+          aria-label="Back"
+          onClick={onCancelChange}
+          className="absolute top-[calc(var(--clock)+0.5rem)] left-2 flex h-12 w-12 items-center justify-center rounded-full text-ink hover:bg-surface-muted cursor-pointer"
+        >
+          <span className="material-symbols-outlined text-[26px]" aria-hidden="true">
+            arrow_back
+          </span>
+        </button>
+      )}
+      <div className="mx-auto min-h-full w-full max-w-[430px] min-w-[320px] px-6 pb-safe flex flex-col justify-between">
+        <div className="pt-[clamp(20px,6dvh,56px)] flex flex-col items-center justify-start text-center">
           <img src="/icon.svg" alt="" width="48" height="48" className="w-12 h-12 shrink-0" />
 
-          <h1 className="mt-5 text-[22px] font-semibold leading-tight tracking-tight text-ink">
+          <h1 className="mt-5 short:mt-3 font-display text-2xl font-semibold leading-tight text-ink">
             {headingText}
           </h1>
 
-          <p className="mt-1.5 text-[14px] font-normal text-ink-muted">
+          <p className="mt-1.5 text-base text-ink-muted">
             {helperText}
           </p>
 
-          <div className="mt-6">
+          <div className="mt-6 short:mt-3">
             <PinDots
               length={lock.pinLength}
               filledCount={lock.digits.length}
@@ -266,21 +253,21 @@ export const LockScreen: React.FC<LockScreenProps> = ({
         </div>
 
         {/* Bottom section: 3x4 keypad + Forgot PIN? */}
-        <div className="pb-4 sm:pb-6 flex flex-col items-center">
+        <div className="sm:pb-6 flex flex-col items-center">
           {lock.requiresFullLogin || lock.accountNotFound ? (
             <div className="w-full max-w-[300px] pb-8 space-y-3 text-center">
               <button
                 type="button"
                 onClick={onRequireFullLogin}
-                className="w-full h-12 rounded-full bg-primary text-on-primary text-[14px] font-semibold cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+                className="w-full h-14 rounded-full bg-primary text-on-primary text-base font-semibold cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
               >
-                {lock.accountNotFound ? 'Sign in or create account' : 'Sign in with email and password'}
+                {lock.accountNotFound ? 'Sign in or create an account' : 'Sign in'}
               </button>
             </div>
           ) : (
             <>
               <Keypad
-                disabled={lock.isLockedOut || lock.busy || fadingOut}
+                disabled={lock.isLockedOut || lock.busy}
                 canBackspace={lock.digits.length > 0}
                 biometricAvailable={lock.biometricAvailable}
                 biometricPrompting={lock.biometricPrompting}
@@ -292,32 +279,28 @@ export const LockScreen: React.FC<LockScreenProps> = ({
 
               <div className="mt-5 min-h-[48px] flex items-center justify-center gap-4">
                 {lock.mode === 'unlock' ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setForgotError(null);
-                      setOtpSent(false);
-                      setForgotOpen(true);
-                    }}
-                    className="min-h-[48px] px-4 text-[14px] font-medium text-primary hover:opacity-80 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-                  >
-                    Forgot PIN?
-                  </button>
+                  <>
+                    <TextButton
+                      className="!min-h-12 px-4"
+                      onClick={() => {
+                        setForgotError(null);
+                        setOtpSent(false);
+                        setForgotOpen(true);
+                      }}
+                    >
+                      Forgot PIN?
+                    </TextButton>
+                    <TextButton className="!min-h-12 px-4" onClick={() => setNotMe(true)}>
+                      Not you?
+                    </TextButton>
+                  </>
                 ) : lock.mode === 'setup-confirm' || lock.mode === 'change-confirm' ? (
                   <button
                     type="button"
                     onClick={lock.restartSetupCreate}
-                    className="min-h-[48px] px-4 text-[14px] font-medium text-primary cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+                    className="min-h-[48px] px-4 text-base font-semibold text-primary hover:underline cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
                   >
-                    Choose a different PIN
-                  </button>
-                ) : onCancelChange ? (
-                  <button
-                    type="button"
-                    onClick={onCancelChange}
-                    className="min-h-[48px] px-4 text-[14px] font-medium text-ink-muted hover:text-ink cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-                  >
-                    Cancel
+                    Choose another PIN
                   </button>
                 ) : null}
               </div>
@@ -326,244 +309,104 @@ export const LockScreen: React.FC<LockScreenProps> = ({
         </div>
       </div>
 
-      {/* Identity Re-Verification Sheet for Forgot PIN? */}
-      {forgotOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-black/50 flex items-end sm:items-center justify-center p-0 sm:p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="forgot-pin-heading"
-        >
-          <div className="w-full max-w-[430px] bg-surface-card text-ink rounded-t-3xl sm:rounded-3xl p-6 pb-safe space-y-5">
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <h2 id="forgot-pin-heading" className="text-[18px] font-semibold">
-                  Verify your identity
-                </h2>
-                <p className="text-[13px] text-ink-muted mt-0.5">
-                  {codeChannels.email || codeChannels.phone
-                    ? 'Confirm a one-time code and your password to set a new PIN.'
-                    : 'Enter your account password to set a new PIN.'}
-                </p>
-              </div>
-              <button
-                type="button"
-                aria-label="Close"
-                onClick={() => setForgotOpen(false)}
-                className="min-w-[48px] min-h-[48px] flex items-center justify-center text-ink-muted cursor-pointer"
-              >
-                <svg
-                  width="20"
-                  height="20"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <path d="M18 6 6 18" />
-                  <path d="m6 6 12 12" />
-                </svg>
-              </button>
-            </div>
-
-            {forgotError && (
-              <p role="alert" className="text-[13px] font-medium text-danger">
-                {forgotError}
-              </p>
-            )}
-
-            {!codeChannels.email && !codeChannels.phone ? (
-              <form onSubmit={handlePasswordReset} className="space-y-4">
-                <div>
-                  <label
-                    htmlFor="forgot-pin-password"
-                    className="block text-[13px] font-medium text-ink mb-1.5"
-                  >
-                    Account password
-                  </label>
-                  <input
-                    id="forgot-pin-password"
-                    type="password"
-                    autoComplete="current-password"
-                    required
-                    value={passwordInput}
-                    onChange={(e) => setPasswordInput(e.target.value)}
-                    className="w-full min-h-[48px] px-4 rounded-xl bg-surface-muted text-ink text-[16px] focus:outline-2 focus:outline-primary"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  disabled={forgotBusy}
-                  className="w-full min-h-[48px] rounded-full bg-primary text-on-primary text-[14px] font-semibold cursor-pointer disabled:opacity-50"
-                >
-                  {forgotBusy ? 'Checking...' : 'Set a new PIN'}
-                </button>
-                <button
-                  type="button"
-                  onClick={onRequireFullLogin}
-                  className="w-full min-h-[44px] text-[13px] font-medium text-ink-muted cursor-pointer"
-                >
-                  Sign out and use another account
-                </button>
-              </form>
-            ) : !otpSent ? (
-              <div className="space-y-4">
-                <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-surface-muted">
-                  <button
-                    type="button"
-                    onClick={() => setOtpChannel('email')}
-                    className={`min-h-[44px] rounded-lg text-[13px] font-medium cursor-pointer ${
-                      otpChannel === 'email'
-                        ? 'bg-surface-card text-ink'
-                        : 'text-ink-muted'
-                    }`}
-                  >
-                    Email code
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!user.phone || !codeChannels.phone}
-                    onClick={() => setOtpChannel('phone')}
-                    className={`min-h-[44px] rounded-lg text-[13px] font-medium cursor-pointer disabled:opacity-40 ${
-                      otpChannel === 'phone'
-                        ? 'bg-surface-card text-ink'
-                        : 'text-ink-muted'
-                    }`}
-                  >
-                    {codeChannels.phoneVia === 'whatsapp' ? 'WhatsApp code' : 'Phone SMS code'}
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  disabled={forgotBusy}
-                  onClick={handleRequestOtp}
-                  className="w-full min-h-[48px] rounded-full bg-primary text-on-primary text-[14px] font-semibold cursor-pointer disabled:opacity-50"
-                >
-                  {forgotBusy
-                    ? 'Sending code...'
-                    : otpChannel === 'email'
-                      ? 'Send code to email'
-                      : 'Send code to phone'}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={onRequireFullLogin}
-                  className="w-full min-h-[44px] text-[13px] font-medium text-ink-muted cursor-pointer"
-                >
-                  Sign out and use another account
-                </button>
-              </div>
-            ) : (
-              <form onSubmit={handleVerifyReset} className="space-y-4">
-                <p className="text-[13px] text-ink-muted">
-                  Enter the 6-digit code sent to {otpDestination}.
-                </p>
-
-                {sandboxOtpNotice && (
-                  <p className="text-[12px] font-medium text-primary tabular-nums">
-                    {sandboxOtpNotice}
-                  </p>
-                )}
-
-                <div>
-                  <label
-                    htmlFor="reset-otp-code"
-                    className="block text-[13px] font-medium text-ink mb-1.5"
-                  >
-                    One-time code
-                  </label>
-                  <input
-                    id="reset-otp-code"
-                    type="text"
-                    inputMode="numeric"
-                    autoComplete="one-time-code"
-                    maxLength={6}
-                    required
-                    value={otpInput}
-                    onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, ''))}
-                    placeholder="6-digit code"
-                    className="w-full min-h-[48px] px-4 rounded-xl bg-surface-muted text-ink text-[15px] tabular-nums focus:outline-2 focus:outline-primary"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="reset-account-password"
-                    className="block text-[13px] font-medium text-ink mb-1.5"
-                  >
-                    Account password
-                  </label>
-                  <input
-                    id="reset-account-password"
-                    type="password"
-                    autoComplete="current-password"
-                    required
-                    value={passwordInput}
-                    onChange={(e) => setPasswordInput(e.target.value)}
-                    placeholder="Enter your password"
-                    className="w-full min-h-[48px] px-4 rounded-xl bg-surface-muted text-ink text-[15px] focus:outline-2 focus:outline-primary"
-                  />
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={forgotBusy}
-                  className="w-full min-h-[48px] rounded-full bg-primary text-on-primary text-[14px] font-semibold cursor-pointer disabled:opacity-50"
-                >
-                  {forgotBusy ? 'Verifying...' : 'Verify and reset PIN'}
-                </button>
-              </form>
-            )}
+      {notMe && (
+        <Sheet title={`Not ${firstName}?`} onClose={() => setNotMe(false)}>
+          <p className="text-base text-ink-muted">
+            Sign in with your own phone number or email. {firstName} will need their password to come back on this phone.
+          </p>
+          <div className="mt-6 space-y-3">
+            <MainButton
+              onClick={() => {
+                forgetLastSignIn();
+                onRequireFullLogin();
+              }}
+            >
+              Use another account
+            </MainButton>
+            <QuietButton onClick={() => setNotMe(false)}>Stay</QuietButton>
           </div>
-        </div>
+        </Sheet>
       )}
 
-      {/* Clearly labeled Preview Biometric Dialog (active only when iframe WebAuthn is blocked) */}
-      {previewPrompt && (
-        <div
-          className="fixed inset-0 z-50 bg-black/50 flex items-end sm:items-center justify-center p-0 sm:p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="preview-bio-title"
-        >
-          <div className="w-full max-w-[400px] bg-surface-card text-ink rounded-t-3xl sm:rounded-3xl p-6 pb-safe space-y-4">
-            <h2 id="preview-bio-title" className="text-[17px] font-semibold">
-              {previewPrompt.deviceLabel} (Preview Mode)
-            </h2>
-            <p className="text-[13px] text-ink-muted">
-              {previewPrompt.reason}
-            </p>
-            <div className="flex gap-3 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  const p = previewPrompt;
-                  setPreviewPrompt(null);
-                  p.resolve(false);
-                }}
-                className="flex-1 min-h-[48px] rounded-full bg-surface-muted text-ink text-[14px] font-medium cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const p = previewPrompt;
-                  setPreviewPrompt(null);
-                  p.resolve(true);
-                }}
-                className="flex-1 min-h-[48px] rounded-full bg-primary text-on-primary text-[14px] font-semibold cursor-pointer"
-              >
-                Confirm fingerprint
-              </button>
+      {forgotOpen && (
+        <Sheet title="Make a new PIN" onClose={() => setForgotOpen(false)}>
+          {otpSent ? (
+            <form onSubmit={handleVerifyReset} className="space-y-5">
+              <Field id="reset-otp-code" label="Code" hint={sandboxOtpNotice ?? `We sent 6 digits to ${otpDestination}`}>
+                <input
+                  id="reset-otp-code"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  required
+                  value={otpInput}
+                  onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, ''))}
+                  className={`${inputLook} tabular-nums`}
+                />
+              </Field>
+              <Field id="reset-account-password" label="Your password">
+                <input
+                  id="reset-account-password"
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                  className={inputLook}
+                />
+              </Field>
+              {forgotError && <Notice tone="bad">{forgotError}</Notice>}
+              <MainButton type="submit" missing={otpInput.length < 6 ? 'Type all 6 digits of the code.' : !passwordInput && 'Type your password.'} busy={forgotBusy && 'Checking…'}>
+                Continue
+              </MainButton>
+            </form>
+          ) : codeChannels.email || (codeChannels.phone && user.phone) ? (
+            <div className="space-y-5">
+              {codeChannels.email && codeChannels.phone && user.phone ? (
+                <Choices
+                  label="Where do we send a code?"
+                  value={otpChannel}
+                  onChange={(value) => setOtpChannel(value as 'email' | 'phone')}
+                  options={[
+                    { value: 'email', title: 'My email' },
+                    { value: 'phone', title: codeChannels.phoneVia === 'whatsapp' ? 'My phone, on WhatsApp' : 'My phone, by text message' },
+                  ]}
+                />
+              ) : (
+                <p className="text-base text-ink-muted">We send a code to your {codeChannels.email ? 'email' : 'phone'} first. You also need your password.</p>
+              )}
+              {forgotError && <Notice tone="bad">{forgotError}</Notice>}
+              <MainButton busy={forgotBusy && 'Sending…'} onClick={() => void handleRequestOtp()}>
+                Send me a code
+              </MainButton>
+              <TextButton className="block w-full" onClick={onRequireFullLogin}>
+                I forgot my password too
+              </TextButton>
             </div>
-          </div>
-        </div>
+          ) : (
+            <form onSubmit={handlePasswordReset} className="space-y-5">
+              <Field id="forgot-pin-password" label="Your password">
+                <input
+                  id="forgot-pin-password"
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                  className={inputLook}
+                />
+              </Field>
+              {forgotError && <Notice tone="bad">{forgotError}</Notice>}
+              <MainButton type="submit" missing={!passwordInput && 'Type your password.'} busy={forgotBusy && 'Checking…'}>
+                Continue
+              </MainButton>
+              <TextButton className="block w-full" onClick={onRequireFullLogin}>
+                I forgot my password too
+              </TextButton>
+            </form>
+          )}
+        </Sheet>
       )}
     </div>
   );

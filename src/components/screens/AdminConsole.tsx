@@ -1,6 +1,10 @@
 import { ArrowLeft, ChevronRight, CircleAlert, Info, ShieldCheck, Siren, TriangleAlert, type LucideIcon } from 'lucide-react';
 import React, { useCallback, useEffect, useState } from 'react';
 import { formatSLE, getAuthToken } from '../../lib/api';
+import { AgentsTab, BillsTab, HeldTab, MessagesTab, SwitchesTab } from '../admin/Desks';
+import { type Evidence, IdEvidence } from '../admin/IdEvidence';
+import { type Call, card, dangerButton, Empty, field, type GetFile, primaryButton, quietButton, useLoaded, when, words } from '../admin/kit';
+import { ExportPayments, LoansTab, PayoutMerchants } from '../admin/Money';
 
 /** The owner's console. It only draws what the server sends; the server decides who may see it. */
 
@@ -73,23 +77,16 @@ interface Overview {
   team: Array<{ id: string; name: string; watches: string; open: number }>;
   lastMoneyCheck: number | null;
   idChecksWaiting?: number;
-}
-
-interface AdminLoan {
-  id: string;
-  status: 'waiting' | 'running' | 'finished' | 'declined' | 'cancelled';
-  amount: number;
-  paid: number;
-  late: number;
-  business: string;
-  lenderName: string | null;
-  borrowerId: string;
-  borrowerName: string;
-  createdAt: string;
+  /** Airtime and electricity customers paid for, that somebody has to buy. */
+  toBuy?: number;
+  agentsWaiting?: number;
+  safePaymentsWaiting?: number;
+  messagesWaiting?: number;
+  fundraisersReported?: number;
 }
 
 interface AccountDetail {
-  /** May approve loans from their wallet. */
+  /** May give loans from their wallet. */
   lender: boolean;
   account: Account;
   idCheck?: { status: 'pending' | 'verified' | 'rejected'; note: string | null; submittedAt: number } | null;
@@ -107,9 +104,9 @@ interface LogEntry {
   at: number;
 }
 
-type Call = <T>(path: string, init?: { method: string; body?: unknown }) => Promise<T>;
-
-const TABS = ['Overview', 'Alerts', 'Accounts', 'Payments', 'Fundraisers', 'Loans', 'Log'] as const;
+const TABS = [
+  'Overview', 'Messages', 'Airtime and electricity', 'Agents', 'Held money', 'On and off', 'Alerts', 'Accounts', 'Payments', 'Fundraisers', 'Loans', 'Log',
+] as const;
 type Tab = (typeof TABS)[number];
 
 const SEVERITY: Record<Severity, { label: string; icon: LucideIcon; tone: string }> = {
@@ -118,43 +115,6 @@ const SEVERITY: Record<Severity, { label: string; icon: LucideIcon; tone: string
   medium: { label: 'Medium', icon: CircleAlert, tone: 'bg-warning-soft text-warning' },
   low: { label: 'Low', icon: Info, tone: 'bg-surface-muted text-ink-muted' },
 };
-
-const when = (value: string | number) =>
-  new Date(value).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
-const words = (value: string) => value.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase());
-
-const card = 'rounded-2xl border border-border bg-surface-card';
-const quietButton =
-  'h-10 px-4 rounded-xl border border-border-strong text-sm font-semibold text-ink hover:bg-surface-muted cursor-pointer disabled:opacity-50';
-const primaryButton =
-  'h-10 px-4 rounded-xl bg-primary text-on-primary text-sm font-semibold hover:bg-primary-hover cursor-pointer disabled:opacity-50';
-const dangerButton =
-  'h-10 px-4 rounded-xl bg-danger text-surface-card text-sm font-semibold hover:opacity-90 cursor-pointer disabled:opacity-50';
-
-const Empty: React.FC<{ children: React.ReactNode }> = ({ children }) => (
-  <p className="px-5 py-12 text-center text-sm text-ink-muted">{children}</p>
-);
-
-/** Loads one server path, and again whenever it changes or `reload` is called. */
-function useLoaded<T>(call: Call, path: string) {
-  const [data, setData] = useState<T | null>(null);
-  const [error, setError] = useState('');
-  const [turn, setTurn] = useState(0);
-  useEffect(() => {
-    let current = true;
-    call<T>(path)
-      .then((next) => {
-        if (!current) return;
-        setData(next);
-        setError('');
-      })
-      .catch((err: Error) => current && setError(err.message));
-    return () => {
-      current = false;
-    };
-  }, [call, path, turn]);
-  return { data, error, reload: useCallback(() => setTurn((t) => t + 1), []) };
-}
 
 // ---------------- charts ----------------
 
@@ -283,7 +243,7 @@ const Alerts: React.FC<{ call: Call; onOpenAccount: (id: string) => void }> = ({
         </button>
       </div>
       {error && <Empty>{error}</Empty>}
-      {data && data.alerts.length === 0 && <Empty>{closed ? 'Nothing has been closed yet.' : 'Nothing needs your attention.'}</Empty>}
+      {data && data.alerts.length === 0 && <Empty>{closed ? 'Nothing has been closed yet.' : 'No alerts.'}</Empty>}
       <ul className="divide-y divide-border">
         {data?.alerts.map((a) => (
           <AlertRow key={a.id} alert={a} call={call} onChanged={reload} onOpenAccount={onOpenAccount} />
@@ -332,7 +292,7 @@ const FundraiserRow: React.FC<{ f: AdminFundraiser; call: Call; onChanged: () =>
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const act = async (action: 'pause' | 'take-down' | 'restore') => {
+  const act = async (action: 'pause' | 'take-down' | 'restore' | 'keep') => {
     setBusy(true);
     setError('');
     try {
@@ -359,37 +319,38 @@ const FundraiserRow: React.FC<{ f: AdminFundraiser; call: Call; onChanged: () =>
     f.status === 'taken_down' ? 'bg-danger-soft text-danger' : f.status === 'paused' ? 'bg-warning-soft text-warning' : f.status === 'active' ? 'bg-success-soft text-success' : 'bg-surface-muted text-ink-muted';
   return (
     <li className="px-5 py-4">
-      <button type="button" onClick={() => void toggle()} className="w-full text-left flex items-start justify-between gap-3 cursor-pointer">
-        <span className="min-w-0">
-          <span className="block text-sm font-semibold text-ink truncate">{f.title}</span>
-          <span className="block mt-0.5 text-xs text-ink-subtle">
-            {f.creatorHandle} · {formatSLE(f.raisedAmount)} of {formatSLE(f.goalAmount)} · holds {formatSLE(f.availableBalance)} · {f.contributorCount} donations · {when(f.createdAt)}
+      <button type="button" aria-expanded={open} onClick={() => void toggle()} className="flex w-full items-center gap-3 text-left cursor-pointer">
+        <span className="min-w-0 flex-1">
+          <span className="block text-base font-semibold text-ink">{f.title}</span>
+          <span className="mt-1.5 flex flex-wrap gap-2">
+            {f.reportCount > 0 && <span className="rounded-full bg-danger-soft px-2.5 py-0.5 text-sm font-semibold text-danger">{f.reportCount} {f.reportCount === 1 ? 'report' : 'reports'}</span>}
+            <span className={`rounded-full px-2.5 py-0.5 text-sm font-semibold ${tone}`}>{words(f.status)}</span>
           </span>
+          <span className="mt-1.5 block text-sm text-ink-muted">
+            {formatSLE(f.raisedAmount)} of {formatSLE(f.goalAmount)}, from {f.contributorCount} {f.contributorCount === 1 ? 'gift' : 'gifts'}. {formatSLE(f.availableBalance)} not taken out yet.
+          </span>
+          <span className="mt-0.5 block text-sm text-ink-subtle">{f.creatorHandle} · {when(f.createdAt)}</span>
         </span>
-        <span className="flex items-center gap-2 shrink-0">
-          {f.reportCount > 0 && <span className="rounded-full bg-danger-soft px-2 py-0.5 text-xs font-semibold text-danger">{f.reportCount} reports</span>}
-          <span className={`rounded-full px-2 py-0.5 text-xs font-semibold ${tone}`}>{words(f.status)}</span>
-          <ChevronRight className={`h-4 w-4 text-ink-subtle transition-transform ${open ? 'rotate-90' : ''}`} aria-hidden="true" />
-        </span>
+        <ChevronRight className={`h-5 w-5 shrink-0 text-ink-subtle transition-transform ${open ? 'rotate-90' : ''}`} aria-hidden="true" />
       </button>
       {open && (
         <div className="mt-3 space-y-3">
           <p className="text-sm text-ink whitespace-pre-line line-clamp-6">{f.story}</p>
-          <div className="flex flex-wrap gap-2 text-xs">
-            <a href={f.sharePath} target="_blank" rel="noopener noreferrer" className="text-primary font-semibold">Open public page</a>
-            <button type="button" className="text-primary font-semibold cursor-pointer" onClick={() => onOpenAccount(f.organiserId)}>Organiser's account</button>
+          <div className="flex flex-wrap gap-2">
+            <a href={f.sharePath} target="_blank" rel="noopener noreferrer" className={`${quietButton} inline-flex items-center`}>See the page</a>
+            <button type="button" className={quietButton} onClick={() => onOpenAccount(f.organiserId)}>Who started it</button>
           </div>
-          {f.takedownReason && <p className="text-xs text-danger">Taken down: {f.takedownReason}</p>}
+          {f.takedownReason && <p className="text-sm text-danger">Taken down: {f.takedownReason}</p>}
           <div>
-            <p className="text-xs font-semibold text-ink-muted mb-1">Reports</p>
+            <p className="text-sm font-semibold text-ink-muted mb-1">Reports</p>
             {!reports ? (
-              <p className="text-xs text-ink-subtle">Loading…</p>
+              <p className="text-sm text-ink-subtle">Loading…</p>
             ) : reports.length === 0 ? (
-              <p className="text-xs text-ink-subtle">No reports.</p>
+              <p className="text-sm text-ink-subtle">No reports.</p>
             ) : (
               <ul className="space-y-1.5">
                 {reports.map((r) => (
-                  <li key={r.id} className="text-xs text-ink">
+                  <li key={r.id} className="text-sm text-ink">
                     <strong>{words(r.reason)}</strong> · {when(r.createdAt)}{r.status === 'closed' ? ' · closed' : ''}
                     {r.details && <span className="block text-ink-muted">{r.details}</span>}
                   </li>
@@ -397,14 +358,14 @@ const FundraiserRow: React.FC<{ f: AdminFundraiser; call: Call; onChanged: () =>
               </ul>
             )}
           </div>
+          <label className="block text-sm font-semibold text-ink">
+            Why? Needed to take it down. They see it.
+            <input value={reason} onChange={(e) => setReason(e.target.value)} maxLength={200} className={`${field} mt-1.5 font-normal`} />
+          </label>
           <div className="flex flex-wrap items-center gap-2">
-            <input aria-label="Why (the organiser sees this when taken down)"
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
-              maxLength={200}
-              placeholder="Why (the organiser sees this when taken down)"
-              className="h-10 min-w-0 flex-1 rounded-xl border border-border-strong bg-surface-card px-3 text-sm text-ink"
-            />
+            {f.reportCount > 0 && (
+              <button type="button" className={quietButton} disabled={busy} onClick={() => void act('keep')}>Nothing is wrong</button>
+            )}
             {f.status === 'active' && (
               <button type="button" className={quietButton} disabled={busy} onClick={() => void act('pause')}>Pause</button>
             )}
@@ -414,7 +375,7 @@ const FundraiserRow: React.FC<{ f: AdminFundraiser; call: Call; onChanged: () =>
               <button type="button" className={primaryButton} disabled={busy} onClick={() => void act('restore')}>Restore (paused)</button>
             )}
           </div>
-          {error && <p className="text-xs text-danger">{error}</p>}
+          {error && <p role="alert" className="text-sm text-danger">{error}</p>}
         </div>
       )}
     </li>
@@ -438,52 +399,11 @@ const Fundraisers: React.FC<{ call: Call; onOpenAccount: (id: string) => void }>
       </div>
       {error && <Empty>{error}</Empty>}
       {data && data.fundraisers.length === 0 && (
-        <Empty>{filter === 'reported' ? 'Nobody has reported a fundraiser.' : 'No fundraisers here.'}</Empty>
+        <Empty>{filter === 'reported' ? 'No reports are waiting.' : 'No fundraisers here.'}</Empty>
       )}
       <ul className="divide-y divide-border">
         {data?.fundraisers.map((f) => (
           <FundraiserRow key={f.id} f={f} call={call} onChanged={reload} onOpenAccount={onOpenAccount} />
-        ))}
-      </ul>
-    </section>
-  );
-};
-
-// ---------------- loans ----------------
-
-const LOAN_WORDS: Record<AdminLoan['status'], string> = { waiting: 'Waiting for a lender', running: 'Being paid back', finished: 'Paid back', declined: 'Not approved', cancelled: 'Cancelled' };
-
-const Loans: React.FC<{ call: Call; onOpenAccount: (id: string) => void }> = ({ call, onOpenAccount }) => {
-  const { data, error } = useLoaded<{ lenders: number; loans: AdminLoan[] }>(call, '/loans');
-  return (
-    <section className={card}>
-      <div className="border-b border-border px-5 py-4">
-        <h2 className="font-display text-lg font-semibold text-ink">Loans</h2>
-        {data && (
-          <p className="mt-0.5 text-sm text-ink-muted">
-            {data.lenders === 0 ? 'No lender yet, so nobody can answer requests. Open a verified account and choose Make a lender.' : `${data.lenders} lender${data.lenders === 1 ? '' : 's'} can answer requests.`}
-          </p>
-        )}
-      </div>
-      {error && <Empty>{error}</Empty>}
-      {data?.loans.length === 0 && <Empty>Nobody has asked for a loan yet.</Empty>}
-      <ul className="divide-y divide-border">
-        {data?.loans.map((l) => (
-          <li key={l.id} className="flex items-center justify-between gap-4 px-5 py-3.5">
-            <div className="min-w-0">
-              <p className="truncate text-sm font-semibold text-ink">
-                <button type="button" onClick={() => onOpenAccount(l.borrowerId)} className="text-primary hover:underline cursor-pointer">{l.borrowerName}</button>
-                {l.business && <span className="font-medium"> · {l.business}</span>}
-              </p>
-              <p className={`mt-0.5 truncate text-xs ${l.late > 0 ? 'text-danger' : 'text-ink-subtle'}`}>
-                {when(l.createdAt)} · {LOAN_WORDS[l.status]}{l.lenderName ? ` · ${l.lenderName}` : ''}{l.late > 0 ? ` · ${formatSLE(l.late)} late` : ''}
-              </p>
-            </div>
-            <p className="shrink-0 text-right text-sm font-semibold tabular-nums text-ink">
-              {formatSLE(l.amount)}
-              {l.status === 'running' && <span className="block text-xs font-medium text-ink-subtle">{formatSLE(l.paid)} back</span>}
-            </p>
-          </li>
         ))}
       </ul>
     </section>
@@ -712,10 +632,17 @@ const AccountView: React.FC<{ call: Call; id: string; onBack: () => void }> = ({
             <p className="text-sm text-ink">
               {data.lender
                 ? `${a.handle} will not see loan requests any more. Loans they already gave are still paid back to them.`
-                : `${a.handle} will see the name, phone number and request of everyone asking for a loan, and can lend from their own wallet. Only do this for a lender the Bank of Sierra Leone has licensed.`}
+                : `${a.handle} will see the name, phone number and request of everyone who asks for a loan, and can lend from their own wallet. Only do this for a lender the Bank of Sierra Leone has licensed.`}
             </p>
             <div className="flex gap-2">
-              <button type="button" disabled={busy} className={data.lender ? dangerButton : primaryButton} onClick={() => act('/lender', data.lender ? 'DELETE' : 'POST')}>{data.lender ? 'Stop as lender' : 'Make a lender'}</button>
+              <button
+                type="button"
+                disabled={busy}
+                className={data.lender ? dangerButton : primaryButton}
+                onClick={() => act('/lender', data.lender ? 'DELETE' : 'POST')}
+              >
+                {data.lender ? 'Stop as lender' : 'Make a lender'}
+              </button>
               <button type="button" className={quietButton} onClick={() => setAsking(null)}>Cancel</button>
             </div>
           </div>
@@ -764,7 +691,7 @@ const AccountView: React.FC<{ call: Call; id: string; onBack: () => void }> = ({
 
 // ---------------- overview ----------------
 
-const OverviewTab: React.FC<{ call: Call; loadPhoto: LoadPhoto; onTab: (tab: Tab) => void }> = ({ call, loadPhoto, onTab }) => {
+const OverviewTab: React.FC<{ call: Call; getFile: GetFile; onTab: (tab: Tab) => void }> = ({ call, getFile, onTab }) => {
   const { data, error, reload } = useLoaded<Overview>(call, '/overview');
   const [checking, setChecking] = useState(false);
   const [problem, setProblem] = useState('');
@@ -795,6 +722,8 @@ const OverviewTab: React.FC<{ call: Call; loadPhoto: LoadPhoto; onTab: (tab: Tab
   ];
   return (
     <div className="space-y-5">
+      <ForYou data={data} onTab={onTab} />
+
       <button
         type="button"
         onClick={() => onTab('Alerts')}
@@ -809,7 +738,7 @@ const OverviewTab: React.FC<{ call: Call; loadPhoto: LoadPhoto; onTab: (tab: Tab
               ? `${serious} alert${serious === 1 ? ' needs' : 's need'} you now`
               : open
                 ? `${open} alert${open === 1 ? '' : 's'} to look at when you can`
-                : 'Nothing needs your attention'}
+                : 'No alerts'}
           </span>
           {serious > 0 && open > serious && <span className="text-sm text-ink-muted">{open - serious} less urgent</span>}
         </span>
@@ -883,14 +812,45 @@ const OverviewTab: React.FC<{ call: Call; loadPhoto: LoadPhoto; onTab: (tab: Tab
         </ul>
       </section>
 
-      <IdChecks call={call} loadPhoto={loadPhoto} onChange={reload} />
+      <IdChecks call={call} getFile={getFile} onChange={reload} />
 
       <ShutOut call={call} />
     </div>
   );
 };
 
-interface IdCheck {
+/** Customers and shops waiting for the owner. Nothing here means nobody waits. */
+const ForYou: React.FC<{ data: Overview; onTab: (tab: Tab) => void }> = ({ data, onTab }) => {
+  const some = (count = 0, one: string, more: string) => [count, count === 1 ? one : more] as const;
+  const waiting: Array<[...ReturnType<typeof some>, () => void]> = [
+    [...some(data.messagesWaiting, 'message to answer', 'messages to answer'), () => onTab('Messages')],
+    [...some(data.toBuy, 'airtime or electricity to buy', 'airtime or electricity to buy'), () => onTab('Airtime and electricity')],
+    [...some(data.safePaymentsWaiting, 'problem with held money', 'problems with held money'), () => onTab('Held money')],
+    [...some(data.idChecksWaiting, 'ID to check', 'IDs to check'), () => document.getElementById('id-checks')?.scrollIntoView({ behavior: 'smooth' })],
+    [...some(data.agentsWaiting, 'shop that wants to be an agent', 'shops that want to be agents'), () => onTab('Agents')],
+    [...some(data.fundraisersReported, 'fundraiser somebody reported', 'fundraisers somebody reported'), () => onTab('Fundraisers')],
+  ];
+  const now = waiting.filter(([count]) => count > 0);
+  if (now.length === 0) return null;
+  return (
+    <section className={card}>
+      <h2 className="border-b border-border px-5 py-4 font-display text-lg font-semibold text-ink">People are waiting for you</h2>
+      <ul className="divide-y divide-border">
+        {now.map(([count, what, open]) => (
+          <li key={what}>
+            <button type="button" onClick={open} className="flex w-full items-center gap-4 px-5 py-4 text-left hover:bg-surface-muted cursor-pointer">
+              <span className="min-w-8 font-display text-xl font-semibold tabular-nums text-ink">{count}</span>
+              <span className="flex-1 text-base text-ink">{what}</span>
+              <ChevronRight aria-hidden size={20} className="text-ink-subtle" />
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+};
+
+interface IdCheck extends Evidence {
   userId: string;
   handle: string | null;
   email: string | null;
@@ -902,153 +862,7 @@ interface IdCheck {
   address: string;
   phone: string;
   submittedAt: number;
-  photos?: Array<{ id: string; kind: string; takenAt: number }>;
-  selfieSteps?: string[];
-  provider?: {
-    name: string;
-    status: string;
-    verdict: string | null;
-    summary: {
-      idDocument: string | null;
-      liveness: string | null;
-      faceMatch: string | null;
-      faceMatchScore: number | null;
-      idNumberMatches: boolean | null;
-      nameMatches: boolean | null;
-      birthDateMatches: boolean | null;
-      notes: string[];
-    } | null;
-  } | null;
 }
-
-/** Fetches one ID photo with the admin's sign-in and console pass, as an object URL. */
-type LoadPhoto = (path: string) => Promise<string>;
-/** Fetches a file from the console with the admin's pass and saves it on this device. */
-type Download = (path: string, fallbackName: string) => Promise<void>;
-
-const PHOTO_LABELS: Record<string, string> = {
-  id_front: 'ID front',
-  id_back: 'ID back',
-  selfie: 'Selfie, facing camera',
-  selfie_left: 'Selfie, asked to turn left',
-  selfie_right: 'Selfie, asked to turn right',
-};
-
-const PHOTO_ORDER = ['id_front', 'id_back', 'selfie', 'selfie_left', 'selfie_right'];
-
-const STEP_NAMES: Record<string, string> = { center: 'face the camera', left: 'turn left', right: 'turn right' };
-
-const yesNo = (v: boolean | null) => (v === null ? 'Not checked' : v ? 'Matches' : 'Does not match');
-
-/** One stored photo. It is only fetched when the admin opens it, and the object URL is freed on close. */
-const IdPhoto: React.FC<{ loadPhoto: LoadPhoto; userId: string; photo: { id: string; kind: string } }> = ({ loadPhoto, userId, photo }) => {
-  const [url, setUrl] = useState('');
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    let alive = true;
-    let made = '';
-    loadPhoto(`/id-checks/${encodeURIComponent(userId)}/photos/${encodeURIComponent(photo.id)}`)
-      .then((u) => {
-        made = u;
-        if (alive) setUrl(u);
-        else URL.revokeObjectURL(u);
-      })
-      .catch(() => alive && setFailed(true));
-    return () => {
-      alive = false;
-      if (made) URL.revokeObjectURL(made);
-    };
-  }, [loadPhoto, userId, photo.id]);
-
-  const label = PHOTO_LABELS[photo.kind] ?? photo.kind;
-  return (
-    <figure className="space-y-1">
-      <div className="flex aspect-[4/3] items-center justify-center overflow-hidden rounded-xl border border-border bg-surface-muted">
-        {url ? (
-          <a href={url} target="_blank" rel="noreferrer" className="block h-full w-full">
-            <img src={url} alt={label} className="h-full w-full object-contain" />
-          </a>
-        ) : (
-          <span className="text-xs text-ink-muted">{failed ? 'Could not load' : 'Loading'}</span>
-        )}
-      </div>
-      <figcaption className="text-xs text-ink-muted">{label}</figcaption>
-    </figure>
-  );
-};
-
-/** Photos and any provider result for one check, shown on request so images are not fetched for every row. */
-const IdEvidence: React.FC<{ check: IdCheck; loadPhoto: LoadPhoto }> = ({ check, loadPhoto }) => {
-  const [open, setOpen] = useState(false);
-  const photos = [...(check.photos ?? [])].sort((a, b) => PHOTO_ORDER.indexOf(a.kind) - PHOTO_ORDER.indexOf(b.kind));
-  const provider = check.provider;
-  const summary = provider?.summary;
-
-  if (!photos.length && !provider) {
-    return <p className="text-sm text-ink-muted">No photos sent with this check. Judge it from the details above.</p>;
-  }
-
-  return (
-    <div className="space-y-3">
-      {provider && (
-        <div className="rounded-xl border border-border px-4 py-3 text-sm">
-          <p className="font-semibold text-ink">
-            {provider.name}: {provider.status}
-            {provider.verdict === 'review' ? ', needs your review' : ''}
-          </p>
-          {summary && (
-            <dl className="mt-2 grid grid-cols-1 gap-x-6 gap-y-1 sm:grid-cols-2">
-              {([
-                ['ID document', summary.idDocument ?? 'Not checked'],
-                ['Liveness', summary.liveness ?? 'Not checked'],
-                ['Face match', summary.faceMatch ? `${summary.faceMatch}${summary.faceMatchScore !== null ? ` (${summary.faceMatchScore})` : ''}` : 'Not checked'],
-                ['ID number', yesNo(summary.idNumberMatches)],
-                ['Name', yesNo(summary.nameMatches)],
-                ['Date of birth', yesNo(summary.birthDateMatches)],
-              ] as Array<[string, string]>).map(([label, value]) => (
-                <div key={label} className="flex justify-between gap-3 sm:block">
-                  <dt className="text-ink-muted">{label}</dt>
-                  <dd className="font-medium text-ink sm:mt-0.5">{value}</dd>
-                </div>
-              ))}
-            </dl>
-          )}
-          {summary?.notes.length ? (
-            <ul className="mt-2 list-disc space-y-0.5 pl-5 text-ink-muted">
-              {summary.notes.map((n) => (
-                <li key={n}>{n}</li>
-              ))}
-            </ul>
-          ) : null}
-        </div>
-      )}
-      {photos.length > 0 &&
-        (open ? (
-          <div className="space-y-2">
-            {check.selfieSteps?.length ? (
-              <p className="text-sm text-ink-muted">
-                The customer was asked to {check.selfieSteps.map((s) => STEP_NAMES[s] ?? s).join(', then ')}. Check the
-                selfies follow that order, show the same live person, and match the face on the ID.
-              </p>
-            ) : null}
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-              {photos.map((p) => (
-                <IdPhoto key={p.id} loadPhoto={loadPhoto} userId={check.userId} photo={p} />
-              ))}
-            </div>
-            <button type="button" className={quietButton} onClick={() => setOpen(false)}>
-              Hide photos
-            </button>
-          </div>
-        ) : (
-          <button type="button" className={quietButton} onClick={() => setOpen(true)}>
-            Show {photos.length} photos
-          </button>
-        ))}
-    </div>
-  );
-};
 
 const DOCUMENT_NAMES: Record<string, string> = {
   nin: 'National ID (NIN)',
@@ -1058,7 +872,7 @@ const DOCUMENT_NAMES: Record<string, string> = {
 };
 
 /** IDs customers sent for higher limits. Nothing goes up until an admin approves here. */
-const IdChecks: React.FC<{ call: Call; loadPhoto: LoadPhoto; onChange: () => void }> = ({ call, loadPhoto, onChange }) => {
+const IdChecks: React.FC<{ call: Call; getFile: GetFile; onChange: () => void }> = ({ call, getFile, onChange }) => {
   const { data, error, reload } = useLoaded<{ checks: IdCheck[] }>(call, '/id-checks');
   const [declining, setDeclining] = useState('');
   const [reason, setReason] = useState('');
@@ -1085,7 +899,7 @@ const IdChecks: React.FC<{ call: Call; loadPhoto: LoadPhoto; onChange: () => voi
   };
 
   return (
-    <section className={card}>
+    <section id="id-checks" className={card}>
       <div className="border-b border-border px-5 py-4">
         <h2 className="font-display text-lg font-semibold text-ink">ID checks</h2>
         <p className="text-sm text-ink-muted">Customers keep standard limits until you approve their ID.</p>
@@ -1116,7 +930,7 @@ const IdChecks: React.FC<{ call: Call; loadPhoto: LoadPhoto; onChange: () => voi
                 </div>
               ))}
             </dl>
-            <IdEvidence check={c} loadPhoto={loadPhoto} />
+            <IdEvidence userId={c.userId} evidence={c} getFile={getFile} />
             {declining === c.userId ? (
               <form
                 className="flex flex-col gap-2 sm:flex-row"
@@ -1265,165 +1079,6 @@ const ShutOut: React.FC<{ call: Call }> = ({ call }) => {
   );
 };
 
-interface PayoutMerchant {
-  id: string;
-  name: string | null;
-  handle: string | null;
-  email: string | null;
-  role: string | null;
-  addedAt: number;
-  addedBy: string | null;
-}
-
-/** Merchants that may pay out through the payouts API, such as a marketplace paying its sellers. */
-const PayoutMerchants: React.FC<{ call: Call }> = ({ call }) => {
-  const { data, error, reload } = useLoaded<{ merchants: PayoutMerchant[]; fromSettings: string[] }>(call, '/payout-merchants');
-  const [account, setAccount] = useState('');
-  const [busy, setBusy] = useState('');
-  const [problem, setProblem] = useState('');
-  const field = 'h-10 w-full min-w-0 rounded-xl border border-border-strong bg-surface-card px-3 text-sm text-ink';
-
-  const run = async (key: string, path: string, init: { method: string; body?: unknown }) => {
-    setBusy(key);
-    setProblem('');
-    try {
-      await call(path, init);
-      reload();
-      return true;
-    } catch (err) {
-      setProblem((err as Error).message);
-      return false;
-    } finally {
-      setBusy('');
-    }
-  };
-
-  const none = data && data.merchants.length === 0 && data.fromSettings.length === 0;
-  return (
-    <section className={card}>
-      <div className="border-b border-border px-5 py-4">
-        <h2 className="font-display text-lg font-semibold text-ink">Merchant payouts</h2>
-        <p className="mt-1 text-sm text-ink-muted">
-          Merchants listed here may send money from their balance to wallets and mobile money numbers.
-        </p>
-      </div>
-      {(problem || error) && <p role="alert" className="px-5 pt-3 text-sm text-danger">{problem || error}</p>}
-      {none && <p className="px-5 py-4 text-sm text-ink-muted">No merchant can pay out yet.</p>}
-      <ul className="divide-y divide-border">
-        {data?.merchants.map((m) => (
-          <li key={m.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
-            <div className="min-w-0">
-              <p className="text-sm font-semibold text-ink">{m.name ?? m.id}{m.handle ? ` · @${m.handle}` : ''}</p>
-              <p className="text-sm text-ink-muted">
-                {m.email ?? m.id} · added {when(m.addedAt)}{m.addedBy ? ` by ${m.addedBy}` : ''}
-              </p>
-            </div>
-            <button
-              type="button"
-              className={quietButton}
-              disabled={busy === m.id}
-              onClick={() => void run(m.id, `/payout-merchants/${encodeURIComponent(m.id)}`, { method: 'DELETE' })}
-            >
-              Remove
-            </button>
-          </li>
-        ))}
-        {data?.fromSettings.map((name) => (
-          <li key={`setting-${name}`} className="px-5 py-3.5">
-            <p className="text-sm font-semibold text-ink">{name}</p>
-            <p className="text-sm text-ink-muted">Set in Vercel (MERCHANT_PAYOUTS_ALLOWED), changed only there</p>
-          </li>
-        ))}
-      </ul>
-      <form
-        className="grid grid-cols-1 gap-2 border-t border-border px-5 py-4 sm:grid-cols-[1fr_auto]"
-        onSubmit={async (event) => {
-          event.preventDefault();
-          const ok = await run('new', '/payout-merchants', { method: 'POST', body: { account: account.trim() } });
-          if (ok) setAccount('');
-        }}
-      >
-        <input
-          className={field}
-          value={account}
-          maxLength={120}
-          aria-label="Merchant @handle, email or account id"
-          placeholder="Merchant @handle, email or account id"
-          onChange={(e) => setAccount(e.target.value)}
-        />
-        <button type="submit" className={primaryButton} disabled={busy === 'new' || account.trim().length < 2}>
-          Allow payouts
-        </button>
-      </form>
-    </section>
-  );
-};
-
-const EXPORT_TYPES = [
-  'deposit', 'withdrawal', 'transfer_out', 'transfer_in', 'escrow_hold', 'escrow_release', 'reserve_release',
-  'escrow_refund', 'card_load', 'card_unload', 'bill_payment', 'fundraiser_contribution', 'fundraiser_payout',
-  'osusu_payment', 'osusu_payout', 'osusu_return', 'loan_given', 'loan_received', 'loan_payment', 'loan_repaid', 'gateway_checkout',
-] as const;
-
-/** Every transaction as a spreadsheet file (CSV) for Excel or Google Sheets. */
-const ExportTransactions: React.FC<{ download: Download }> = ({ download }) => {
-  const [from, setFrom] = useState('');
-  const [to, setTo] = useState('');
-  const [type, setType] = useState('all');
-  const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState('');
-  const today = new Date().toISOString().slice(0, 10);
-  const field = 'h-10 w-full min-w-0 rounded-xl border border-border-strong bg-surface-card px-3 text-sm text-ink';
-  const save = async (event: React.FormEvent) => {
-    event.preventDefault();
-    setBusy(true);
-    setProblem('');
-    const query = new URLSearchParams();
-    if (from) query.set('from', from);
-    if (to) query.set('to', to);
-    if (type !== 'all') query.set('type', type);
-    try {
-      await download(`/transactions/export?${query}`, `anbarr-pay-transactions-${today}.csv`);
-    } catch (err) {
-      setProblem((err as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <section className={card}>
-      <div className="border-b border-border px-5 py-4">
-        <h2 className="font-display text-lg font-semibold text-ink">Download transactions</h2>
-        <p className="mt-1 text-sm text-ink-muted">
-          A spreadsheet of every transaction, oldest first, that opens in Excel or Google Sheets. Leave the dates empty
-          for everything. Each download is noted in the admin log.
-        </p>
-      </div>
-      {problem && <p role="alert" className="px-5 pt-3 text-sm text-danger">{problem}</p>}
-      <form className="grid grid-cols-1 gap-2 px-5 py-4 sm:grid-cols-[1fr_1fr_1fr_auto] sm:items-end" onSubmit={save}>
-        <label className="text-xs font-semibold text-ink-muted">
-          From
-          <input type="date" className={`${field} mt-1`} value={from} max={to || today} onChange={(e) => setFrom(e.target.value)} />
-        </label>
-        <label className="text-xs font-semibold text-ink-muted">
-          To
-          <input type="date" className={`${field} mt-1`} value={to} min={from || undefined} max={today} onChange={(e) => setTo(e.target.value)} />
-        </label>
-        <label className="text-xs font-semibold text-ink-muted">
-          Type
-          <select className={`${field} mt-1`} value={type} onChange={(e) => setType(e.target.value)}>
-            <option value="all">All types</option>
-            {EXPORT_TYPES.map((t) => <option key={t} value={t}>{words(t)}</option>)}
-          </select>
-        </label>
-        <button type="submit" className={primaryButton} disabled={busy}>
-          {busy ? 'Preparing…' : 'Download spreadsheet'}
-        </button>
-      </form>
-    </section>
-  );
-};
-
 const Log: React.FC<{ call: Call }> = ({ call }) => {
   const { data, error } = useLoaded<{ entries: LogEntry[] }>(call, '/log');
   return (
@@ -1474,50 +1129,21 @@ export const AdminConsole: React.FC<{ onExit: () => void }> = ({ onExit }) => {
     [pass],
   );
 
-  const loadPhoto = useCallback<LoadPhoto>(
+  const getFile = useCallback<GetFile>(
     async (path) => {
       const res = await fetch(`/api/admin${path}`, {
         cache: 'no-store',
-        headers: {
-          Authorization: `Bearer ${getAuthToken() ?? ''}`,
-          ...(pass ? { 'X-Console-Pass': pass } : {}),
-        },
-      });
-      if (!res.ok) throw new Error('Could not load the photo.');
-      return URL.createObjectURL(await res.blob());
-    },
-    [pass],
-  );
-
-  const download = useCallback<Download>(
-    async (path, fallbackName) => {
-      const res = await fetch(`/api/admin${path}`, {
-        cache: 'no-store',
-        headers: {
-          Authorization: `Bearer ${getAuthToken() ?? ''}`,
-          ...(pass ? { 'X-Console-Pass': pass } : {}),
-        },
+        headers: { Authorization: `Bearer ${getAuthToken() ?? ''}`, ...(pass ? { 'X-Console-Pass': pass } : {}) },
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
         if (data.locked) setPass('');
-        throw new Error(data.error || 'The download did not work. Please try again.');
+        throw new Error(data.error || 'That did not work. Please try again.');
       }
-      let blob: Blob;
-      try {
-        blob = await res.blob();
-      } catch {
-        throw new Error('The download stopped before it finished. Please try again.');
-      }
-      const named = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') ?? '')?.[1];
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = named || fallbackName;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      const file = await res.blob().catch(() => {
+        throw new Error('It stopped before it finished. Please try again.');
+      });
+      return { file, name: /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') ?? '')?.[1] ?? null };
     },
     [pass],
   );
@@ -1555,7 +1181,7 @@ export const AdminConsole: React.FC<{ onExit: () => void }> = ({ onExit }) => {
 
   if (!pass) {
     return (
-      <div className="min-h-screen bg-surface">
+      <div className="min-h-screen pt-phone pb-phone bg-surface">
         {header}
         <main className="mx-auto max-w-sm px-4 pt-20">
           <form onSubmit={unlock} className="space-y-4">
@@ -1587,9 +1213,9 @@ export const AdminConsole: React.FC<{ onExit: () => void }> = ({ onExit }) => {
   }
 
   return (
-    <div className="min-h-screen bg-surface">
+    <div className="min-h-screen pt-phone pb-phone bg-surface">
       {header}
-      <nav aria-label="Admin sections" className="sticky top-0 z-30 border-b border-border bg-surface-card">
+      <nav aria-label="Admin sections" className="sticky top-phone z-30 border-b border-border bg-surface-card">
         <div className="mx-auto flex max-w-6xl gap-5 overflow-x-auto px-4 sm:px-6 lg:px-8">
           {TABS.map((t) => (
             <button
@@ -1610,20 +1236,25 @@ export const AdminConsole: React.FC<{ onExit: () => void }> = ({ onExit }) => {
         </div>
       </nav>
       <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6 lg:px-8">
-        {tab === 'Overview' && <OverviewTab call={call} loadPhoto={loadPhoto} onTab={setTab} />}
+        {tab === 'Overview' && <OverviewTab call={call} getFile={getFile} onTab={setTab} />}
+        {tab === 'Messages' && <MessagesTab call={call} onOpenAccount={openAccount} />}
+        {tab === 'Airtime and electricity' && <BillsTab call={call} onOpenAccount={openAccount} />}
+        {tab === 'Agents' && <AgentsTab call={call} onOpenAccount={openAccount} />}
+        {tab === 'Held money' && <HeldTab call={call} onOpenAccount={openAccount} />}
+        {tab === 'On and off' && <SwitchesTab call={call} />}
         {tab === 'Alerts' && <Alerts call={call} onOpenAccount={openAccount} />}
         {tab === 'Accounts' && (accountId
           ? <AccountView key={accountId} call={call} id={accountId} onBack={() => setAccountId(null)} />
           : <Accounts call={call} onOpenAccount={openAccount} />)}
         {tab === 'Payments' && (
-          <div className="space-y-6">
-            <ExportTransactions download={download} />
-            <PayoutMerchants call={call} />
+          <div className="space-y-5">
             <Payments call={call} onOpenAccount={openAccount} />
+            <ExportPayments getFile={getFile} />
+            <PayoutMerchants call={call} />
           </div>
         )}
         {tab === 'Fundraisers' && <Fundraisers call={call} onOpenAccount={openAccount} />}
-        {tab === 'Loans' && <Loans call={call} onOpenAccount={openAccount} />}
+        {tab === 'Loans' && <LoansTab call={call} onOpenAccount={openAccount} />}
         {tab === 'Log' && <Log call={call} />}
       </main>
     </div>

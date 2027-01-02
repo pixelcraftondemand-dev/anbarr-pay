@@ -3,7 +3,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import test from 'node:test';
-import { createServerApp, isAllowedWebAuthnOrigin } from '../server';
+import { createServerApp } from '../server';
+import { androidOriginFor, isAllowedPasskeyOrigin } from '../server/passkeyOrigin';
 import { MemoryAnbarrDatabase } from './helpers/memoryStore';
 
 // Plays the phone's fingerprint sensor: a real P-256 key, signing exactly what a browser's
@@ -127,30 +128,33 @@ test('fingerprint unlock: register this phone, then sign in with it; replays and
   }
 });
 
-test('fingerprint unlock works in the Android app: every key the site vouches for is accepted, no other', async () => {
-  const links = JSON.parse(fs.readFileSync('public/.well-known/assetlinks.json', 'utf8'));
-  const appOrigin = (hex: string) => `android:apk-key-hash:${b64u(Buffer.from(hex.replace(/:/g, ''), 'hex'))}`;
-  const appKeys: string[] = links[0].target.sha256_cert_fingerprints;
-  for (const key of appKeys) {
-    assert.equal(isAllowedWebAuthnOrigin(appOrigin(key), 'anbarrpay.com'), true);
-    assert.equal(isAllowedWebAuthnOrigin(appOrigin(key), 'other.example'), false);
+test('fingerprint inside our Android app: Android names the app instead of a web address, and only ours counts', async () => {
+  // Every certificate our website lists for Android has to be accepted.
+  const links = JSON.parse(fs.readFileSync('public/.well-known/assetlinks.json', 'utf8')) as Array<{ target: { sha256_cert_fingerprints?: string[] } }>;
+  const listed = links.flatMap((l) => l.target.sha256_cert_fingerprints ?? []).map(androidOriginFor);
+  assert.ok(listed.length > 0);
+  for (const origin of listed) {
+    assert.match(origin, /^android:apk-key-hash:[A-Za-z0-9_-]{43}$/);
+    assert.equal(isAllowedPasskeyOrigin(origin, 'anbarrpay.com'), true);
+    assert.equal(isAllowedPasskeyOrigin(origin, 'other-site.example'), false);
   }
-  assert.equal(isAllowedWebAuthnOrigin(appOrigin('00'.repeat(32)), 'anbarrpay.com'), false);
-  assert.equal(isAllowedWebAuthnOrigin('https://anbarrpay.com', 'anbarrpay.com'), true);
+  const ours = listed[0];
+  const someoneElse = androidOriginFor(crypto.randomBytes(32).toString('hex'));
+  assert.equal(isAllowedPasskeyOrigin(someoneElse, 'anbarrpay.com'), false);
+  assert.equal(isAllowedPasskeyOrigin('https://anbarrpay.com', 'anbarrpay.com'), true);
 
-  // The whole path, as the app sends it: turn it on, then unlock.
   const { app, close } = await createServerApp({
     db: new MemoryAnbarrDatabase().asAnbarrDatabase(), isProd: false, attachVite: false, disableWorker: true,
   });
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
   const { port } = server.address() as { port: number };
+  let ip = 60;
   const call = async (path: string, body: unknown, token?: string) => {
     const res = await fetch(`http://127.0.0.1:${port}${path}`, {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json',
-        'X-Forwarded-Host': 'anbarrpay.com',
+        'Content-Type': 'application/json', 'X-Forwarded-For': `198.51.100.${ip++}`, 'X-Forwarded-Host': 'anbarrpay.com',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify(body),
@@ -158,23 +162,35 @@ test('fingerprint unlock works in the Android app: every key the site vouches fo
     return { status: res.status, body: (await res.json()) as Record<string, any> };
   };
   try {
-    const { body: reg } = await call('/api/auth/register', {
-      name: 'Fatmata Sesay', handle: 'fatmata_s', email: 'fatmata@example.com',
-      phone: '076 555 123', role: 'buyer', password: 'GoodPassword1',
+    const reg = await call('/api/auth/register', {
+      name: 'Ibrahim Koroma', handle: 'ibrahim_k', email: 'ibrahim@example.com', phone: '076 555 321', role: 'buyer', password: 'GoodPassword1',
     });
+    const token = reg.body.token as string;
     const phone = authenticator('anbarrpay.com');
-    const origin = appOrigin(appKeys[0]);
-    const { body: add } = await call('/api/auth/biometric/register/options', {}, reg.token);
-    const enrolled = await call('/api/auth/biometric/register/verify', {
-      challengeId: add.challengeId, credentialId: phone.credentialId, publicKeySpki: phone.publicKeySpki,
-      algorithm: -7, deviceLabel: 'Android Fingerprint', ...phone.create(add.options.challenge, origin),
-    }, reg.token);
-    assert.equal(enrolled.status, 200, JSON.stringify(enrolled.body));
-    const { body: ask } = await call('/api/auth/biometric/login/options', { identifier: 'fatmata@example.com' });
-    const unlocked = await call('/api/auth/biometric/login/verify', {
-      challengeId: ask.challengeId, credentialId: phone.credentialId, ...phone.get(ask.options.challenge, origin, 1),
-    });
+    const enrol = async (origin: string) => {
+      const opts = await call('/api/auth/biometric/register/options', {}, token);
+      assert.equal(opts.body.options.rp.id, 'anbarrpay.com');
+      return call('/api/auth/biometric/register/verify', {
+        challengeId: opts.body.challengeId, credentialId: phone.credentialId, publicKeySpki: phone.publicKeySpki,
+        algorithm: -7, deviceLabel: 'Tecno Spark', ...phone.create(opts.body.options.challenge, origin),
+      }, token);
+    };
+    const refused = await enrol(someoneElse);
+    assert.equal(refused.status, 400);
+    assert.doesNotMatch(refused.body.error, /webauthn|origin|passkey|challenge/i, 'people read plain words');
+    assert.equal((await enrol(ours)).status, 200);
+
+    const signIn = async (origin: string, counter: number) => {
+      const opts = await call('/api/auth/biometric/login/options', { identifier: '@ibrahim_k' });
+      assert.deepEqual(opts.body.options.allowCredentials[0].transports, ['internal']);
+      return call('/api/auth/biometric/login/verify', {
+        challengeId: opts.body.challengeId, credentialId: phone.credentialId, ...phone.get(opts.body.options.challenge, origin, counter),
+      });
+    };
+    assert.equal((await signIn(someoneElse, 1)).status, 401);
+    const unlocked = await signIn(ours, 2);
     assert.equal(unlocked.status, 200, JSON.stringify(unlocked.body));
+    assert.equal(unlocked.body.snapshot.user.handle, '@ibrahim_k');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     close();

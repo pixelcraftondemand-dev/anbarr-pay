@@ -1,4 +1,4 @@
-import express, { Router, type NextFunction, type Request, type Response } from 'express';
+import express, { Router, type Request, type Response } from 'express';
 import {
   fromMinor,
   toMinor,
@@ -8,6 +8,7 @@ import {
   type StoredTransaction,
   type StoredUser,
 } from './db.ts';
+import { amountFrom, cleanText, money, Refusal, run, type FeatureDeps } from './features.ts';
 import { KYC_TIER_LIMITS } from './kyc.ts';
 import { MobileMoneyError, publicMovement, type MobileMoney } from './mobileMoney.ts';
 import { createRateLimiter, sanitizeText } from './security.ts';
@@ -36,52 +37,12 @@ const PHOTO_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const REPORT_REASONS = new Set(['scam', 'misleading', 'offensive', 'not_allowed', 'other']);
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-type Limits = { ok: true } | { ok: false; error: string };
-
-export interface FundraiserDeps {
-  db: AnbarrDatabase;
+export interface FundraiserDeps extends FeatureDeps {
   mobileMoney: MobileMoney;
   /** Whether phones can give to this organiser's fundraisers (the rail is on for them). */
   phoneGivingFor: (organiser: StoredUser | null) => boolean;
-  requireAuth: (req: Request, res: Response, next: NextFunction) => void;
   getSessionUser: (req: Request) => Promise<StoredUser | null>;
-  idemp: (scope: string, required?: boolean) => (req: Request, res: Response, next: NextFunction) => void;
-  walletSensitiveLimiter: (req: Request, res: Response, next: NextFunction) => void;
-  consumeAndVerifySca: (
-    userId: string,
-    rawToken: string,
-    action: string,
-    target: string,
-    amountMinor: number,
-  ) => Promise<{ ok: true } | { ok: false; error: string }>;
-  checkOutflowLimits: (user: StoredUser, amount: number) => Promise<Limits>;
-  checkBalanceCap: (user: StoredUser, amount: number) => Limits;
-  buildSnapshot: (user: StoredUser) => Promise<unknown>;
-  newId: (prefix: string) => string;
   sendMobileMoneyError: (res: Response, err: unknown) => void;
-}
-
-class FundraiserError extends Error {
-  constructor(message: string, public readonly status = 400) {
-    super(message);
-  }
-}
-
-const money = (n: number) => `SLE ${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-const roundMoney = (n: number) => fromMinor(toMinor(n));
-
-function parseAmount(raw: unknown, max: number): number | null {
-  const num = typeof raw === 'number' ? raw : Number(raw);
-  if (!Number.isFinite(num) || num <= 0 || num > max) return null;
-  const rounded = roundMoney(num);
-  return rounded > 0 ? rounded : null;
-}
-
-/** Plain text: no control characters, no angle brackets, lines kept. */
-function cleanText(raw: unknown, max: number, multiline = false): string {
-  const text = typeof raw === 'string' ? raw : '';
-  const stripped = text.replace(multiline ? /[\u0000-\u0009\u000b-\u001f<>]/g : /[\u0000-\u001f<>]/g, ' ');
-  return (multiline ? stripped.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n') : stripped.replace(/\s+/g, ' ')).trim().slice(0, max);
 }
 
 export const fundraiserIdFrom = (raw: unknown) => sanitizeText(raw, 32).toUpperCase().replace(/[^A-Z0-9-]/g, '');
@@ -161,17 +122,6 @@ function parseEndsAt(raw: unknown): string | undefined | null {
 export function createFundraiserRouter(deps: FundraiserDeps): Router {
   const { db, requireAuth } = deps;
   const router = Router();
-  const run =
-    (fn: (req: Request, res: Response) => Promise<unknown>) => (req: Request, res: Response, next: NextFunction) => {
-      fn(req, res).catch((err) => {
-        if (err instanceof FundraiserError || err instanceof MobileMoneyError) {
-          res.status(err.status).json({ error: err.message });
-          return;
-        }
-        next(err);
-      });
-    };
-
   const createLimiter = createRateLimiter({
     windowMs: 60 * 60 * 1000,
     max: 10,
@@ -201,7 +151,7 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
   async function visibleFundraiser(req: Request, viewer: StoredUser | null) {
     const f = await db.getFundraiserById(fundraiserIdFrom(req.params.id));
     if (!f || (!isPublic(f) && f.organiserId !== viewer?.id)) {
-      throw new FundraiserError('This fundraiser was not found.', 404);
+      throw new Refusal('This fundraiser was not found.', 404);
     }
     return f;
   }
@@ -209,8 +159,8 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
   async function ownFundraiser(req: Request, res: Response) {
     const user = res.locals.user as StoredUser;
     const f = await db.getFundraiserById(fundraiserIdFrom(req.params.id));
-    if (!f) throw new FundraiserError('This fundraiser was not found.', 404);
-    if (f.organiserId !== user.id) throw new FundraiserError('Only the organiser can change this fundraiser.', 403);
+    if (!f) throw new Refusal('This fundraiser was not found.', 404);
+    if (f.organiserId !== user.id) throw new Refusal('Only the organiser can change this fundraiser.', 403);
     return { user, f };
   }
 
@@ -283,21 +233,21 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
     const user = res.locals.user as StoredUser;
     const title = cleanText(req.body?.title, 90);
     const story = cleanText(req.body?.story, 5000, true);
-    const goal = parseAmount(req.body?.goalAmount, MAX_GOAL);
+    const goal = amountFrom(req.body?.goalAmount, MAX_GOAL);
     const categoryRaw = cleanText(req.body?.category, 20);
     const category = (FUNDRAISER_CATEGORIES as readonly string[]).includes(categoryRaw) ? categoryRaw : 'Other';
     const endsAt = parseEndsAt(req.body?.endsAt ?? req.body?.deadlineAt);
 
-    if (title.length < 6) throw new FundraiserError('Give your fundraiser a title of at least 6 characters.');
-    if (story.length < 20) throw new FundraiserError('Tell people a little more: write at least 20 characters about why you are raising money.');
-    if (goal === null || goal < MIN_GOAL) throw new FundraiserError(`Set a goal between SLE ${MIN_GOAL} and ${money(MAX_GOAL)}.`);
-    if (endsAt === null) throw new FundraiserError('Pick an end date between tomorrow and one year from now.');
+    if (title.length < 6) throw new Refusal('Give your fundraiser a title of at least 6 characters.');
+    if (story.length < 20) throw new Refusal('Tell people a little more: write at least 20 characters about why you are raising money.');
+    if (goal === null || goal < MIN_GOAL) throw new Refusal(`Set a goal between SLE ${MIN_GOAL} and ${money(MAX_GOAL)}.`);
+    if (endsAt === null) throw new Refusal('Pick an end date between tomorrow and one year from now.');
 
     const open = (await db.listFundraisers({ organiserId: user.id, limit: 100 })).filter(
       (f) => f.status === 'active' || f.status === 'paused',
     );
     if (open.length >= MAX_OPEN_PER_PERSON) {
-      throw new FundraiserError(`You can run up to ${MAX_OPEN_PER_PERSON} fundraisers at once. Close one to start another.`);
+      throw new Refusal(`You can run up to ${MAX_OPEN_PER_PERSON} fundraisers at once. Close one to start another.`);
     }
 
     const at = new Date().toISOString();
@@ -332,38 +282,38 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
   router.patch('/:id', requireAuth, run(async (req, res) => {
     const { user, f } = await ownFundraiser(req, res);
     if (f.status === 'taken_down') {
-      throw new FundraiserError('This fundraiser was taken down by Anbarr Pay. Contact support to talk about it.', 409);
+      throw new Refusal('This fundraiser was taken down by Anbarr Pay. Contact support to talk about it.', 409);
     }
     const next = req.body?.status;
     if (next !== undefined) {
-      if (!['active', 'paused', 'completed'].includes(next)) throw new FundraiserError('Choose pause, resume or close.');
+      if (!['active', 'paused', 'completed'].includes(next)) throw new Refusal('Choose pause, resume or close.');
       if (f.status === 'completed' && next !== 'completed') {
-        throw new FundraiserError('This fundraiser is closed. Start a new one to raise more.', 409);
+        throw new Refusal('This fundraiser is closed. Start a new one to raise more.', 409);
       }
       f.status = next;
     }
     if (req.body?.title !== undefined) {
       const title = cleanText(req.body.title, 90);
-      if (title.length < 6) throw new FundraiserError('Give your fundraiser a title of at least 6 characters.');
+      if (title.length < 6) throw new Refusal('Give your fundraiser a title of at least 6 characters.');
       f.title = title;
     }
     if (req.body?.story !== undefined) {
       const story = cleanText(req.body.story, 5000, true);
-      if (story.length < 20) throw new FundraiserError('Write at least 20 characters about why you are raising money.');
+      if (story.length < 20) throw new Refusal('Write at least 20 characters about why you are raising money.');
       f.story = story;
     }
     if (req.body?.goalAmount !== undefined) {
-      const goal = parseAmount(req.body.goalAmount, MAX_GOAL);
-      if (goal === null || goal < MIN_GOAL) throw new FundraiserError(`Set a goal between SLE ${MIN_GOAL} and ${money(MAX_GOAL)}.`);
+      const goal = amountFrom(req.body.goalAmount, MAX_GOAL);
+      if (goal === null || goal < MIN_GOAL) throw new Refusal(`Set a goal between SLE ${MIN_GOAL} and ${money(MAX_GOAL)}.`);
       f.goalAmount = goal;
     }
     if (req.body?.endsAt !== undefined) {
       const endsAt = req.body.endsAt ? parseEndsAt(req.body.endsAt) : undefined;
-      if (endsAt === null) throw new FundraiserError('Pick an end date between tomorrow and one year from now.');
+      if (endsAt === null) throw new Refusal('Pick an end date between tomorrow and one year from now.');
       f.endsAt = endsAt;
     }
     if (req.body?.listed !== undefined) {
-      if (typeof req.body.listed !== 'boolean') throw new FundraiserError('Choose whether to show it in the public list.');
+      if (typeof req.body.listed !== 'boolean') throw new Refusal('Choose whether to show it in the public list.');
       f.listed = req.body.listed;
     }
     f.updatedAt = new Date().toISOString();
@@ -395,13 +345,13 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
       const mime = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
       const body = req.body;
       if (!PHOTO_TYPES.has(mime) || !Buffer.isBuffer(body) || body.length < 100) {
-        throw new FundraiserError('Choose a JPG, PNG or WebP photo.');
+        throw new Refusal('Choose a JPG, PNG or WebP photo.');
       }
       const magicOk =
         (mime === 'image/jpeg' && body[0] === 0xff && body[1] === 0xd8) ||
         (mime === 'image/png' && body.subarray(0, 4).toString('hex') === '89504e47') ||
         (mime === 'image/webp' && body.subarray(8, 12).toString('ascii') === 'WEBP');
-      if (!magicOk) throw new FundraiserError('That file is not a photo we can show. Choose a JPG, PNG or WebP.');
+      if (!magicOk) throw new Refusal('That file is not a photo we can show. Choose a JPG, PNG or WebP.');
       await db.saveFundraiserPhoto(f.id, mime, body.toString('base64'));
       const saved = await db.runInTransaction(async () => {
         const fresh = (await db.getFundraiserById(f.id, { forUpdate: true }))!;
@@ -416,9 +366,9 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
 
   router.post('/:id/updates', requireAuth, run(async (req, res) => {
     const { f } = await ownFundraiser(req, res);
-    if (f.status === 'taken_down') throw new FundraiserError('This fundraiser was taken down by Anbarr Pay.', 409);
+    if (f.status === 'taken_down') throw new Refusal('This fundraiser was taken down by Anbarr Pay.', 409);
     const body = cleanText(req.body?.body, 1500, true);
-    if (body.length < 5) throw new FundraiserError('Write a few words for your update.');
+    if (body.length < 5) throw new Refusal('Write a few words for your update.');
     const update = { id: deps.newId('FUP'), fundraiserId: f.id, body, createdAt: new Date().toISOString() };
     await db.insertFundraiserUpdate(update);
     res.status(201).json({ update: { id: update.id, body: update.body, createdAt: update.createdAt } });
@@ -431,23 +381,24 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
    */
   router.post('/:id/withdraw', deps.walletSensitiveLimiter, requireAuth, deps.idemp('fundraiser:withdraw'), run(async (req, res) => {
     const { user, f } = await ownFundraiser(req, res);
-    const amount = parseAmount(req.body?.amount, MAX_GOAL);
-    if (amount === null) throw new FundraiserError('Enter an amount to withdraw.');
+    const amount = amountFrom(req.body?.amount, MAX_GOAL);
+    if (amount === null) throw new Refusal('Enter an amount to withdraw.');
     if (f.status === 'taken_down') {
-      throw new FundraiserError('Withdrawals are stopped while Anbarr Pay reviews this fundraiser. Contact support.', 409);
+      throw new Refusal('Withdrawals are stopped while Anbarr Pay reviews this fundraiser. Contact support.', 409);
     }
     const phoneDigits = String(req.body?.phone ?? '').replace(/\D/g, '');
     const payPhone = phoneDigits
       ? {
-          ...deps.mobileMoney.checkPayoutPhone(user, { channel: req.body?.channel, phone: req.body.phone }),
+          ...(await deps.mobileMoney.checkPayoutPhone(user, { channel: req.body?.channel, phone: req.body.phone })),
           ...phonePayout(amount),
           key: `fundraiser:${deps.mobileMoney.idempotencyKeyFrom(req.headers['idempotency-key'])}`,
         }
       : null;
     if (payPhone) {
-      // Said before anything moves, rather than after the money is already in the wallet.
-      const limits = await deps.checkOutflowLimits(user, amount);
-      if (limits.ok === false) throw new FundraiserError(limits.error, 403);
+      // Said before anything moves, rather than after the money is already in the wallet. It goes
+      // through the wallet, so it counts as there: money that waits in the wallet does not stop it.
+      const limits = await deps.checkOutflowLimits({ ...user, balance: fromMinor(toMinor(user.balance) + toMinor(amount)) }, amount);
+      if (limits.ok === false) throw new Refusal(limits.error, 403);
     }
     // The PIN approves this fundraiser, this amount and, for a phone, this number.
     const sca = await deps.consumeAndVerifySca(
@@ -457,31 +408,31 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
       `fundraiser:${f.id.toLowerCase()}${payPhone ? `:${phoneDigits}` : ''}`,
       toMinor(amount),
     );
-    if (sca.ok === false) throw new FundraiserError(sca.error, 403);
+    if (sca.ok === false) throw new Refusal(sca.error, 403);
 
     const result = await db.runInTransaction(async () => {
       const lockedUsers = await db.getUsersByIdsForUpdate([user.id]);
       const organiser = lockedUsers.get(user.id)!;
       const fresh = (await db.getFundraiserById(f.id, { forUpdate: true }))!;
       if (fresh.status === 'taken_down') {
-        throw new FundraiserError('Withdrawals are stopped while Anbarr Pay reviews this fundraiser. Contact support.', 409);
+        throw new Refusal('Withdrawals are stopped while Anbarr Pay reviews this fundraiser. Contact support.', 409);
       }
       if (toMinor(amount) > toMinor(fresh.balance)) {
-        throw new FundraiserError(`You can withdraw up to ${money(fresh.balance)}.`);
+        throw new Refusal(`You can withdraw up to ${money(fresh.balance)}.`);
       }
       const tier = organiser.kycTier === 'verified' ? 'verified' : 'standard';
       const limits = KYC_TIER_LIMITS[tier];
-      const approveId = tier === 'standard' ? ' Get your ID approved in Services, Bank & ID, to withdraw more.' : '';
+      const approveId = tier === 'standard' ? ' Show your ID in My account to take more.' : '';
       if (amount > limits.perTransactionMax) {
-        throw new FundraiserError(`You can withdraw up to ${money(limits.perTransactionMax)} at a time.${approveId}`, 403);
+        throw new Refusal(`You can withdraw up to ${money(limits.perTransactionMax)} at a time.${approveId}`, 403);
       }
       const today = await db.getFundraiserPayoutsSince(organiser.id, new Date(Date.now() - DAY_MS).toISOString());
       if (toMinor(today) + toMinor(amount) > toMinor(limits.dailyOutflowMax)) {
         const left = Math.max(0, fromMinor(toMinor(limits.dailyOutflowMax) - toMinor(today)));
-        throw new FundraiserError(`You can withdraw ${money(left)} more today.${approveId}`, 403);
+        throw new Refusal(`You can withdraw ${money(left)} more today.${approveId}`, 403);
       }
       const cap = deps.checkBalanceCap(organiser, amount);
-      if (cap.ok === false) throw new FundraiserError(cap.error);
+      if (cap.ok === false) throw new Refusal(cap.error);
 
       organiser.balance = fromMinor(toMinor(organiser.balance) + toMinor(amount));
       fresh.balance = fromMinor(toMinor(fresh.balance) - toMinor(amount));
@@ -539,28 +490,28 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
   router.post('/:id/contribute', deps.walletSensitiveLimiter, requireAuth, deps.idemp('fundraiser:contribute'), run(async (req, res) => {
     const donor = res.locals.user as StoredUser;
     const id = fundraiserIdFrom(req.params.id);
-    const amount = parseAmount(req.body?.amount, MAX_GOAL);
+    const amount = amountFrom(req.body?.amount, MAX_GOAL);
     const message = cleanText(req.body?.message, 140) || undefined;
     const isAnonymous = Boolean(req.body?.isAnonymous);
-    if (amount === null || amount < MIN_DONATION) throw new FundraiserError(`Give at least SLE ${MIN_DONATION}.`);
+    if (amount === null || amount < MIN_DONATION) throw new Refusal(`Give at least SLE ${MIN_DONATION}.`);
 
     const found = await db.getFundraiserById(id);
-    if (!found || (!isPublic(found) && found.status !== 'paused')) throw new FundraiserError('This fundraiser was not found.', 404);
-    if (found.organiserId === donor.id) throw new FundraiserError('You cannot give to your own fundraiser.');
-    if (!acceptsDonations(found)) throw new FundraiserError('This fundraiser is not taking donations right now.');
+    if (!found || (!isPublic(found) && found.status !== 'paused')) throw new Refusal('This fundraiser was not found.', 404);
+    if (found.organiserId === donor.id) throw new Refusal('You cannot give to your own fundraiser.');
+    if (!acceptsDonations(found)) throw new Refusal('This fundraiser is not taking donations right now.');
 
     const sca = await deps.consumeAndVerifySca(donor.id, sanitizeText(req.body?.scaToken, 128), 'transfer', id.toLowerCase(), toMinor(amount));
-    if (sca.ok === false) throw new FundraiserError(sca.error, 403);
+    if (sca.ok === false) throw new Refusal(sca.error, 403);
 
     const result = await db.runInTransaction(async () => {
       const lockedUsers = await db.getUsersByIdsForUpdate([donor.id]);
       const fresh = lockedUsers.get(donor.id)!;
       const f = (await db.getFundraiserById(id, { forUpdate: true }))!;
-      if (!acceptsDonations(f)) throw new FundraiserError('This fundraiser is not taking donations right now.');
+      if (!acceptsDonations(f)) throw new Refusal('This fundraiser is not taking donations right now.');
       const limits = await deps.checkOutflowLimits(fresh, amount);
-      if (limits.ok === false) throw new FundraiserError(limits.error);
+      if (limits.ok === false) throw new Refusal(limits.error);
       if (toMinor(fresh.balance) < toMinor(amount)) {
-        throw new FundraiserError(`Not enough money in your wallet. You have ${money(fresh.balance)}.`);
+        throw new Refusal(`Not enough money in your wallet. You have ${money(fresh.balance)}.`);
       }
       const at = new Date().toISOString();
       fresh.balance = fromMinor(toMinor(fresh.balance) - toMinor(amount));
@@ -617,17 +568,17 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
     const viewer = await deps.getSessionUser(req);
     const f = await visibleFundraiser(req, viewer);
     const organiser = await db.getUserById(f.organiserId);
-    if (!organiser) throw new FundraiserError('This fundraiser was not found.', 404);
+    if (!organiser) throw new Refusal('This fundraiser was not found.', 404);
     if (!deps.phoneGivingFor(organiser)) {
-      throw new FundraiserError('Giving with Orange Money or Afrimoney is not available right now.', 503);
+      throw new Refusal('Giving with Orange Money or Afrimoney is not available right now.', 503);
     }
-    if (viewer?.id === f.organiserId) throw new FundraiserError('You cannot give to your own fundraiser.');
-    if (!acceptsDonations(f)) throw new FundraiserError('This fundraiser is not taking donations right now.');
+    if (viewer?.id === f.organiserId) throw new Refusal('You cannot give to your own fundraiser.');
+    if (!acceptsDonations(f)) throw new Refusal('This fundraiser is not taking donations right now.');
     // A phone has no account limits of its own, so a single gift follows the standard limit.
     const max = KYC_TIER_LIMITS.standard.perTransactionMax;
-    const amount = parseAmount(req.body?.amount, max);
+    const amount = amountFrom(req.body?.amount, max);
     if (amount === null || amount < MIN_DONATION) {
-      throw new FundraiserError(`Give between SLE ${MIN_DONATION} and ${money(max)} at a time.`);
+      throw new Refusal(`Give between SLE ${MIN_DONATION} and ${money(max)} at a time.`);
     }
     const isAnonymous = Boolean(req.body?.isAnonymous);
     const typedName = cleanText(req.body?.donorName, 60);
@@ -656,12 +607,10 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
   router.get('/:id/donations/:movementId', run(async (req, res) => {
     let m = await db.getRailMovement(sanitizeText(req.params.movementId, 48).toUpperCase());
     if (!m || m.kind !== 'fundraiser_donation' || m.sessionId !== fundraiserIdFrom(req.params.id)) {
-      throw new FundraiserError('Not found.', 404);
+      throw new Refusal('Not found.', 404);
     }
-    // The donor's phone may have paid while Monime's webhook never came: ask, at most every 15 seconds.
-    if (m.status === 'processing' && (await deps.mobileMoney.checkWaitingCollections({ only: m, budgetMs: 5_000 })) > 0) {
-      m = (await db.getRailMovement(m.id)) ?? m;
-    }
+    // The word from the network can be late, and the donor is watching the page.
+    if (m.status === 'processing' && (await deps.mobileMoney.checkCollection(m))) m = (await db.getRailMovement(m.id))!;
     res.setHeader('Cache-Control', 'no-store');
     res.json({ movement: publicMovement(m) });
   }));
@@ -670,9 +619,9 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
 
   router.post('/:id/report', reportLimiter, run(async (req, res) => {
     const f = await db.getFundraiserById(fundraiserIdFrom(req.params.id));
-    if (!f || f.status === 'taken_down') throw new FundraiserError('This fundraiser was not found.', 404);
+    if (!f || f.status === 'taken_down') throw new Refusal('This fundraiser was not found.', 404);
     const reason = cleanText(req.body?.reason, 20);
-    if (!REPORT_REASONS.has(reason)) throw new FundraiserError('Choose what is wrong with this fundraiser.');
+    if (!REPORT_REASONS.has(reason)) throw new Refusal('Choose what is wrong with this fundraiser.');
     await db.insertFundraiserReport({
       id: deps.newId('FRP'),
       fundraiserId: f.id,
@@ -696,21 +645,31 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
 
 /** What the admin console may do with fundraisers (server/admin.ts). */
 export function fundraiserAdmin(db: AnbarrDatabase) {
+  /** How many reports nobody has dealt with yet, for each fundraiser that has any. */
+  const openReports = async () => {
+    const counts = new Map<string, number>();
+    for (const r of await db.listFundraiserReports(undefined, 200)) {
+      if (r.status === 'open') counts.set(r.fundraiserId, (counts.get(r.fundraiserId) ?? 0) + 1);
+    }
+    return counts;
+  };
   return {
+    /** Fundraisers with a report that waits for an answer. */
+    reported: async () => (await openReports()).size,
     async list(filter: 'all' | 'reported' | 'taken_down') {
-      const all = await db.listFundraisers({ limit: 200 });
-      const shown = filter === 'reported' ? all.filter((f) => f.reportCount > 0) : filter === 'taken_down' ? all.filter((f) => f.status === 'taken_down') : all;
+      const [all, reports] = await Promise.all([db.listFundraisers({ limit: 200 }), openReports()]);
+      const shown = filter === 'reported' ? all.filter((f) => reports.has(f.id)) : filter === 'taken_down' ? all.filter((f) => f.status === 'taken_down') : all;
       return shown.map((f) => ({
         ...toPublicCampaign(f, f.organiserId),
         organiserId: f.organiserId,
-        reportCount: f.reportCount,
+        reportCount: reports.get(f.id) ?? 0,
       }));
     },
     async reports(fundraiserId: string) {
       return db.listFundraiserReports(fundraiserId, 50);
     },
-    /** pause | take_down | restore. Returns false when there is no such fundraiser. */
-    async setStatus(id: string, action: 'pause' | 'take_down' | 'restore', reason: string) {
+    /** 'keep' means the reports were looked at and nothing is wrong. Returns false when there is no such fundraiser. */
+    async setStatus(id: string, action: 'pause' | 'take_down' | 'restore' | 'keep', reason: string) {
       return db.runInTransaction(async () => {
         const f = await db.getFundraiserById(id, { forUpdate: true });
         if (!f) return false;

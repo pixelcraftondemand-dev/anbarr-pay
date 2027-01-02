@@ -1,102 +1,75 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { api, formatSLE } from '../../lib/api';
-import { shareSheet } from '../../lib/nativeApp';
+import { api, formatSLE, roundSLE } from '../../lib/api';
 import { OSUSU_EVERY, OSUSU_MAX_AMOUNT, OSUSU_MAX_PEOPLE, OSUSU_MAX_POT, osusuKeptPayments, type OsusuEvery } from '../../lib/osusu';
-import type { OsusuGroup, WorkspaceSnapshot } from '../../types';
-import { fieldClass, Icon } from '../fundraisers/shared';
-import { approval, BackButton, card, dayName, ErrorNote, mainButton, messageOf, quietButton } from '../moneyUi';
-import { SecurityChallengeContext, SecurityChallengeModal } from '../SecurityChallengeModal';
+import type { OsusuGroup, OsusuPerson, ScreenProps, WorkspaceSnapshot } from '../../types';
+import { approval, dayName, messageOf } from '../moneyUi';
+import { PayFlow } from '../PayFlow';
+import { SecurityChallengeModal, type SecurityChallengeContext } from '../SecurityChallengeModal';
+import { WhatsAppLink } from '../ShareLink';
+import {
+  amountFrom,
+  AmountInput,
+  BigCode,
+  Choices,
+  Field,
+  Icon,
+  inputLook,
+  List,
+  MainButton,
+  Notice,
+  Page,
+  QuietButton,
+  Row,
+  Sheet,
+  TextButton,
+  Waiting,
+} from '../ui';
 
-interface OsusuHomeProps {
-  snapshot: WorkspaceSnapshot | null;
-  /** From an invite link: show that group and ask to join. */
-  initialCode?: string | null;
-  onInitialOpened?: () => void;
-  onSnapshotUpdate: (snapshot: WorkspaceSnapshot, toast?: string) => void;
-  onSignIn: () => void;
-}
+type Answer = { group: OsusuGroup; snapshot: WorkspaceSnapshot };
 
-const todayIso = () => new Date().toISOString().slice(0, 10);
-
-const KEEP_BACK: Array<{ id: number; label: string; hint: string }> = [
-  { id: 50, label: 'Half', hint: 'Half of what they still have to pay is kept back. Safest for the group.' },
-  { id: 25, label: 'A quarter', hint: 'A quarter of what they still have to pay is kept back.' },
-  { id: 0, label: 'Nothing', hint: 'They take the whole pot. Only for people who trust each other fully.' },
-];
+const amountEvery = (g: Pick<OsusuGroup, 'amount' | 'every'>) => `${roundSLE(g.amount)} ${OSUSU_EVERY[g.every].each}`;
 
 /** Services → Osusu: your groups, start one, or join one with a code. */
-export const OsusuHome: React.FC<OsusuHomeProps> = ({ snapshot, initialCode, onInitialOpened, onSnapshotUpdate, onSignIn }) => {
+export const OsusuHome: React.FC<ScreenProps> = (props) => {
+  const { snapshot, openWith, onBack, onSnapshotUpdate } = props;
   const [groups, setGroups] = useState<OsusuGroup[] | null>(null);
-  const [view, setView] = useState<'list' | 'start' | 'group' | 'join'>('list');
+  const [problem, setProblem] = useState<string | null>(null);
+  const [view, setView] = useState<'list' | 'start' | 'code' | 'join' | 'group'>(openWith.osusuCode ? 'code' : 'list');
   const [open, setOpen] = useState<OsusuGroup | null>(null);
-  const [code, setCode] = useState('');
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const signedIn = Boolean(snapshot);
 
   const load = useCallback(async () => {
     try {
       setGroups((await api.listOsusu()).groups);
-      setError(null);
+      setProblem(null);
     } catch (err) {
-      setError(messageOf(err));
+      setProblem(messageOf(err));
     }
   }, []);
+  useEffect(() => void load(), [load]);
 
-  const lookUp = useCallback(async (raw: string) => {
-    setBusy(true);
-    setError(null);
-    try {
-      const { group } = await api.findOsusu(raw);
-      setOpen(group);
-      setView(group.isMember ? 'group' : 'join');
-    } catch (err) {
-      setError(messageOf(err));
-    } finally {
-      setBusy(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (signedIn) void load();
-  }, [signedIn, load]);
-
-  useEffect(() => {
-    if (!signedIn || !initialCode) return;
-    void lookUp(initialCode);
-    onInitialOpened?.();
-  }, [signedIn, initialCode, lookUp, onInitialOpened]);
-
-  const show = (group: OsusuGroup) => {
+  const go = (next: typeof view, group: OsusuGroup | null = null) => {
     setOpen(group);
-    setView('group');
+    setView(next);
+    window.scrollTo({ top: 0, behavior: 'instant' });
   };
   const back = () => {
-    setView('list');
-    setOpen(null);
-    setError(null);
+    go('list');
     void load();
   };
 
-  if (!snapshot) {
-    return (
-      <section className={`${card} text-center space-y-4`}>
-        <h2 className="font-display text-lg font-bold text-ink">Save together with an Osusu</h2>
-        <p className="text-sm text-ink-muted">Everyone pays the same amount, and each time one person takes the whole pot.</p>
-        <button type="button" onClick={onSignIn} className={mainButton}>Sign in to start or join</button>
-      </section>
-    );
-  }
   if (view === 'start') {
     return (
       <StartOsusu
         onBack={back}
-        onStarted={(group, snap) => {
-          onSnapshotUpdate(snap);
-          show(group);
+        onStarted={({ group, snapshot: next }) => {
+          onSnapshotUpdate(next);
+          go('group', group);
         }}
       />
     );
+  }
+  if (view === 'code') {
+    return <FindByCode first={openWith.osusuCode} onBack={back} onFound={(group) => go(group.isMember ? 'group' : 'join', group)} />;
   }
   if (view === 'join' && open) {
     return (
@@ -104,498 +77,658 @@ export const OsusuHome: React.FC<OsusuHomeProps> = ({ snapshot, initialCode, onI
         group={open}
         snapshot={snapshot}
         onBack={back}
-        onJoined={(group, snap) => {
-          onSnapshotUpdate(snap, `You joined ${group.name}`);
-          show(group);
+        onJoined={({ group, snapshot: next }) => {
+          onSnapshotUpdate(next, `You joined ${group.name}`);
+          go('group', group);
         }}
       />
     );
   }
-  if (view === 'group' && open) {
-    return <OsusuPage key={open.id} initial={open} snapshot={snapshot} onBack={back} onSnapshotUpdate={onSnapshotUpdate} />;
-  }
+  if (view === 'group' && open) return <OsusuPage {...props} key={open.id} initial={open} onBack={back} />;
 
   return (
-    <div className="space-y-5">
-      <section className="rounded-3xl bg-hero text-on-hero p-6 space-y-4">
-        <div className="space-y-1.5 max-w-xl">
-          <h2 className="font-display text-xl sm:text-2xl font-bold tracking-tight">Osusu</h2>
-          <p className="text-sm text-white/85">Everyone pays the same amount. Each time, one person takes the whole pot, until everybody has had a turn.</p>
-        </div>
-        <button type="button" onClick={() => setView('start')} className="min-h-[48px] px-6 rounded-full bg-coral text-on-coral text-base font-bold font-display hover:brightness-105 cursor-pointer">
-          Start an Osusu
-        </button>
-      </section>
-
-      {error && <ErrorNote>{error}</ErrorNote>}
-
-      {groups && groups.length > 0 && (
-        <section aria-labelledby="my-osusu" className="space-y-3">
-          <h2 id="my-osusu" className="font-display text-lg font-bold text-ink">Your groups</h2>
-          <ul className="grid sm:grid-cols-2 gap-3">
-            {groups.map((g) => (
-              <li key={g.id}>
-                <button type="button" onClick={() => show(g)} className="w-full text-left bg-surface-card border border-border hover:border-border-strong rounded-2xl p-4 flex items-center justify-between gap-3 cursor-pointer">
-                  <span className="min-w-0">
-                    <span className="block font-semibold text-ink truncate">{g.name}</span>
-                    <span className="block text-sm text-ink-muted">{formatSLE(g.amount)} {OSUSU_EVERY[g.every].each}</span>
-                  </span>
-                  <span className={`shrink-0 text-sm font-semibold ${g.iOwe > 0 ? 'text-danger' : g.status !== 'running' || (g.iPaid && !g.canCollect) ? 'text-ink-muted' : g.late && !g.iPaid ? 'text-danger' : 'text-primary'}`}>{shortStatus(g)}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-
-      <form
-        className={`${card} space-y-3`}
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (code.trim()) void lookUp(code);
-        }}
-      >
-        <label htmlFor="osusu-code" className="block text-sm font-semibold text-ink">Someone sent you a code?</label>
-        <div className="flex gap-2">
-          <input id="osusu-code" value={code} onChange={(e) => setCode(e.target.value.toUpperCase())} maxLength={12} autoCapitalize="characters" autoComplete="off" className={`${fieldClass} flex-1 min-w-0 font-semibold tracking-widest`} />
-          <button type="submit" disabled={busy || !code.trim()} className="shrink-0 min-h-[48px] px-5 rounded-full bg-primary text-on-primary text-sm font-semibold disabled:opacity-60 cursor-pointer">Look</button>
-        </div>
-      </form>
-    </div>
+    <Page
+      title="Osusu"
+      hint="Everybody pays the same amount. Each time, one person takes all of it, until everybody has had a turn."
+      onBack={onBack}
+    >
+      <div className="space-y-8">
+        <MainButton onClick={() => go('start')}>Start an Osusu</MainButton>
+        {problem ? (
+          <div className="space-y-4">
+            <Notice tone="bad">{problem}</Notice>
+            <QuietButton onClick={() => void load()}>Try again</QuietButton>
+          </div>
+        ) : !groups ? (
+          <Waiting>One moment…</Waiting>
+        ) : (
+          groups.length > 0 && (
+            <List title="Your groups">
+              {groups.map((g) => {
+                const { words, look } = standing(g);
+                return (
+                  <Row
+                    key={g.id}
+                    icon="group"
+                    title={g.name}
+                    detail={amountEvery(g)}
+                    end={<span className={`shrink-0 text-[15px] font-semibold ${look}`}>{words}</span>}
+                    onClick={() => go('group', g)}
+                  />
+                );
+              })}
+            </List>
+          )
+        )}
+        <List>
+          <Row icon="pin" title="Join with a code" detail="Somebody sent you one" onClick={() => go('code')} />
+        </List>
+      </div>
+    </Page>
   );
 };
 
-function shortStatus(g: OsusuGroup): string {
-  if (g.status === 'gathering') return `${g.members.length} of ${g.size} joined`;
-  if (g.status === 'finished' && !g.iOwe) return 'Finished';
-  if (g.status === 'stopped') return 'Cancelled';
-  if (g.iOwe > 0) return `You owe ${formatSLE(g.iOwe)}`;
-  if (g.canCollect) return 'Collect your pot';
-  return g.iPaid ? 'Paid' : g.late ? 'Late' : 'Pay now';
+/** What a group is waiting for, seen by this person. */
+function standing(g: OsusuGroup): { words: string; look: string } {
+  const quiet = 'text-ink-muted';
+  if (g.iOwe > 0) return { words: `You owe ${roundSLE(g.iOwe)}`, look: 'text-danger' };
+  if (g.status === 'gathering') return { words: `${g.members.length} of ${g.size} joined`, look: quiet };
+  if (g.status === 'finished') return { words: 'Finished', look: quiet };
+  if (g.status === 'stopped') return { words: 'Cancelled', look: quiet };
+  if (g.canCollect) return { words: 'Take your turn', look: 'text-primary' };
+  if (g.iPaid) return { words: 'Paid', look: 'text-success' };
+  return g.late ? { words: 'Late', look: 'text-danger' } : { words: 'Pay now', look: 'text-primary' };
 }
 
-const Terms: React.FC<{ group: Pick<OsusuGroup, 'amount' | 'every' | 'size' | 'pot'>; startsOn?: string }> = ({ group, startsOn }) => (
-  <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-sm">
-    {[
-      ['Each person pays', formatSLE(group.amount)],
-      ['How often', OSUSU_EVERY[group.every].label],
-      ['People', String(group.size)],
-      ['The pot', formatSLE(group.pot)],
-      ...(startsOn ? [['First payment', dayName(startsOn)]] : []),
-    ].map(([k, v]) => (
-      <div key={k}>
-        <dt className="text-ink-muted">{k}</dt>
-        <dd className="font-semibold text-ink tabular-nums">{v}</dd>
-      </div>
-    ))}
-  </dl>
-);
-
-const StartOsusu: React.FC<{ onBack: () => void; onStarted: (g: OsusuGroup, snap: WorkspaceSnapshot) => void }> = ({ onBack, onStarted }) => {
-  const [name, setName] = useState('');
-  const [amount, setAmount] = useState('');
-  const [size, setSize] = useState('5');
-  const [every, setEvery] = useState<OsusuEvery>('week');
-  const [startsOn, setStartsOn] = useState(todayIso);
-  const [keepBack, setKeepBack] = useState(50);
-  const [busy, setBusy] = useState(false);
+const FindByCode: React.FC<{ first?: string; onBack: () => void; onFound: (group: OsusuGroup) => void }> = ({ first = '', onBack, onFound }) => {
+  const [code, setCode] = useState(first);
+  const [busy, setBusy] = useState(Boolean(first));
   const [error, setError] = useState<string | null>(null);
-  const pot = Number(amount) * Number(size);
 
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    if (name.trim().length < 3) return setError('Give your Osusu a name of at least 3 letters.');
-    if (!(Number(amount) >= 1)) return setError('Enter how much each person pays.');
+  const look = async (wanted: string) => {
     setBusy(true);
+    setError(null);
     try {
-      const res = await api.startOsusu({ name: name.trim(), amount: Number(amount), size: Number(size), every, startsOn, keepBack });
-      onStarted(res.group, res.snapshot);
+      onFound((await api.findOsusu(wanted)).group);
     } catch (err) {
       setError(messageOf(err));
       setBusy(false);
     }
   };
+  useEffect(() => {
+    if (first) void look(first);
+    // Only when it opens from a link.
+  }, []);
 
   return (
-    <div className="max-w-xl mx-auto space-y-4">
-      <BackButton to="Osusu" onClick={onBack} />
-      <form onSubmit={submit} className={`${card} space-y-5`} noValidate>
-        <h2 className="font-display text-xl font-bold text-ink">Start an Osusu</h2>
-        <div>
-          <label htmlFor="osusu-name" className="block text-sm font-semibold text-ink mb-1.5">Name</label>
-          <input id="osusu-name" value={name} onChange={(e) => setName(e.target.value)} maxLength={50} placeholder="Lumley market women" className={fieldClass} />
-        </div>
-        <div className="grid grid-cols-2 gap-3">
-          <div>
-            <label htmlFor="osusu-amount" className="block text-sm font-semibold text-ink mb-1.5">Each pays (SLE)</label>
-            <input id="osusu-amount" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value.replace(/[^\d.]/g, ''))} placeholder="100" className={`${fieldClass} tabular-nums`} />
-          </div>
-          <div>
-            <label htmlFor="osusu-size" className="block text-sm font-semibold text-ink mb-1.5">People</label>
-            <input id="osusu-size" inputMode="numeric" value={size} onChange={(e) => setSize(e.target.value.replace(/\D/g, '').slice(0, 2))} className={`${fieldClass} tabular-nums`} />
-          </div>
-        </div>
-        <fieldset>
-          <legend className="text-sm font-semibold text-ink mb-2">How often</legend>
-          <div className="grid grid-cols-3 gap-2">
-            {(Object.keys(OSUSU_EVERY) as OsusuEvery[]).map((k) => (
-              <button key={k} type="button" aria-pressed={every === k} onClick={() => setEvery(k)} className={`min-h-[48px] rounded-xl border text-sm font-semibold cursor-pointer ${every === k ? 'border-primary bg-primary-soft text-primary' : 'border-border text-ink'}`}>
-                {OSUSU_EVERY[k].label}
-              </button>
-            ))}
-          </div>
-        </fieldset>
-        <div>
-          <label htmlFor="osusu-start" className="block text-sm font-semibold text-ink mb-1.5">First payment</label>
-          <input id="osusu-start" type="date" min={todayIso()} value={startsOn} onChange={(e) => setStartsOn(e.target.value)} className={fieldClass} />
-        </div>
-        <fieldset>
-          <legend className="text-sm font-semibold text-ink">Keep back from each pot</legend>
-          <p className="text-sm text-ink-muted mt-0.5 mb-2">So nobody takes the pot and stops paying. It covers payments they miss, and they get the rest at the end.</p>
-          <div className="grid grid-cols-3 gap-2">
-            {KEEP_BACK.map((k) => (
-              <button key={k.id} type="button" aria-pressed={keepBack === k.id} onClick={() => setKeepBack(k.id)} className={`min-h-[48px] rounded-xl border text-sm font-semibold cursor-pointer ${keepBack === k.id ? 'border-primary bg-primary-soft text-primary' : 'border-border text-ink'}`}>
-                {k.label}
-              </button>
-            ))}
-          </div>
-          <p className="mt-2 text-sm text-ink-muted">{KEEP_BACK.find((k) => k.id === keepBack)?.hint}</p>
-        </fieldset>
-        {pot > 0 && (
-          <p className="p-3 rounded-xl bg-primary-soft text-sm text-ink">
-            {pot > OSUSU_MAX_POT || Number(amount) > OSUSU_MAX_AMOUNT || Number(size) > OSUSU_MAX_PEOPLE
-              ? `The most is ${formatSLE(OSUSU_MAX_AMOUNT)} each, ${OSUSU_MAX_PEOPLE} people and a pot of ${formatSLE(OSUSU_MAX_POT)}.`
-              : <PotSplit amount={Number(amount)} people={Number(size)} keepBack={keepBack} />}
-          </p>
-        )}
-        {error && <ErrorNote>{error}</ErrorNote>}
-        <button type="submit" disabled={busy} className={mainButton}>{busy ? 'One moment…' : 'Create and invite people'}</button>
+    <Page title="Join with a code" onBack={onBack} inner>
+      <form
+        className="space-y-6"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void look(code);
+        }}
+      >
+        <Field id="osusu-code" label="Code" error={error} hint="The person who started the Osusu can send it to you.">
+          <input
+            id="osusu-code"
+            value={code}
+            maxLength={12}
+            autoCapitalize="characters"
+            autoComplete="off"
+            spellCheck={false}
+            onChange={(e) => {
+              setCode(e.target.value.toUpperCase());
+              setError(null);
+            }}
+            className={`${inputLook} font-semibold tracking-[0.15em]`}
+          />
+        </Field>
+        <MainButton type="submit" missing={!code.trim() && 'Type the code.'} busy={busy && 'Looking…'}>
+          Continue
+        </MainButton>
       </form>
-    </div>
+    </Page>
   );
 };
 
-/** The first pot in numbers: what arrives now and what comes at the end. */
-const PotSplit: React.FC<{ amount: number; people: number; keepBack: number }> = ({ amount, people, keepBack }) => {
-  const kept = osusuKeptPayments(keepBack, people, 1) * amount;
-  const pot = amount * people;
-  if (kept === 0) return <>Each time, one person takes <strong className="tabular-nums">{formatSLE(pot)}</strong>.</>;
-  return (
-    <>
-      The pot is <strong className="tabular-nums">{formatSLE(pot)}</strong>. The first person takes <strong className="tabular-nums">{formatSLE(pot - kept)}</strong> at once and{' '}
-      <strong className="tabular-nums">{formatSLE(kept)}</strong> when it finishes. Less is kept back each round, and the last person takes it all.
-    </>
-  );
-};
+const today = () => new Date().toISOString().slice(0, 10);
 
-const JoinOsusu: React.FC<{ snapshot: WorkspaceSnapshot; group: OsusuGroup; onBack: () => void; onJoined: (g: OsusuGroup, snap: WorkspaceSnapshot) => void }> = ({ snapshot, group, onBack, onJoined }) => {
+const KEEP_BACK = [
+  { value: '50', title: 'Half', detail: 'Half of what they still have to pay. Safest for the group.' },
+  { value: '25', title: 'A quarter', detail: 'A quarter of what they still have to pay.' },
+  { value: '0', title: 'Nothing', detail: 'Only when everybody trusts each other fully.' },
+];
+
+const StartOsusu: React.FC<{ onBack: () => void; onStarted: (answer: Answer) => void }> = ({ onBack, onStarted }) => {
+  const [step, setStep] = useState<'what' | 'when'>('what');
+  const [name, setName] = useState('');
+  const [text, setText] = useState('');
+  const [people, setPeople] = useState('5');
+  const [every, setEvery] = useState<OsusuEvery>('week');
+  const [startsOn, setStartsOn] = useState(today);
+  const [keepBack, setKeepBack] = useState('50');
   const [busy, setBusy] = useState(false);
-  const [sca, setSca] = useState<SecurityChallengeContext | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const amount = amountFrom(text) ?? 0;
+  const size = Number(people);
+  const pot = amount * size;
+  const missing =
+    name.trim().length < 3
+      ? 'Give it a name.'
+      : amount < 1
+        ? 'Type how much each person pays.'
+        : amount > OSUSU_MAX_AMOUNT
+          ? `The most each person can pay is ${roundSLE(OSUSU_MAX_AMOUNT)}.`
+          : size < 2
+            ? 'You need at least 2 people.'
+            : size > OSUSU_MAX_PEOPLE
+              ? `The most is ${OSUSU_MAX_PEOPLE} people.`
+              : pot > OSUSU_MAX_POT && `Together that is more than ${roundSLE(OSUSU_MAX_POT)}. Use a smaller amount or fewer people.`;
+
+  if (step === 'what') {
+    return (
+      <Page title="Start an Osusu" onBack={onBack} inner>
+        <form
+          className="space-y-6"
+          onSubmit={(e) => {
+            e.preventDefault();
+            setStep('when');
+            window.scrollTo({ top: 0, behavior: 'instant' });
+          }}
+        >
+          <Field id="osusu-name" label="Name of the group">
+            <input id="osusu-name" value={name} onChange={(e) => setName(e.target.value)} maxLength={50} placeholder="Lumley market women" className={inputLook} />
+          </Field>
+          <Field id="osusu-amount" label="How much does each person pay?">
+            <AmountInput id="osusu-amount" value={text} onChange={setText} />
+          </Field>
+          <Field id="osusu-people" label="How many people?" hint={!missing && `Each time, one person takes ${roundSLE(pot)}.`}>
+            <input
+              id="osusu-people"
+              inputMode="numeric"
+              autoComplete="off"
+              value={people}
+              onChange={(e) => setPeople(e.target.value.replace(/\D/g, '').slice(0, 2))}
+              className={`${inputLook} tabular-nums`}
+            />
+          </Field>
+          <Choices
+            label="How often?"
+            value={every}
+            onChange={(value) => setEvery(value as OsusuEvery)}
+            options={[
+              { value: 'day', title: 'Every day' },
+              { value: 'week', title: 'Every week' },
+              { value: 'month', title: 'Every month' },
+            ]}
+          />
+          <MainButton type="submit" missing={missing}>
+            Continue
+          </MainButton>
+        </form>
+      </Page>
+    );
+  }
+
+  const kept = osusuKeptPayments(Number(keepBack), size, 1) * amount;
+  return (
+    <Page title={name.trim()} hint={`${roundSLE(amount)} ${OSUSU_EVERY[every].each}, ${size} people`} onBack={() => setStep('what')} inner>
+      <form
+        className="space-y-6"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          setBusy(true);
+          setError(null);
+          try {
+            onStarted(await api.startOsusu({ name: name.trim(), amount, size, every, startsOn, keepBack: Number(keepBack) }));
+          } catch (err) {
+            setError(messageOf(err));
+            setBusy(false);
+          }
+        }}
+      >
+        <Field id="osusu-first" label="When is the first payment?">
+          <input id="osusu-first" type="date" min={today()} value={startsOn} onChange={(e) => setStartsOn(e.target.value)} className={inputLook} />
+        </Field>
+        <div>
+          <Choices label="Keep some of it back at each turn?" value={keepBack} onChange={setKeepBack} options={KEEP_BACK} />
+          <p className="mt-3 text-[15px] text-ink-muted">
+            So nobody takes the money and stops paying. It covers payments they miss, and they get the rest at the end.
+          </p>
+        </div>
+        <Notice>
+          {kept > 0 ? (
+            <>
+              The first person takes <strong className="tabular-nums">{roundSLE(pot - kept)}</strong> at once and{' '}
+              <strong className="tabular-nums">{roundSLE(kept)}</strong> at the end. Less is kept back each time, and the last person takes it all.
+            </>
+          ) : (
+            <>
+              Each time, one person takes <strong className="tabular-nums">{roundSLE(pot)}</strong>.
+            </>
+          )}
+        </Notice>
+        {error && <Notice tone="bad">{error}</Notice>}
+        <MainButton type="submit" missing={!startsOn && 'Choose the first day.'} busy={busy && 'One moment…'}>
+          Create it
+        </MainButton>
+      </form>
+    </Page>
+  );
+};
+
+const JoinOsusu: React.FC<{
+  group: OsusuGroup;
+  snapshot: WorkspaceSnapshot;
+  onBack: () => void;
+  onJoined: (answer: Answer) => void;
+}> = ({ group, snapshot, onBack, onJoined }) => {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [challenge, setChallenge] = useState<SecurityChallengeContext | null>(null);
   const organiser = group.members.find((m) => m.isOrganiser);
+  const started = group.status !== 'gathering';
   const full = group.members.length >= group.size;
-  const closed = group.status !== 'gathering' || full;
+
   const join = async (scaToken: string) => {
     setBusy(true);
     setError(null);
     try {
-      const res = await api.joinOsusu(group.code, scaToken);
-      onJoined(res.group, res.snapshot);
+      onJoined(await api.joinOsusu(group.code, scaToken));
     } catch (err) {
       setError(messageOf(err));
       setBusy(false);
     }
   };
+
   return (
-    <div className="max-w-xl mx-auto space-y-4">
-      <BackButton to="Osusu" onClick={onBack} />
-      <section className={`${card} space-y-5`}>
-        <div>
-          <h2 className="font-display text-xl font-bold text-ink">{group.name}</h2>
-          {organiser && <p className="text-sm text-ink-muted">Started by {organiser.name} ({organiser.handle})</p>}
-        </div>
-        <Terms group={group} startsOn={group.startsOn} />
-        <div>
-          <h3 className="text-sm font-semibold text-ink">In it so far</h3>
-          <p className="text-sm text-ink-muted">{group.members.map((m) => m.name).join(', ')}</p>
-        </div>
-        <div className="p-4 rounded-2xl bg-surface-muted text-sm text-ink space-y-2">
-          <p className="font-semibold">When you join, you agree that:</p>
-          <ul className="list-disc pl-5 space-y-1.5">
-            <li>{formatSLE(group.amount)} is taken from your wallet on each due day, until everyone has had a turn. That includes the rounds after yours.</li>
-            {group.keepBack > 0 && <li>{group.keepBack === 50 ? 'Half' : 'A quarter'} of what you still have to pay is kept back from your pot. It covers payments you miss, and you get the rest at the end.</li>}
-            <li>A payment you miss is a debt to the person whose turn it was. You cannot join another Osusu until it is paid.</li>
-          </ul>
-          <p>Join only with people you know. Anbarr Pay does not pay for anyone who stops.</p>
-        </div>
-        {error && <ErrorNote>{error}</ErrorNote>}
-        {closed ? (
-          <p className="text-sm font-semibold text-ink">{full && group.status === 'gathering' ? 'This Osusu is full.' : 'This Osusu has already started, so nobody new can join.'}</p>
+    <Page title={group.name} hint={organiser && `Started by ${organiser.name} (${organiser.handle})`} onBack={onBack} inner>
+      <div className="space-y-6">
+        <List>
+          <Row title={amountEvery(group)} detail="What each person pays" />
+          <Row title={roundSLE(group.pot)} detail="What one person takes each time" />
+          <Row title={dayName(group.startsOn)} detail="The first payment" />
+          <Row title={`${group.members.length} of ${group.size} people`} detail={group.members.map((m) => m.name).join(', ')} />
+        </List>
+        {started || full ? (
+          <Notice tone="careful">{started ? 'This Osusu has already started, so nobody new can join.' : 'This Osusu is full.'}</Notice>
         ) : (
-          <button type="button" onClick={() => setSca(approval(snapshot, `osusu:${group.id.toLowerCase()}:join`, group.amount, `Join ${group.name}`, `${formatSLE(group.amount)} ${OSUSU_EVERY[group.every].each}`, join))} disabled={busy} className={mainButton}>
-            {busy ? 'One moment…' : 'Agree and join'}
-          </button>
+          <>
+            <div className="text-base text-ink">
+              <p className="font-semibold">If you join, you agree that:</p>
+              <ul className="mt-2 list-disc space-y-2 pl-5">
+                <li>
+                  We take {roundSLE(group.amount)} from your wallet each time, until everybody has had a turn. Also after you have had yours.
+                </li>
+                {group.keepBack > 0 && (
+                  <li>
+                    {group.keepBack === 50 ? 'Half' : 'A quarter'} of what you still have to pay is kept back from your turn. It covers payments you miss,
+                    and you get the rest at the end.
+                  </li>
+                )}
+                <li>If you miss a payment, you owe it to the person whose turn it was.</li>
+              </ul>
+              <p className="mt-4 text-ink-muted">Join only with people you know. Anbarr Pay does not pay for somebody who stops.</p>
+            </div>
+            {error && <Notice tone="bad">{error}</Notice>}
+            <MainButton
+              busy={busy && 'One moment…'}
+              onClick={() =>
+                setChallenge(approval(snapshot, `osusu:${group.id.toLowerCase()}:join`, group.amount, `Join ${group.name}`, amountEvery(group), join))
+              }
+            >
+              Agree and join
+            </MainButton>
+          </>
         )}
-      </section>
-      <SecurityChallengeModal open={Boolean(sca)} context={sca} onClose={() => setSca(null)} />
-    </div>
+      </div>
+      <SecurityChallengeModal open={challenge !== null} context={challenge} onClose={() => setChallenge(null)} />
+    </Page>
   );
 };
 
-const OsusuPage: React.FC<{
-  initial: OsusuGroup;
-  snapshot: WorkspaceSnapshot;
-  onBack: () => void;
-  onSnapshotUpdate: (snapshot: WorkspaceSnapshot, toast?: string) => void;
-}> = ({ initial, snapshot, onBack, onSnapshotUpdate }) => {
+const OsusuPage: React.FC<ScreenProps & { initial: OsusuGroup }> = ({ initial, snapshot, onBack, onOpen, onSnapshotUpdate }) => {
   const [g, setG] = useState(initial);
+  const [step, setStep] = useState<'group' | 'pay' | 'begin'>('group');
+  const [asking, setAsking] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [asking, setAsking] = useState<'start' | 'cancel' | 'leave' | null>(null);
-  const [sca, setSca] = useState<SecurityChallengeContext | null>(null);
-  const [copied, setCopied] = useState(false);
-  const [order, setOrder] = useState<string[] | null>(null);
+  const [challenge, setChallenge] = useState<SecurityChallengeContext | null>(null);
+
+  const look = useCallback(async () => setG((await api.getOsusu(g.id)).group), [g.id]);
 
   // Other people pay and join while this is open.
+  const over = g.status === 'finished' || g.status === 'stopped';
   useEffect(() => {
-    if (g.status === 'finished' || g.status === 'stopped') return;
+    if (over) return;
     const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') api.getOsusu(g.id).then((r) => setG(r.group)).catch(() => {});
+      if (document.visibilityState === 'visible') look().catch(() => {});
     }, 20_000);
     return () => window.clearInterval(timer);
-  }, [g.id, g.status]);
+  }, [over, look]);
 
-  const act = async (fn: () => Promise<{ group: OsusuGroup; snapshot: WorkspaceSnapshot }>, toast?: string) => {
+  const act = async (work: () => Promise<Answer>, said?: string) => {
     setBusy(true);
     setError(null);
     try {
-      const res = await fn();
-      setG(res.group);
-      setAsking(null);
-      onSnapshotUpdate(res.snapshot, toast);
+      const answer = await work();
+      setG(answer.group);
+      setStep('group');
+      onSnapshotUpdate(answer.snapshot, said);
     } catch (err) {
       setError(messageOf(err));
-      api.getOsusu(g.id).then((r) => setG(r.group)).catch(() => {});
+      look().catch(() => {});
     } finally {
+      setAsking(false);
       setBusy(false);
     }
   };
 
-  const receiver = g.members.find((m) => m.turn === g.round);
+  if (step === 'pay') {
+    return (
+      <PayFlow
+        snapshot={snapshot}
+        onSnapshotUpdate={onSnapshotUpdate}
+        onOpen={onOpen}
+        onBack={() => setStep('group')}
+        onDone={() => setStep('group')}
+        plan={{
+          title: 'Pay your Osusu',
+          to: { name: g.name, detail: `Turn ${g.round} of ${g.size}`, icon: 'group' },
+          confirm: `Pay ${g.name}`,
+          action: 'transfer',
+          // One payment for each person and turn, so a second try can never take the money twice.
+          target: `osusu:${g.id.toLowerCase()}:${g.round}`,
+          amount: g.amount,
+          fixed: true,
+          atOnce: true,
+          send: async ({ scaToken, key }) => {
+            const answer = await api.payOsusu(g.id, { round: g.round, scaToken, idempotencyKey: key });
+            setG(answer.group);
+            return answer;
+          },
+          done: (amount) => ({ title: `${formatSLE(amount)} paid`, detail: `Into ${g.name}.` }),
+        }}
+      />
+    );
+  }
+
+  const pin = (title: string, work: (scaToken: string) => Promise<void>) =>
+    setChallenge(approval(snapshot, `osusu:${g.id.toLowerCase()}:join`, g.amount, title, amountEvery(g), work));
+
+  if (step === 'begin') {
+    return (
+      <>
+        <BeginOsusu
+          group={g}
+          busy={busy}
+          error={error}
+          onBack={() => {
+            setError(null);
+            setStep('group');
+          }}
+          onBegin={(order) => pin(`Start ${g.name}`, (scaToken) => act(() => api.beginOsusu(g.id, order, scaToken), 'The Osusu has started'))}
+        />
+        <SecurityChallengeModal open={challenge !== null} context={challenge} onClose={() => setChallenge(null)} />
+      </>
+    );
+  }
+
+  const whose = g.members.find((m) => m.turn === g.round);
   const waiting = g.members.filter((m) => !m.paid);
-  const short = snapshot.user.balance < g.amount;
   const link = `${window.location.origin}/?osusu=${g.code}`;
-  const invite = `Join my Osusu "${g.name}" on Anbarr Pay: ${formatSLE(g.amount)} ${OSUSU_EVERY[g.every].each}, ${g.size} people. Code ${g.code}`;
-  const whatsApp = (text: string) => `https://wa.me/?text=${encodeURIComponent(text)}`;
-  const share = shareSheet();
-
-  const begin = (how: 'draw' | 'joined' | string[]) =>
-    setSca(
-      approval(snapshot, `osusu:${g.id.toLowerCase()}:join`, g.amount, `Start ${g.name}`, `${formatSLE(g.amount)} ${OSUSU_EVERY[g.every].each}`, (scaToken) =>
-        act(() => api.beginOsusu(g.id, how, scaToken), 'The Osusu has started'),
-      ),
-    );
-
-  const pay = () =>
-    setSca(
-      approval(snapshot, `osusu:${g.id.toLowerCase()}:${g.round}`, g.amount, `Pay ${formatSLE(g.amount)}`, `${g.name}, round ${g.round} of ${g.size}`, (scaToken) =>
-        act(async () => {
-          // One payment per person per round, so a repeat can never take the money twice.
-          const idempotencyKey = `osu-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-          return api.payOsusu(g.id, { round: g.round, scaToken, idempotencyKey });
-        }, `You paid ${formatSLE(g.amount)} into ${g.name}`),
-      ),
-    );
-
-  const moveUp = (i: number) =>
-    setOrder((o) => {
-      const next = (o ?? []).slice();
-      [next[i - 1], next[i]] = [next[i], next[i - 1]];
-      return next;
-    });
+  const full = g.members.length >= g.size;
+  const canLeave = g.canCancel || (g.status === 'gathering' && !g.isOrganiser);
 
   return (
-    <div className="max-w-2xl mx-auto space-y-4">
-      <BackButton to="Osusu" onClick={onBack} />
+    <Page title={g.name} hint={`${amountEvery(g)}, ${g.size} people`} onBack={onBack} inner>
+      <div className="space-y-6">
+        {error && <Notice tone="bad">{error}</Notice>}
 
-      <header>
-        <h2 className="font-display text-2xl font-bold text-ink leading-tight">{g.name}</h2>
-        <p className="text-sm text-ink-muted">{formatSLE(g.amount)} {OSUSU_EVERY[g.every].each}, {g.size} people</p>
-      </header>
+        {g.iOwe > 0 && (
+          <section className="space-y-4 rounded-3xl bg-danger-soft px-5 py-5">
+            <p className="text-base text-ink">
+              <strong className="text-danger">You owe {roundSLE(g.iOwe)}.</strong> You missed a payment, so somebody got less at their turn. We take it
+              from your wallet as soon as there is money in it.
+            </p>
+            <MainButton busy={busy && 'One moment…'} onClick={() => void act(() => api.settleOsusu(g.id), 'Paid. Thank you')}>
+              Pay {roundSLE(g.iOwe)} now
+            </MainButton>
+          </section>
+        )}
 
-      {error && <ErrorNote>{error}</ErrorNote>}
+        {g.status === 'gathering' && (
+          <>
+            {g.isOrganiser && full && <MainButton onClick={() => setStep('begin')}>Everybody is in. Start</MainButton>}
+            <BigCode label={full ? 'Everybody is in. Your code' : `${g.members.length} of ${g.size} are in. Code for the others`} code={g.code} what="code" />
+            {!full && (
+              <WhatsAppLink
+                className="w-full"
+                text={`Join my Osusu "${g.name}" on Anbarr Pay: ${amountEvery(g)}, ${g.size} people. Code ${g.code}. ${link}`}
+              >
+                Send it on WhatsApp
+              </WhatsAppLink>
+            )}
+            {g.isOrganiser && !full && g.members.length > 1 && (
+              <QuietButton onClick={() => setStep('begin')}>Start with {g.members.length} people</QuietButton>
+            )}
+            {!g.isOrganiser && (
+              <Notice>It starts when {g.members.find((m) => m.isOrganiser)?.name ?? 'the person who made it'} says everybody is in.</Notice>
+            )}
+          </>
+        )}
 
-      {g.iOwe > 0 && (
-        <section className="rounded-3xl bg-danger-soft p-5 space-y-3">
-          <p className="text-sm text-ink">
-            <strong className="text-danger">You owe {formatSLE(g.iOwe)}.</strong> You missed a payment, so someone’s pot went out short. It is taken from your wallet as soon as there is money in it.
+        {g.status === 'running' && whose && (
+          <section className="space-y-4 rounded-3xl border border-border bg-surface-card px-5 py-5">
+            <div>
+              <p className="text-[15px] text-ink-muted">
+                Turn {g.round} of {g.size}
+              </p>
+              <h2 className="font-display text-xl font-bold text-ink">
+                {whose.isMe ? `You take ${roundSLE(g.pot)}` : `${whose.name} takes ${roundSLE(g.pot)}`}
+              </h2>
+              <p className={`mt-1 text-base ${g.late ? 'font-semibold text-danger' : 'text-ink-muted'}`}>
+                {g.late ? 'Late. It was for' : 'Everybody pays by'} {g.dueOn && dayName(g.dueOn)}. {g.members.length - waiting.length} of {g.members.length}{' '}
+                have paid.
+              </p>
+            </div>
+            {g.keptThisRound > 0 && (
+              <p className="text-base text-ink">
+                {whose.isMe ? 'You get' : 'They get'} <strong className="tabular-nums">{roundSLE(g.pot - g.keptThisRound)}</strong> now and{' '}
+                <strong className="tabular-nums">{roundSLE(g.keptThisRound)}</strong> when the Osusu ends.
+              </p>
+            )}
+            {g.late && g.waitsUntil && waiting.length > 0 && (
+              <p className="text-base text-ink">
+                We wait until {dayName(g.waitsUntil)}. Then the money goes out without the people who did not pay, and they owe it to{' '}
+                {whose.isMe ? 'you' : whose.name}.
+              </p>
+            )}
+            {g.canCollect ? (
+              <MainButton busy={busy && 'One moment…'} onClick={() => void act(() => api.settleOsusu(g.id), 'The money is in your wallet')}>
+                Take the money
+              </MainButton>
+            ) : g.iPaid ? (
+              <Notice tone="good">You have paid.</Notice>
+            ) : (
+              <>
+                <MainButton onClick={() => setStep('pay')}>Pay {roundSLE(g.amount)}</MainButton>
+                {!g.late && <p className="text-[15px] text-ink-muted">Or keep it in your wallet, and we take it on the day.</p>}
+              </>
+            )}
+            {waiting.length > 0 && g.iPaid && (
+              <WhatsAppLink
+                className="w-full"
+                text={`Osusu "${g.name}": we are waiting for ${waiting.map((m) => m.name).join(', ')}. Please pay ${roundSLE(g.amount)}. ${link}`}
+              >
+                Remind the others
+              </WhatsAppLink>
+            )}
+          </section>
+        )}
+
+        {g.status === 'finished' && <Notice tone="good">Finished. Everybody has had a turn.</Notice>}
+        {g.status === 'stopped' && <Notice>This Osusu was cancelled. Money that was waiting went back to the people who paid it.</Notice>}
+        {g.myKept > 0 && (
+          <Notice>
+            {roundSLE(g.myKept)} of your turn is kept back. You get it when the Osusu ends, if you keep paying.
+          </Notice>
+        )}
+
+        <List title={g.status === 'gathering' ? 'People' : 'Turns'}>
+          {g.members.map((m) => (
+            <Row
+              key={m.handle}
+              lead={m.turn && <TurnNumber n={m.turn} now={m.turn === g.round && g.status === 'running'} />}
+              title={m.isMe ? `${m.name} (you)` : m.name}
+              detail={
+                <>
+                  {m.turnOn ? (m.received ? 'Has had their turn' : dayName(m.turnOn)) : m.handle}
+                  {m.owes > 0 && <span className="block font-semibold text-danger">Owes {roundSLE(m.owes)}</span>}
+                </>
+              }
+              end={personEnd(m)}
+            />
+          ))}
+        </List>
+
+        {canLeave && (
+          <p className="text-center">
+            <TextButton className="!text-danger" disabled={busy} onClick={() => setAsking(true)}>
+              {g.isOrganiser ? 'Cancel this Osusu' : 'Leave this Osusu'}
+            </TextButton>
           </p>
-          <button type="button" disabled={busy} onClick={() => void act(() => api.settleOsusu(g.id), 'Paid. Thank you')} className={mainButton}>Pay {formatSLE(g.iOwe)} now</button>
-        </section>
-      )}
+        )}
+      </div>
 
-      {g.status === 'gathering' && (
-        <section className={`${card} space-y-4`}>
-          <div>
-            <h3 className="font-display text-lg font-bold text-ink">{g.members.length} of {g.size} people are in</h3>
-            <p className="text-sm text-ink-muted">Send the code to people you know.</p>
-          </div>
-          <div className="rounded-2xl bg-surface-muted p-4 text-center font-display text-2xl font-bold tracking-[0.18em] text-ink select-all">{g.code}</div>
-          <div className="flex flex-wrap gap-2">
-            <a href={whatsApp(`${invite}\n${link}`)} target="_blank" rel="noopener noreferrer" className="flex-1 min-h-[48px] px-4 rounded-full bg-[#1f8f4e] hover:bg-[#1a7a42] text-white text-sm font-semibold inline-flex items-center justify-center">
-              Invite on WhatsApp
-            </a>
-            <button
-              type="button"
-              className={`${quietButton} min-h-[48px]`}
-              onClick={() => {
-                if (share) return void share({ title: g.name, text: invite, url: link }).catch(() => {});
-                void navigator.clipboard?.writeText(link).then(() => setCopied(true)).catch(() => {});
+      {asking && (
+        <Sheet title={g.isOrganiser ? 'Cancel it for everybody?' : 'Leave this Osusu?'} onClose={() => setAsking(false)}>
+          {g.isOrganiser && <p className="text-base text-ink-muted">Money that people already paid goes back to them.</p>}
+          <div className="mt-6 space-y-3">
+            <MainButton
+              busy={busy && 'One moment…'}
+              onClick={async () => {
+                if (g.isOrganiser) return act(() => api.cancelOsusu(g.id), 'The Osusu was cancelled');
+                setBusy(true);
+                try {
+                  await api.leaveOsusu(g.id);
+                  onBack();
+                } catch (err) {
+                  setError(messageOf(err));
+                  setAsking(false);
+                  setBusy(false);
+                }
               }}
             >
-              {share ? 'Share' : copied ? 'Copied' : 'Copy link'}
-            </button>
+              {g.isOrganiser ? 'Yes, cancel it' : 'Yes, leave'}
+            </MainButton>
+            <QuietButton disabled={busy} onClick={() => setAsking(false)}>
+              No, keep it
+            </QuietButton>
           </div>
-          {g.isOrganiser && g.members.length >= 2 && asking !== 'start' && (
-            <button type="button" onClick={() => setAsking('start')} className={mainButton}>Start the Osusu</button>
-          )}
-          {asking === 'start' && (
-            <div className="rounded-2xl bg-surface-muted p-4 space-y-3">
-              <p className="text-sm text-ink">
-                <strong>Start with {g.members.length} people?</strong> Nobody can join or leave after this. Each pot will be <strong className="tabular-nums">{formatSLE(g.amount * g.members.length)}</strong>. Who takes it first?
-              </p>
-              {order ? (
-                <>
-                  <p className="text-sm text-ink-muted">Put the people you trust most at the top. They take the pot first and must keep paying the longest.</p>
-                  <ol className="rounded-2xl bg-surface-card divide-y divide-border">
-                    {order.map((handle, i) => (
-                      <li key={handle} className="flex items-center gap-3 pl-3 min-h-[48px]">
-                        <span className="w-5 text-sm font-bold text-ink-muted tabular-nums">{i + 1}</span>
-                        <span className="flex-1 min-w-0 truncate text-sm font-semibold text-ink">{g.members.find((m) => m.handle === handle)?.name ?? handle}</span>
-                        {i > 0 && (
-                          <button type="button" onClick={() => moveUp(i)} className="w-12 h-12 flex items-center justify-center text-primary cursor-pointer" aria-label={`Move ${g.members.find((m) => m.handle === handle)?.name ?? handle} up`}>
-                            <Icon name="arrow_upward" />
-                          </button>
-                        )}
-                      </li>
-                    ))}
-                  </ol>
-                  <button type="button" disabled={busy} onClick={() => begin(order)} className={mainButton}>Start with this order</button>
-                </>
-              ) : (
-                <div className="grid sm:grid-cols-2 gap-2">
-                  <button type="button" disabled={busy} onClick={() => setOrder(g.members.map((m) => m.handle))} className="min-h-[48px] px-4 rounded-full bg-primary text-on-primary text-sm font-semibold disabled:opacity-60 cursor-pointer">I choose the order</button>
-                  <button type="button" disabled={busy} onClick={() => begin('draw')} className={`${quietButton} min-h-[48px]`}>Draw lots</button>
-                </div>
-              )}
-              <button type="button" onClick={() => { setAsking(null); setOrder(null); }} className="h-11 text-sm font-semibold text-ink-muted cursor-pointer">Not yet</button>
-            </div>
-          )}
-          {!g.isOrganiser && <p className="text-sm text-ink-muted">It starts when {g.members.find((m) => m.isOrganiser)?.name ?? 'the organiser'} says everyone is in.</p>}
-        </section>
+        </Sheet>
       )}
+    </Page>
+  );
 
-      {g.status === 'running' && receiver && (
-        <section className={`${card} space-y-4`}>
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <p className="text-sm text-ink-muted">Round {g.round} of {g.size}</p>
-              <h3 className="font-display text-lg font-bold text-ink">{receiver.isMe ? 'This pot is yours' : `${receiver.name} takes this pot`}</h3>
-            </div>
-            <span className="font-display text-xl font-bold text-ink tabular-nums whitespace-nowrap">{formatSLE(g.pot)}</span>
-          </div>
-          <p className={`text-sm font-semibold ${g.late ? 'text-danger' : 'text-ink-muted'}`}>
-            {g.late ? 'Late. It was due' : 'Due'} {g.dueOn && dayName(g.dueOn)}. {g.members.length - waiting.length} of {g.members.length} have paid.
-          </p>
-          {g.keptThisRound > 0 && (
-            <p className="text-sm text-ink">
-              {receiver.isMe ? 'You take' : `${receiver.name} takes`} <strong className="tabular-nums">{formatSLE(g.pot - g.keptThisRound)}</strong> now and <strong className="tabular-nums">{formatSLE(g.keptThisRound)}</strong> when the Osusu finishes.
-            </p>
-          )}
-          {g.late && g.waitsUntil && waiting.length > 0 && (
-            <p className="text-sm text-ink">The pot waits until {dayName(g.waitsUntil)}. After that it goes out without anyone who has not paid, and they owe it to {receiver.isMe ? 'you' : receiver.name}.</p>
-          )}
-          {g.canCollect ? (
-            <button type="button" disabled={busy} onClick={() => void act(() => api.settleOsusu(g.id), 'Your pot is in your wallet')} className={mainButton}>Collect your pot</button>
-          ) : g.iPaid ? (
-            <p className="p-3 rounded-xl bg-success-soft text-success text-sm font-semibold">You have paid this round.</p>
-          ) : (
-            <>
-              <button type="button" disabled={busy || short} onClick={pay} className={mainButton}>{busy ? 'One moment…' : `Pay ${formatSLE(g.amount)}`}</button>
-              {short && <p className="text-sm text-ink">Your wallet has {formatSLE(snapshot.user.balance)}. Add money in Accounts first.</p>}
-              {!g.late && <p className="text-sm text-ink-muted">Or keep {formatSLE(g.amount)} in your wallet and we take it on the due day.</p>}
-            </>
-          )}
-          {waiting.length > 0 && g.iPaid && (
-            <a href={whatsApp(`Osusu "${g.name}": round ${g.round} is waiting for ${waiting.map((m) => m.name).join(', ')}. Please pay ${formatSLE(g.amount)}. ${window.location.origin}/?osusu=${g.code}`)} target="_blank" rel="noopener noreferrer" className={`${quietButton} inline-flex items-center`}>
-              Remind them on WhatsApp
-            </a>
-          )}
-        </section>
-      )}
+  function personEnd(m: OsusuPerson): React.ReactNode {
+    if (g.status === 'running') {
+      const look = m.paid ? 'text-success' : g.late ? 'text-danger' : 'text-ink-muted';
+      return <span className={`shrink-0 text-[15px] font-semibold ${look}`}>{m.paid ? 'Paid' : g.late ? 'Late' : 'Not yet'}</span>;
+    }
+    if (g.status !== 'gathering' || !g.isOrganiser || m.isMe) return null;
+    return (
+      <TextButton
+        disabled={busy}
+        aria-label={`Take ${m.name} out`}
+        onClick={() =>
+          void act(async () => {
+            await api.leaveOsusu(g.id, m.handle);
+            return { ...(await api.getOsusu(g.id)), snapshot };
+          })
+        }
+      >
+        Remove
+      </TextButton>
+    );
+  }
+};
 
-      {g.status === 'finished' && <p className="p-4 rounded-2xl bg-success-soft text-success text-sm font-semibold">Finished. Everybody has had their turn.</p>}
-      {g.status === 'stopped' && <p className="p-4 rounded-2xl bg-surface-muted text-sm font-semibold text-ink">This Osusu was cancelled. Money that was waiting went back to the people who paid it.</p>}
+const TurnNumber: React.FC<{ n: number; now?: boolean }> = ({ n, now }) => (
+  <span
+    className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-base font-bold tabular-nums ${
+      now ? 'bg-primary text-on-primary' : 'bg-surface-muted text-ink'
+    }`}
+  >
+    {n}
+  </span>
+);
 
-      {g.myKept > 0 && (
-        <p className="p-4 rounded-2xl bg-surface-muted text-sm text-ink">
-          <strong className="tabular-nums">{formatSLE(g.myKept)}</strong> of your pot is kept back. It comes to your wallet when the Osusu finishes, as long as you keep paying.
-        </p>
-      )}
+/** The last step before it starts: who takes the money first. */
+const BeginOsusu: React.FC<{
+  group: OsusuGroup;
+  busy: boolean;
+  error: string | null;
+  onBack: () => void;
+  onBegin: (order: 'draw' | string[]) => void;
+}> = ({ group, busy, error, onBack, onBegin }) => {
+  const [how, setHow] = useState('draw');
+  const [order, setOrder] = useState(() => group.members.map((m) => m.handle));
+  const nameOf = (handle: string) => group.members.find((m) => m.handle === handle)?.name ?? handle;
 
-      <section className={card} aria-labelledby="osusu-people">
-        <h3 id="osusu-people" className="font-display text-lg font-bold text-ink mb-1">{g.status === 'gathering' ? 'People' : 'Turns'}</h3>
-        <ol className="divide-y divide-border">
-          {g.members.map((m) => (
-            <li key={m.handle} className="py-3 flex items-center gap-3">
-              {m.turn && (
-                <span className={`w-9 h-9 shrink-0 rounded-full flex items-center justify-center text-sm font-bold tabular-nums ${m.turn === g.round && g.status === 'running' ? 'bg-primary text-on-primary' : 'bg-surface-muted text-ink'}`}>{m.turn}</span>
-              )}
-              <span className="min-w-0 flex-1">
-                <span className="block text-sm font-semibold text-ink truncate">{m.name}{m.isMe && ' (you)'}</span>
-                <span className="block text-xs text-ink-muted">
-                  {m.turnOn ? (m.received ? 'Has had the pot' : `Takes the pot ${dayName(m.turnOn)}`) : m.handle}
-                </span>
-                {m.owes > 0 && <span className="block text-xs font-semibold text-danger">Owes {formatSLE(m.owes)}</span>}
-              </span>
-              {g.status === 'running' && (
-                <span className={`shrink-0 text-sm font-semibold ${m.paid ? 'text-success' : g.late ? 'text-danger' : 'text-ink-muted'}`}>{m.paid ? 'Paid' : g.late ? 'Late' : 'Not yet'}</span>
-              )}
-              {g.status === 'gathering' && g.isOrganiser && !m.isMe && (
-                <button type="button" disabled={busy} onClick={() => void act(async () => { await api.leaveOsusu(g.id, m.handle); return { ...(await api.getOsusu(g.id)), snapshot }; })} className="h-11 px-2 text-sm font-semibold text-ink-muted hover:text-danger cursor-pointer" aria-label={`Take ${m.name} out`}>Remove</button>
-              )}
-            </li>
-          ))}
-        </ol>
-      </section>
+  // Somebody can still join or leave while this is open.
+  const people = group.members.map((m) => m.handle).join();
+  useEffect(() => setOrder(people.split(',')), [people]);
 
-      {(g.canCancel || (g.status === 'gathering' && !g.isOrganiser)) && (
-        asking === 'cancel' || asking === 'leave' ? (
-          <div className={`${card} space-y-3`}>
-            <p className="text-sm font-semibold text-ink">{asking === 'cancel' ? 'Cancel this Osusu for everyone? Money already paid goes back.' : 'Leave this Osusu?'}</p>
-            <div className="flex gap-2">
-              <button type="button" onClick={() => setAsking(null)} className={`${quietButton} flex-1`}>Keep it</button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => {
-                  if (asking === 'cancel') return void act(() => api.cancelOsusu(g.id), 'The Osusu was cancelled');
-                  setBusy(true);
-                  api.leaveOsusu(g.id).then(onBack).catch((err) => { setError(messageOf(err)); setBusy(false); });
-                }}
-                className="flex-1 min-h-[44px] rounded-full bg-danger text-white text-sm font-semibold disabled:opacity-60 cursor-pointer"
-              >
-                {asking === 'cancel' ? 'Cancel it' : 'Leave'}
-              </button>
-            </div>
-          </div>
-        ) : (
-          <button type="button" onClick={() => setAsking(g.isOrganiser ? 'cancel' : 'leave')} className="h-11 text-sm font-semibold text-danger cursor-pointer">{g.isOrganiser ? 'Cancel this Osusu' : 'Leave this Osusu'}</button>
-        )
-      )}
-
-      <SecurityChallengeModal open={Boolean(sca)} context={sca} onClose={() => setSca(null)} />
-    </div>
+  return (
+    <Page
+      title={`Start with ${group.members.length} people?`}
+      hint={`Nobody can join or leave after this. Each turn is ${roundSLE(group.amount * group.members.length)}.`}
+      onBack={onBack}
+      inner
+    >
+      <div className="space-y-6">
+        <Choices
+          label="Who goes first?"
+          value={how}
+          onChange={setHow}
+          options={[
+            { value: 'draw', title: 'Draw lots', detail: 'Chance decides the order' },
+            { value: 'choose', title: 'I choose the order', detail: 'Put the people you trust most at the top' },
+          ]}
+        />
+        {how === 'choose' && (
+          <List>
+            {order.map((handle, i) => (
+              <Row
+                key={handle}
+                lead={<TurnNumber n={i + 1} />}
+                title={nameOf(handle)}
+                end={
+                  i > 0 ? (
+                    <button
+                      type="button"
+                      aria-label={`Move ${nameOf(handle)} up`}
+                      onClick={() => setOrder((now) => [...now.slice(0, i - 1), now[i], now[i - 1], ...now.slice(i + 1)])}
+                      className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full text-primary hover:bg-primary-soft cursor-pointer"
+                    >
+                      <Icon name="arrow_upward" />
+                    </button>
+                  ) : (
+                    <span />
+                  )
+                }
+              />
+            ))}
+          </List>
+        )}
+        {error && <Notice tone="bad">{error}</Notice>}
+        <MainButton busy={busy && 'One moment…'} onClick={() => onBegin(how === 'draw' ? 'draw' : order)}>
+          Start the Osusu
+        </MainButton>
+      </div>
+    </Page>
   );
 };

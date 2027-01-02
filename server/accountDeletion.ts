@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { isAdminAccount } from './admin.ts';
+import { fromCard } from './cards.ts';
 import { fromMinor, toMinor, type AnbarrDatabase, type ClosedAccount, type StoredUser } from './db.ts';
 import { RECORDS_KEPT_YEARS } from '../src/config/company.ts';
 import { REFUND_HOLD_DAYS } from '../src/lib/refundHold.ts';
@@ -57,7 +58,7 @@ export async function findDeletionBlockers(db: AnbarrDatabase, user: StoredUser)
       fix: 'Cash it out or send it to someone first.',
     });
   }
-  const onCards = fromMinor(cards.reduce((sum, c) => sum + toMinor(c.balance), 0));
+  const onCards = fromMinor(cards.reduce((sum, c) => sum + toMinor(fromCard(c.balance, c.currency)), 0));
   if (toMinor(onCards) > 0) {
     blockers.push({
       code: 'CARD_BALANCE',
@@ -76,17 +77,17 @@ export async function findDeletionBlockers(db: AnbarrDatabase, user: StoredUser)
   if (openOrders.length + heldCheckouts > 0) {
     blockers.push({
       code: 'PROTECTED_ORDER',
-      title: 'You have an open protected order',
+      title: 'You have a safe payment that is not finished',
       fix: openOrders.some((o) => o.buyerId === user.id)
-        ? 'Confirm you received what you bought, or ask the seller for a refund. Then try again.'
-        : 'Wait until the order is confirmed or refunded, then try again.',
+        ? 'Open Pay safely, say you got what you paid for, or take your money back. Then try again.'
+        : 'Wait until it is paid or given back, then try again.',
     });
   }
   if (fundraisers.some((f) => f.status === 'active' || f.status === 'paused')) {
     blockers.push({
       code: 'ACTIVE_FUNDRAISER',
       title: 'You have a fundraiser that is not closed',
-      fix: 'Open it in Services, close it, and withdraw what was given.',
+      fix: 'Open it in Services, close it, and move the money to your wallet.',
     });
   }
   if (fundraisers.some((f) => f.status === 'completed' && toMinor(f.balance) > 0)) {
@@ -134,7 +135,7 @@ export async function findDeletionBlockers(db: AnbarrDatabase, user: StoredUser)
       fix: 'Their payments come to this wallet. Wait until the loans you gave are paid back.',
     });
   }
-  // With a protected order open, the order above already explains the held money.
+  // With a safe payment open, the one above already explains the held money.
   if (toMinor(user.reservedBalance) > 0 && heldCheckouts === 0) {
     blockers.push({
       code: 'SHOP_RESERVE',

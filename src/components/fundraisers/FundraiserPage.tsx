@@ -1,38 +1,45 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api, formatSLE, networkForPhone, ussdCodeIn, type MobileMoneyMovement } from '../../lib/api';
+import { copyText } from '../../lib/copyText';
 import { cannotDialCodes, dialHref } from '../../lib/nativeApp';
-import type { FundraiserCampaign, FundraiserContribution, FundraiserUpdate, LedgerTransaction, WorkspaceSnapshot } from '../../types';
-import { SecurityChallengeContext, SecurityChallengeModal } from '../SecurityChallengeModal';
+import type { FundraiserCampaign, FundraiserContribution, FundraiserUpdate, OpenScreen, WorkspaceSnapshot } from '../../types';
+import { PayFlow } from '../PayFlow';
 import {
-  CoverImage,
-  daysLeft,
-  fieldClass,
+  amountFrom,
+  AmountInput,
+  BigCode,
+  Choices,
+  Field,
   Icon,
-  newKey,
-  percentRaised,
-  preparePhoto,
-  ProgressBar,
-  ShareButtons,
+  inputLook,
+  List,
+  MainButton,
+  MainLink,
+  Notice,
+  QuickAmounts,
+  QuietButton,
+  Row,
   Sheet,
-  StatusChip,
-  timeAgo,
-  wholeSLE,
-} from './shared';
+  Switch,
+  TextButton,
+  Waiting,
+} from '../ui';
+import { CoverImage, daysLeft, preparePhoto, ProgressBar, ShareButtons, statusLabel, StatusChip, timeAgo, wholeSLE } from './shared';
 import { WithdrawSheet } from './WithdrawSheet';
 
 interface FundraiserPageProps {
   fundraiserId: string;
   snapshot: WorkspaceSnapshot | null;
   onSnapshotUpdate?: (snapshot: WorkspaceSnapshot, toast?: string) => void;
-  /** In the app: back to the list. */
+  /** In the app: other screens, and back to the list. */
+  onOpen?: OpenScreen;
   onBack?: () => void;
   /** Signed out: sign in to give from a wallet. */
   onSignIn?: () => void;
-  onSelectTransaction?: (tx: LedgerTransaction) => void;
-  /** Opened right after the organiser started it: say so and offer sharing. */
+  /** Opened right after somebody started it: say so and offer sharing. */
   justCreated?: boolean;
-  /** Opened by the organiser to take money out: go straight to that. */
-  startWithdraw?: boolean;
+  /** The organiser came to take money out. */
+  takeOut?: boolean;
 }
 
 interface Detail {
@@ -42,36 +49,35 @@ interface Detail {
   mobileMoney: boolean;
 }
 
+const AMOUNTS = [50, 100, 200, 500];
+const said = (err: unknown) => (err instanceof Error ? err.message : 'That did not work. Please try again.');
+
 export const FundraiserPage: React.FC<FundraiserPageProps> = ({
   fundraiserId,
   snapshot,
   onSnapshotUpdate,
+  onOpen,
   onBack,
   onSignIn,
-  onSelectTransaction,
   justCreated,
-  startWithdraw,
+  takeOut,
 }) => {
   const [detail, setDetail] = useState<Detail | null>(null);
-  const [notFound, setNotFound] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [donateOpen, setDonateOpen] = useState(false);
-  const [withdrawOpen, setWithdrawOpen] = useState(Boolean(startWithdraw));
-  const [reportOpen, setReportOpen] = useState(false);
-  const [showAllGifts, setShowAllGifts] = useState(false);
-  const [scaContext, setScaContext] = useState<SecurityChallengeContext | null>(null);
-  const [notice, setNotice] = useState<string | null>(justCreated ? 'Your fundraiser is live. Share the link so people can give.' : null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [notThere, setNotThere] = useState(false);
+  const [giving, setGiving] = useState(false);
+  const [hideName, setHideName] = useState(false);
+  const [reporting, setReporting] = useState(false);
+  const [allGifts, setAllGifts] = useState(false);
 
   const load = useCallback(async () => {
+    setProblem(null);
     try {
-      const res = await api.getFundraiser(fundraiserId);
-      setDetail(res);
-      setNotFound(false);
-      setLoadError(null);
+      setDetail(await api.getFundraiser(fundraiserId));
+      setNotThere(false);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (/not found/i.test(msg)) setNotFound(true);
-      else setLoadError(msg || 'This page could not load. Check your connection and try again.');
+      if (/not found/i.test(said(err))) setNotThere(true);
+      else setProblem(said(err));
     }
   }, [fundraiserId]);
 
@@ -79,53 +85,72 @@ export const FundraiserPage: React.FC<FundraiserPageProps> = ({
     void load();
   }, [load]);
 
-  // The tab title follows the fundraiser while it is open.
+  // New gifts show by themselves while the page is open.
+  const askEvery = !detail ? 0 : detail.campaign.isOwner ? 10_000 : 30_000;
   useEffect(() => {
-    if (!detail) return;
+    if (!askEvery) return;
+    let gone = false;
+    const look = async () => {
+      if (document.visibilityState !== 'visible') return;
+      try {
+        const latest = await api.getFundraiser(fundraiserId);
+        if (!gone) setDetail((before) => (JSON.stringify(before) === JSON.stringify(latest) ? before : latest));
+      } catch {
+        // Mobile data drops often: what is on the page stays, and it asks again in a moment.
+      }
+    };
+    const timer = window.setInterval(() => void look(), askEvery);
+    document.addEventListener('visibilitychange', look);
+    return () => {
+      gone = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', look);
+    };
+  }, [askEvery, fundraiserId]);
+
+  // The tab title follows the fundraiser while it is open.
+  const title = detail?.campaign.title;
+  useEffect(() => {
+    if (!title) return;
     const before = document.title;
-    document.title = `${detail.campaign.title} | Fundraiser on Anbarr Pay`;
+    document.title = `${title} | Fundraiser on Anbarr Pay`;
     return () => {
       document.title = before;
     };
-  }, [detail]);
+  }, [title]);
 
-  if (notFound) {
-    return (
-      <div className="mx-auto max-w-lg px-4 py-14 text-center space-y-4">
-        <span className="mx-auto w-14 h-14 rounded-full bg-surface-muted text-ink-subtle flex items-center justify-center">
-          <Icon name="search_off" size={28} />
-        </span>
-        <h1 className="font-display text-xl font-bold text-ink">This fundraiser is not available</h1>
-        <p className="text-sm text-ink-muted">It may have been paused or closed by its organiser, or the link is not complete.</p>
-        {onBack ? (
-          <button type="button" onClick={onBack} className="h-12 px-6 rounded-full bg-primary text-on-primary font-semibold cursor-pointer">
-            See other fundraisers
-          </button>
-        ) : (
-          <a href="/" className="inline-flex items-center h-12 px-6 rounded-full bg-primary text-on-primary font-semibold">
-            Go to Anbarr Pay
-          </a>
-        )}
-      </div>
-    );
-  }
+  const back = onBack && (
+    <button
+      type="button"
+      aria-label="Back"
+      onClick={onBack}
+      className="-ml-3 mb-1 flex h-12 w-12 items-center justify-center rounded-full text-ink hover:bg-surface-muted cursor-pointer"
+    >
+      <Icon name="arrow_back" className="text-[26px]" />
+    </button>
+  );
 
   if (!detail) {
     return (
-      <div className="mx-auto max-w-5xl px-4 sm:px-6 py-6 space-y-4" aria-busy="true">
-        {loadError ? (
-          <div className="p-4 rounded-2xl bg-danger-soft text-danger text-sm flex items-center justify-between gap-3" role="alert">
-            <span>{loadError}</span>
-            <button type="button" onClick={() => void load()} className="h-10 px-4 rounded-full bg-surface-card text-ink text-sm font-semibold cursor-pointer">
-              Try again
-            </button>
+      <div className="mx-auto w-full max-w-lg px-5 pt-3 pb-10 md:pt-8">
+        {back}
+        {notThere ? (
+          <div className="space-y-4 pt-10 text-center">
+            <h1 className="font-display text-2xl font-bold text-ink">This fundraiser is not here</h1>
+            <p className="text-base text-ink-muted">Maybe it is paused or closed, or part of the link is missing.</p>
+            {!onBack && (
+              <MainLink href="/">Go to Anbarr Pay</MainLink>
+            )}
+          </div>
+        ) : problem ? (
+          <div className="space-y-4 pt-6">
+            <Notice tone="bad">{problem}</Notice>
+            <QuietButton onClick={() => void load()}>Try again</QuietButton>
           </div>
         ) : (
-          <>
-            <div className="h-8 w-2/3 rounded-lg bg-surface-muted animate-pulse" />
-            <div className="aspect-[16/9] max-h-[420px] rounded-3xl bg-surface-muted animate-pulse" />
-            <div className="h-28 rounded-2xl bg-surface-muted animate-pulse" />
-          </>
+          <div className="pt-16">
+            <Waiting>Opening…</Waiting>
+          </div>
         )}
       </div>
     );
@@ -133,911 +158,564 @@ export const FundraiserPage: React.FC<FundraiserPageProps> = ({
 
   const { campaign, contributions, updates } = detail;
   const isOwner = Boolean(campaign.isOwner);
-  const gifts = showAllGifts ? contributions : contributions.slice(0, 5);
+  const canGive = !isOwner && campaign.acceptingDonations;
   const days = daysLeft(campaign.deadlineAt);
-  const canWithdraw = Boolean(snapshot) && isOwner && campaign.status !== 'taken_down' && (campaign.availableBalance ?? 0) > 0;
-  const openWithdraw = () => setWithdrawOpen(true);
+  const gifts = allGifts ? contributions : contributions.slice(0, 5);
 
-  const progressCard = (
-    <section className="bg-surface-card border border-border rounded-3xl p-5 space-y-4" aria-label="Progress">
+  if (giving && snapshot) {
+    return (
+      <PayFlow
+        snapshot={snapshot}
+        onSnapshotUpdate={(next, toast) => onSnapshotUpdate?.(next, toast)}
+        onOpen={onOpen ?? (() => window.location.assign('/'))}
+        onBack={() => setGiving(false)}
+        onDone={() => {
+          setGiving(false);
+          void load();
+        }}
+        plan={{
+          title: 'Give',
+          to: { name: campaign.title, detail: `By ${campaign.creatorName}`, icon: 'volunteer_activism' },
+          confirm: 'Give to this fundraiser',
+          detail: campaign.title,
+          action: 'transfer',
+          target: campaign.id.toLowerCase(),
+          quickAmounts: AMOUNTS,
+          note: { label: 'Your message (optional)', placeholder: 'Get well soon' },
+          chooseWallet: true,
+          choice: (
+            <List>
+              <Row
+                title="Hide my name"
+                detail="The page will say “Anonymous”"
+                end={<Switch on={hideName} label="Hide my name" onChange={() => setHideName(!hideName)} />}
+              />
+            </List>
+          ),
+          send: ({ amount, note, scaToken, key }) =>
+            api.contributeToFundraiser(campaign.id, {
+              amount,
+              message: note || undefined,
+              isAnonymous: hideName,
+              scaToken,
+              idempotencyKey: key,
+            }),
+          done: (amount) => ({
+            title: 'Thank you',
+            detail: `You gave ${formatSLE(amount)}. Tell others, so they can help too.`,
+            extra: <ShareButtons campaign={campaign} />,
+          }),
+        }}
+      />
+    );
+  }
+
+  const progress = (
+    <section aria-label="How it is going" className="space-y-4 rounded-3xl border border-border bg-surface-card p-5">
       <div>
-        <div className="flex items-baseline gap-2 flex-wrap">
-          <span className="font-display text-2xl sm:text-3xl font-bold text-ink tabular-nums">{wholeSLE(campaign.raisedAmount)}</span>
-          <span className="text-sm text-ink-muted tabular-nums">raised of {wholeSLE(campaign.goalAmount)}</span>
-        </div>
+        <p className="text-base text-ink-muted tabular-nums">
+          <span className="font-display text-[1.75rem] leading-tight font-bold text-ink">{wholeSLE(campaign.raisedAmount)}</span> of{' '}
+          {wholeSLE(campaign.goalAmount)}
+        </p>
         <div className="mt-3">
           <ProgressBar campaign={campaign} thick />
         </div>
-        <div className="mt-2.5 flex items-center justify-between gap-3 text-sm text-ink-muted">
-          <span>
-            <strong className="text-ink tabular-nums">{campaign.contributorCount}</strong>{' '}
-            {campaign.contributorCount === 1 ? 'donation' : 'donations'}
-          </span>
-          <span className="tabular-nums">
-            {campaign.acceptingDonations
-              ? days === null
-                ? `${percentRaised(campaign)}% of goal`
-                : days === 0
-                  ? 'Last day'
-                  : `${days} ${days === 1 ? 'day' : 'days'} left`
-              : <StatusChip campaign={campaign} />}
-          </span>
-        </div>
+        <p className="mt-2.5 text-[15px] text-ink-muted">
+          {campaign.contributorCount === 1 ? '1 gift' : `${campaign.contributorCount} gifts`}
+          {campaign.acceptingDonations && days !== null && ` · ${days === 0 ? 'last day' : days === 1 ? '1 day left' : `${days} days left`}`}
+        </p>
       </div>
-
-      {!isOwner && campaign.acceptingDonations && (
-        <button
-          type="button"
-          onClick={() => setDonateOpen(true)}
-          className="w-full h-13 min-h-[52px] rounded-full bg-coral text-on-coral text-base font-bold font-display hover:brightness-105 cursor-pointer"
-        >
-          Donate now
-        </button>
-      )}
-      {canWithdraw && (
-        <button
-          type="button"
-          onClick={openWithdraw}
-          className="w-full min-h-[52px] px-4 rounded-full bg-primary text-on-primary text-base font-bold font-display hover:bg-primary-hover cursor-pointer tabular-nums"
-        >
-          Withdraw {formatSLE(campaign.availableBalance ?? 0)}
-        </button>
+      {canGive && (
+        <div className="hidden lg:block">
+          <MainButton onClick={() => setGiving(true)}>Give</MainButton>
+        </div>
       )}
       {!isOwner && !campaign.acceptingDonations && (
-        <p className="text-sm text-ink-muted bg-surface-muted rounded-2xl p-3">
-          {campaign.status === 'completed'
-            ? 'The organiser has closed this fundraiser. Thank you to everyone who gave.'
-            : 'This fundraiser is not taking donations right now.'}
-        </p>
+        <Notice>{campaign.status === 'completed' ? 'This fundraiser is closed. Thank you to everyone who gave.' : 'Nobody can give to this right now.'}</Notice>
       )}
-
-      <div>
-        <div className="text-xs font-semibold text-ink-muted mb-2">Share this fundraiser</div>
-        <ShareButtons campaign={campaign} />
-      </div>
-
-      {contributions.length > 0 && (
-        <ul className="pt-1 space-y-3 border-t border-border">
-          {contributions.slice(0, 3).map((c) => (
-            <li key={c.id} className="pt-3 flex items-center gap-3">
-              <span className="w-9 h-9 shrink-0 rounded-full bg-primary-soft text-primary flex items-center justify-center">
-                <Icon name="favorite" size={18} />
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="block text-sm font-semibold text-ink truncate">{c.donorName}</span>
-                <span className="block text-xs text-ink-muted">
-                  <span className="tabular-nums">{formatSLE(c.amount)}</span> · {timeAgo(c.createdAt)}
-                </span>
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
+      <ShareButtons campaign={campaign} />
     </section>
   );
 
   return (
-    <div className="mx-auto max-w-5xl px-4 sm:px-6 py-5 sm:py-8 pb-28 lg:pb-8">
-      {onBack && (
-        <button
-          type="button"
-          onClick={onBack}
-          className="mb-4 inline-flex items-center gap-1.5 h-10 pr-3 text-sm font-semibold text-ink-muted hover:text-ink cursor-pointer"
-        >
-          <Icon name="arrow_back" />
-          Fundraisers
-        </button>
+    <div className={`mx-auto w-full max-w-lg px-5 pt-3 lg:max-w-5xl lg:pt-8 ${canGive ? 'pb-32' : 'pb-10'} lg:pb-10`}>
+      {back}
+      {justCreated && (
+        <Notice tone="good" className="mb-4">
+          Your fundraiser is open. Send it to people who can help.
+        </Notice>
       )}
-
-      {notice && (
-        <div className="mb-4 p-3.5 rounded-2xl bg-success-soft text-success text-sm font-semibold flex items-start justify-between gap-3" role="status">
-          <span>{notice}</span>
-          <button type="button" onClick={() => setNotice(null)} aria-label="Dismiss" className="shrink-0 cursor-pointer">
-            <Icon name="close" size={18} />
-          </button>
-        </div>
-      )}
-
       {isOwner && campaign.status === 'taken_down' && (
-        <div className="mb-4 p-4 rounded-2xl bg-danger-soft text-danger text-sm" role="alert">
-          <div className="font-semibold">Anbarr Pay has taken this fundraiser down</div>
-          {campaign.takedownReason && <p className="mt-1 text-ink">{campaign.takedownReason}</p>}
-          <p className="mt-1 text-ink-muted">The page is hidden and the money it holds stays here while we talk to you. Contact Anbarr Pay support.</p>
-        </div>
+        <Notice tone="bad" className="mb-4">
+          <strong>We took this fundraiser down.</strong> {campaign.takedownReason} The money it holds is still here. Contact us from the Help page.
+        </Notice>
       )}
 
-      <h1 className="font-display text-2xl sm:text-3xl font-bold text-ink leading-tight tracking-tight">{campaign.title}</h1>
-
-      <div className="mt-5 grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_360px] gap-6 lg:gap-8 items-start">
-        <div className="space-y-6 min-w-0">
-          <div className="aspect-[16/9] rounded-3xl overflow-hidden bg-surface-muted">
+      <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_360px] lg:gap-8">
+        <div className="min-w-0 space-y-6">
+          <div className="aspect-[16/9] overflow-hidden rounded-3xl bg-surface-muted">
             <CoverImage campaign={campaign} eager />
           </div>
-
-          <div className="flex items-start gap-3 pb-5 border-b border-border">
-            <span className="w-11 h-11 shrink-0 rounded-full bg-primary-soft text-primary flex items-center justify-center">
-              <Icon name="person" />
-            </span>
-            <div className="min-w-0 text-sm">
-              <div className="text-ink">
-                <strong>{campaign.creatorName}</strong> is organising this fundraiser
-                {campaign.beneficiaryName && campaign.beneficiaryName !== campaign.creatorName ? (
-                  <>
-                    {' '}for <strong>{campaign.beneficiaryName}</strong>
-                  </>
-                ) : null}
-                .
-              </div>
-              <div className="mt-0.5 text-ink-muted flex flex-wrap gap-x-3 gap-y-0.5">
-                <span>{campaign.creatorHandle}</span>
-                {campaign.location && (
-                  <span className="inline-flex items-center gap-1">
-                    <Icon name="location_on" size={16} />
-                    {campaign.location}
-                  </span>
-                )}
-                <span>{campaign.category}</span>
-                <span>Started {timeAgo(campaign.createdAt)}</span>
-              </div>
-            </div>
+          <div>
+            <h1 className="font-display text-[1.75rem] leading-tight font-bold text-ink">{campaign.title}</h1>
+            <p className="mt-2 text-base text-ink-muted">
+              By {campaign.creatorName}
+              {campaign.beneficiaryName && campaign.beneficiaryName !== campaign.creatorName && ` for ${campaign.beneficiaryName}`}
+              {campaign.location && `, ${campaign.location}`}
+            </p>
           </div>
 
-          <div className="lg:hidden">{progressCard}</div>
+          <div className="lg:hidden">{progress}</div>
 
           {isOwner && (
-            <OrganiserTools
+            <OwnerTools
               campaign={campaign}
-              onWithdraw={canWithdraw ? openWithdraw : undefined}
-              onChanged={(c) => setDetail((d) => (d ? { ...d, campaign: c } : d))}
+              snapshot={snapshot}
+              phones={detail.mobileMoney}
+              takeOut={takeOut}
+              onUnsure={() => void load()}
+              onChanged={(next) => setDetail({ ...detail, campaign: next })}
               onSnapshotUpdate={onSnapshotUpdate}
-              onPosted={(u) => setDetail((d) => (d ? { ...d, updates: [u, ...d.updates] } : d))}
+              onPosted={(update) => setDetail({ ...detail, updates: [update, ...updates] })}
             />
           )}
 
-          <section aria-labelledby="story-title">
-            <h2 id="story-title" className="font-display text-lg font-bold text-ink mb-2">
-              Story
-            </h2>
-            <div className="text-base text-ink leading-relaxed whitespace-pre-line break-words">{campaign.story}</div>
-          </section>
+          <p className="text-[17px] leading-relaxed break-words whitespace-pre-line text-ink">{campaign.story}</p>
 
           {updates.length > 0 && (
-            <section aria-labelledby="updates-title" className="pt-5 border-t border-border">
-              <h2 id="updates-title" className="font-display text-lg font-bold text-ink mb-3">
-                Updates <span className="text-ink-muted font-normal">({updates.length})</span>
-              </h2>
+            <section>
+              <h2 className="mb-3 font-display text-lg font-semibold text-ink">News</h2>
               <ol className="space-y-4">
-                {updates.map((u) => (
-                  <li key={u.id} className="relative pl-5 border-l-2 border-primary/30">
-                    <div className="text-xs font-semibold text-ink-muted">{timeAgo(u.createdAt)} · {campaign.creatorName}</div>
-                    <p className="mt-1 text-sm text-ink whitespace-pre-line break-words">{u.body}</p>
+                {updates.map((update) => (
+                  <li key={update.id}>
+                    <p className="text-[15px] text-ink-muted">{timeAgo(update.createdAt)}</p>
+                    <p className="mt-0.5 text-base break-words whitespace-pre-line text-ink">{update.body}</p>
                   </li>
                 ))}
               </ol>
             </section>
           )}
 
-          <section aria-labelledby="gifts-title" className="pt-5 border-t border-border">
-            <h2 id="gifts-title" className="font-display text-lg font-bold text-ink mb-3">
-              Donations <span className="text-ink-muted font-normal">({campaign.contributorCount})</span>
-            </h2>
-            {contributions.length === 0 ? (
-              <p className="text-sm text-ink-muted">
-                {campaign.acceptingDonations && !isOwner ? 'Be the first to give.' : 'No donations yet.'}
-              </p>
-            ) : (
-              <>
-                <ul className="divide-y divide-border">
-                  {gifts.map((c) => (
-                    <li key={c.id} className="py-3 flex items-start gap-3">
-                      <span className="w-10 h-10 shrink-0 rounded-full bg-surface-muted text-ink-muted flex items-center justify-center">
-                        <Icon name={c.isAnonymous ? 'visibility_off' : 'favorite'} size={18} />
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-baseline justify-between gap-3">
-                          <span className="text-sm font-semibold text-ink truncate">{c.donorName}</span>
-                          <span className="text-sm font-semibold text-ink tabular-nums shrink-0">{formatSLE(c.amount)}</span>
-                        </div>
-                        <div className="text-xs text-ink-muted">{timeAgo(c.createdAt)}</div>
-                        {c.message && <p className="mt-1 text-sm text-ink break-words">“{c.message}”</p>}
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-                {contributions.length > 5 && (
-                  <button
-                    type="button"
-                    onClick={() => setShowAllGifts((v) => !v)}
-                    className="mt-2 h-10 px-4 rounded-full border border-border text-sm font-semibold text-ink hover:bg-surface-muted cursor-pointer"
-                  >
-                    {showAllGifts ? 'Show fewer' : 'See more'}
-                  </button>
-                )}
-              </>
-            )}
-          </section>
-
+          {contributions.length > 0 && (
+            <List title="Who gave">
+              {gifts.map((gift) => (
+                <Row
+                  key={gift.id}
+                  title={gift.donorName}
+                  detail={
+                    <>
+                      {timeAgo(gift.createdAt)}
+                      {gift.message && <span className="block text-ink">“{gift.message}”</span>}
+                    </>
+                  }
+                  end={<span className="shrink-0 font-display text-[17px] font-semibold text-ink tabular-nums">{formatSLE(gift.amount)}</span>}
+                />
+              ))}
+            </List>
+          )}
+          {contributions.length > 5 && !allGifts && (
+            <TextButton className="-ml-2" onClick={() => setAllGifts(true)}>
+              See more
+            </TextButton>
+          )}
           {!isOwner && (
-            <div className="pt-5 border-t border-border">
-              <button
-                type="button"
-                onClick={() => setReportOpen(true)}
-                className="inline-flex items-center gap-1.5 h-10 text-sm text-ink-muted hover:text-danger cursor-pointer"
-              >
-                <Icon name="flag" size={18} />
-                Report this fundraiser
-              </button>
-            </div>
+            <TextButton className="-ml-2 text-ink-muted" onClick={() => setReporting(true)}>
+              Something is wrong with this fundraiser
+            </TextButton>
           )}
         </div>
-
-        <aside className="hidden lg:block lg:sticky lg:top-24">{progressCard}</aside>
+        <aside className="hidden lg:sticky lg:top-24 lg:block">{progress}</aside>
       </div>
 
-      {/* On phones the donate button stays in reach while reading the story. */}
-      {!isOwner && campaign.acceptingDonations && !donateOpen && (
-        <div className={`lg:hidden fixed inset-x-0 z-30 px-4 pb-3 pt-2 bg-gradient-to-t from-surface via-surface/95 to-transparent ${onBack ? 'bottom-[76px]' : 'bottom-0'}`}>
-          <button
-            type="button"
-            onClick={() => setDonateOpen(true)}
-            className="w-full min-h-[52px] rounded-full bg-coral text-on-coral text-base font-bold font-display shadow-lg cursor-pointer"
-          >
-            Donate now
-          </button>
+      {/* On phones the button stays in reach while reading. */}
+      {canGive && (
+        <div className="fixed inset-x-0 phone-bar z-30 border-t border-border bg-surface px-5 pt-3 lg:hidden">
+          <div className="mx-auto max-w-lg pb-3">
+            <MainButton onClick={() => setGiving(true)}>Give</MainButton>
+          </div>
         </div>
       )}
 
-      {donateOpen && (
-        <DonateSheet
+      {giving && !snapshot && (
+        <GiveByPhone
           campaign={campaign}
-          snapshot={snapshot}
-          phoneGiving={detail.mobileMoney}
-          onClose={() => setDonateOpen(false)}
-          onSignIn={onSignIn}
-          requestSca={setScaContext}
-          onGiven={(snap, tx) => {
-            if (snap) onSnapshotUpdate?.(snap);
-            if (tx) onSelectTransaction?.(tx);
+          open={detail.mobileMoney}
+          onClose={() => {
+            setGiving(false);
             void load();
           }}
+          onSignIn={onSignIn}
         />
       )}
-
-      {withdrawOpen && snapshot && isOwner && campaign.status !== 'taken_down' && (
-        <WithdrawSheet
-          campaign={campaign}
-          snapshot={snapshot}
-          phonePayouts={detail.mobileMoney}
-          onClose={() => setWithdrawOpen(false)}
-          requestSca={setScaContext}
-          onWithdrawn={(c, snap) => {
-            setDetail((d) => (d ? { ...d, campaign: c } : d));
-            onSnapshotUpdate?.(snap);
-          }}
-          onUnsure={() => void load()}
-        />
-      )}
-
-      {reportOpen && <ReportDialog campaignId={campaign.id} onClose={() => setReportOpen(false)} />}
-
-      <SecurityChallengeModal open={Boolean(scaContext)} context={scaContext} onClose={() => setScaContext(null)} />
+      {reporting && <Report campaignId={campaign.id} onClose={() => setReporting(false)} />}
     </div>
   );
 };
 
-// ---------------------------------------------------------------- donate
-
-const PRESETS = [50, 100, 250, 500, 1000];
-
-const DonateSheet: React.FC<{
-  campaign: FundraiserCampaign;
-  snapshot: WorkspaceSnapshot | null;
-  phoneGiving: boolean;
-  onClose: () => void;
-  onSignIn?: () => void;
-  requestSca: (ctx: SecurityChallengeContext) => void;
-  onGiven: (snapshot?: WorkspaceSnapshot, tx?: LedgerTransaction) => void;
-}> = ({ campaign, snapshot, phoneGiving, onClose, onSignIn, requestSca, onGiven }) => {
-  const [amount, setAmount] = useState('100');
-  const [method, setMethod] = useState<'wallet' | 'phone'>(snapshot ? 'wallet' : 'phone');
-  const [phone, setPhone] = useState(() => (snapshot?.user.phone && networkForPhone(snapshot.user.phone) ? snapshot.user.phone : ''));
+/** Somebody without an account gives from Orange Money or Afrimoney: they dial a code and approve. */
+const GiveByPhone: React.FC<{ campaign: FundraiserCampaign; open: boolean; onClose: () => void; onSignIn?: () => void }> = ({
+  campaign,
+  open,
+  onClose,
+  onSignIn,
+}) => {
+  const [text, setText] = useState('');
+  const [phone, setPhone] = useState('');
   const [name, setName] = useState('');
-  const [message, setMessage] = useState('');
-  const [anonymous, setAnonymous] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [waiting, setWaiting] = useState<MobileMoneyMovement | null>(null);
-  const [done, setDone] = useState<number | null>(null);
-  const keyRef = useRef<string | null>(null);
-  const onGivenRef = useRef(onGiven);
-  onGivenRef.current = onGiven;
-
-  const numeric = Number(amount);
-  const valid = Number.isFinite(numeric) && numeric >= 1;
+  const [gift, setGift] = useState<MobileMoneyMovement | null>(null);
+  const key = useRef(crypto.randomUUID());
+  const amount = amountFrom(text);
   const network = networkForPhone(phone);
+  const waiting = gift?.status === 'pending' || gift?.status === 'processing';
+  const giftId = gift?.id;
 
-  // Ask about the phone payment until it lands or fails (codes last about 30 minutes).
   useEffect(() => {
-    if (!waiting || waiting.status === 'completed' || waiting.status === 'failed') return;
-    let stopped = false;
-    const startedAt = Date.now();
+    if (!waiting || !giftId) return;
     const timer = window.setInterval(async () => {
-      if (stopped || Date.now() - startedAt > 35 * 60_000) return window.clearInterval(timer);
       try {
-        const { movement } = await api.getFundraiserDonation(campaign.id, waiting.id);
-        if (stopped) return;
-        if (movement.status === 'completed') {
-          stopped = true;
-          window.clearInterval(timer);
-          setDone(movement.amount);
-          setWaiting(null);
-          onGivenRef.current();
-        } else if (movement.status !== waiting.status) {
-          setWaiting(movement);
-        }
+        const { movement } = await api.getFundraiserDonation(campaign.id, giftId);
+        setGift((before) => (before && movement.status !== before.status ? { ...before, ...movement } : before));
       } catch {
-        // A dropped connection is common on mobile data: keep asking.
+        // Mobile data drops often: ask again in a moment.
       }
     }, 4000);
-    return () => {
-      stopped = true;
-      window.clearInterval(timer);
-    };
-  }, [waiting, campaign.id]);
+    return () => window.clearInterval(timer);
+  }, [waiting, giftId, campaign.id]);
 
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    if (!valid) return setError('Enter an amount of at least SLE 1.');
-    const cleanMessage = message.trim() || undefined;
+  if (gift?.status === 'completed') {
+    return (
+      <Sheet title="Thank you" onClose={onClose}>
+        <div className="space-y-5">
+          <p className="text-base text-ink">You gave {formatSLE(gift.amount)}. Tell others, so they can help too.</p>
+          <ShareButtons campaign={campaign} />
+          <QuietButton onClick={onClose}>Done</QuietButton>
+        </div>
+      </Sheet>
+    );
+  }
 
-    if (method === 'wallet') {
-      if (!snapshot) return;
-      if (numeric > snapshot.user.balance) {
-        return setError(`That is more than your wallet holds (${formatSLE(snapshot.user.balance)}).`);
-      }
-      requestSca({
-        mode: 'action-sca',
-        identifier: snapshot.user.handle,
-        displayName: snapshot.user.name,
-        biometricsEnrolled: snapshot.user.biometricsEnabled,
-        action: 'transfer',
-        target: campaign.id.toLowerCase(),
-        amount: numeric,
-        title: `Give ${formatSLE(numeric)}`,
-        subtitle: campaign.title,
-        onAuthorized: async (scaToken) => {
+  if (gift && waiting) {
+    const code = ussdCodeIn(gift.payerInstruction);
+    const wallet = gift.network === 'orange' ? 'Orange Money' : 'Afrimoney';
+    return (
+      <Sheet title={code ? 'Dial this code' : 'Approve it on your phone'} onClose={onClose}>
+        <div className="space-y-5">
+          <p className="text-base text-ink-muted">
+            On {phone}. Then approve {formatSLE(gift.amount)} with your {wallet} PIN.
+          </p>
+          {code && (
+            <>
+              <BigCode label="" code={code} what="the code" />
+              <MainLink href={dialHref(code)} onClick={() => cannotDialCodes() && void copyText(code)}>
+                {cannotDialCodes() ? 'Copy it and open Phone' : 'Dial it now'}
+              </MainLink>
+            </>
+          )}
+          <Waiting>Waiting for you to approve it</Waiting>
+        </div>
+      </Sheet>
+    );
+  }
+
+  if (!open) {
+    return (
+      <Sheet title="Give" onClose={onClose}>
+        <div className="space-y-5">
+          <p className="text-base text-ink">You need an Anbarr Pay wallet to give to this fundraiser.</p>
+          {onSignIn && <MainButton onClick={onSignIn}>Sign in or create an account</MainButton>}
+        </div>
+      </Sheet>
+    );
+  }
+
+  return (
+    <Sheet title="Give" onClose={onClose}>
+      <form
+        className="space-y-5"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          if (!amount || !network) return;
           setBusy(true);
+          setError(null);
           try {
-            keyRef.current ??= newKey('fnd');
-            const res = await api.contributeToFundraiser(campaign.id, {
-              amount: numeric,
-              message: cleanMessage,
-              isAnonymous: anonymous,
-              scaToken,
-              idempotencyKey: keyRef.current,
+            const { movement } = await api.donateWithMobileMoney(campaign.id, {
+              amount,
+              phone: phone.trim(),
+              channel: network,
+              donorName: name.trim() || undefined,
+              isAnonymous: !name.trim(),
+              idempotencyKey: key.current,
             });
-            keyRef.current = null;
-            setDone(numeric);
-            onGiven(res.snapshot);
+            key.current = crypto.randomUUID();
+            if (movement.status === 'failed') setError(movement.failureReason || 'The payment did not start. Please try again.');
+            else setGift(movement);
           } catch (err) {
-            setError(err instanceof Error ? err.message : 'The donation did not go through.');
+            setError(said(err));
           } finally {
             setBusy(false);
           }
-        },
-      });
-      return;
-    }
-
-    if (!network) return setError('Enter an Orange Money or Afrimoney number, e.g. 076 123456.');
-    setBusy(true);
-    try {
-      keyRef.current ??= newKey('don');
-      const res = await api.donateWithMobileMoney(campaign.id, {
-        amount: numeric,
-        phone: phone.trim(),
-        channel: network,
-        donorName: anonymous ? undefined : name.trim() || undefined,
-        message: cleanMessage,
-        isAnonymous: anonymous,
-        idempotencyKey: keyRef.current,
-      });
-      keyRef.current = null;
-      if (res.movement.status === 'failed') {
-        setError(res.movement.failureReason || 'The payment could not be started. Try again.');
-      } else {
-        setWaiting(res.movement);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'The payment could not be started. Try again.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  if (done !== null) {
-    return (
-      <Sheet title="Thank you" onClose={onClose}>
-        <div className="text-center space-y-3">
-          <span className="mx-auto w-14 h-14 rounded-full bg-success-soft text-success flex items-center justify-center">
-            <Icon name="volunteer_activism" size={28} />
-          </span>
-          <p className="text-base text-ink">
-            You gave <strong className="tabular-nums">{formatSLE(done)}</strong> to {campaign.title}.
-          </p>
-          <p className="text-sm text-ink-muted">A share from you can bring in more help than a gift.</p>
-          <div className="flex justify-center pt-1">
-            <ShareButtons campaign={campaign} compact />
-          </div>
-          <button type="button" onClick={onClose} className="mt-2 w-full h-12 rounded-full border border-border text-base font-semibold text-ink hover:bg-surface-muted cursor-pointer">
-            Done
-          </button>
-        </div>
-      </Sheet>
-    );
-  }
-
-  if (waiting) {
-    const code = ussdCodeIn(waiting.payerInstruction);
-    const networkName = waiting.network === 'orange' ? 'Orange Money' : 'Afrimoney';
-    if (waiting.status === 'failed') {
-      return (
-        <Sheet title="Donate" onClose={onClose}>
-          <div className="space-y-4" role="alert">
-            <div className="p-4 rounded-xl bg-danger-soft">
-              <div className="text-sm font-semibold text-danger">The payment did not go through</div>
-              <p className="text-xs text-ink-muted mt-1">{waiting.failureReason || 'No money left your phone. You can try again.'}</p>
-            </div>
-            <button type="button" onClick={() => setWaiting(null)} className="w-full h-12 rounded-full bg-primary text-on-primary font-semibold cursor-pointer">
-              Try again
-            </button>
-          </div>
-        </Sheet>
-      );
-    }
-    return (
-      <Sheet title="Approve on your phone" onClose={onClose}>
-        <div className="space-y-4">
-          <div className="text-center">
-            <div className="font-display text-2xl font-bold text-ink tabular-nums">{formatSLE(waiting.amount)}</div>
-            <div className="text-xs text-ink-muted mt-0.5">
-              from {networkName} {waiting.phone}
-            </div>
-          </div>
-          {code ? (
-            <div className="p-4 rounded-xl bg-primary-soft text-center">
-              <div className="text-xs font-semibold text-ink">On that phone, dial</div>
-              <div className="font-mono text-2xl font-bold text-primary tracking-wide mt-1 select-all">{code}</div>
-              <p className="text-xs text-ink-muted mt-1.5">then approve the payment with your {networkName} PIN.{cannotDialCodes() ? ' Dial now copies the code, ready to paste in your Phone app.' : ''}</p>
-              <a
-                href={dialHref(code)}
-                onClick={() => cannotDialCodes() && void navigator.clipboard?.writeText(code).catch(() => {})}
-                className="mt-3 inline-flex h-12 items-center justify-center px-5 rounded-full bg-primary text-on-primary text-sm font-semibold"
-              >
-                Dial now
-              </a>
-            </div>
-          ) : (
-            <div className="p-4 rounded-xl bg-surface-muted text-sm text-ink">
-              {waiting.payerInstruction || `Approve the payment request on your ${networkName} phone.`}
-            </div>
-          )}
-          <div className="flex items-center justify-center gap-2 text-xs text-ink-muted" role="status" aria-live="polite">
-            <span className="inline-block w-2 h-2 rounded-full bg-primary animate-pulse" aria-hidden="true" />
-            Waiting for your approval. This page updates by itself.
-          </div>
-        </div>
-      </Sheet>
-    );
-  }
-
-  const canWallet = Boolean(snapshot);
-  const noWay = !canWallet && !phoneGiving;
-
-  return (
-    <Sheet title="Donate" onClose={onClose}>
-      <form onSubmit={submit} className="space-y-4" noValidate>
-        <p className="text-sm text-ink-muted -mt-2 line-clamp-2">{campaign.title}</p>
-
-        <fieldset>
-          <legend className="text-sm font-semibold text-ink mb-2">Amount (SLE)</legend>
-          <div className="grid grid-cols-5 gap-2">
-            {PRESETS.map((p) => (
-              <button
-                key={p}
-                type="button"
-                onClick={() => setAmount(String(p))}
-                aria-pressed={Number(amount) === p}
-                className={`h-11 rounded-xl text-sm font-semibold tabular-nums cursor-pointer border ${
-                  Number(amount) === p ? 'bg-primary text-on-primary border-primary' : 'bg-surface-card text-ink border-border hover:bg-surface-muted'
-                }`}
-              >
-                {p.toLocaleString('en-US')}
-              </button>
-            ))}
-          </div>
-          <label className="sr-only" htmlFor="donate-amount">
-            Other amount in SLE
-          </label>
+        }}
+      >
+        {gift?.status === 'failed' && <Notice tone="bad">{gift.failureReason || 'It did not go through. No money left your phone.'}</Notice>}
+        <Field id="give-amount" label="How much?" hint="You pay no fee.">
+          <AmountInput id="give-amount" value={text} onChange={setText} />
+        </Field>
+        <QuickAmounts amounts={AMOUNTS} value={amount} onPick={(quick) => setText(String(quick))} />
+        <Field id="give-phone" label="Your Orange Money or Afrimoney number">
           <input
-            id="donate-amount"
-            inputMode="decimal"
-            value={amount}
-            onChange={(e) => setAmount(e.target.value.replace(/[^\d.]/g, ''))}
-            className={`${fieldClass} mt-2 font-display text-xl font-bold tabular-nums`}
-            placeholder="Other amount"
+            id="give-phone"
+            type="tel"
+            inputMode="tel"
+            autoComplete="tel"
+            value={phone}
+            onChange={(e) => setPhone(e.target.value)}
+            placeholder="076 123456"
+            className={`${inputLook} tabular-nums`}
           />
-        </fieldset>
-
-        {noWay ? (
-          <div className="p-4 rounded-2xl bg-surface-muted text-sm text-ink space-y-3">
-            <p>Sign in to give from your Anbarr Pay wallet.</p>
-            {onSignIn && (
-              <button type="button" onClick={onSignIn} className="w-full h-12 rounded-full bg-primary text-on-primary font-semibold cursor-pointer">
-                Sign in to give
-              </button>
-            )}
-          </div>
-        ) : (
-          <fieldset>
-            <legend className="text-sm font-semibold text-ink mb-2">Pay with</legend>
-            <div className="grid gap-2">
-              {canWallet && (
-                <label className={`flex items-center gap-3 p-3 rounded-xl border cursor-pointer ${method === 'wallet' ? 'border-primary bg-primary-soft' : 'border-border'}`}>
-                  <input type="radio" name="method" checked={method === 'wallet'} onChange={() => setMethod('wallet')} className="accent-[var(--color-primary)] w-4 h-4" />
-                  <Icon name="account_balance_wallet" size={20} className="text-primary" />
-                  <span className="flex-1 text-sm font-semibold text-ink">My Anbarr Pay wallet</span>
-                  <span className="text-xs text-ink-muted tabular-nums">{formatSLE(snapshot!.user.balance)}</span>
-                </label>
-              )}
-              {phoneGiving && (
-                <label className={`flex items-center gap-3 p-3 rounded-xl border cursor-pointer ${method === 'phone' ? 'border-primary bg-primary-soft' : 'border-border'}`}>
-                  <input type="radio" name="method" checked={method === 'phone'} onChange={() => setMethod('phone')} className="accent-[var(--color-primary)] w-4 h-4" />
-                  <Icon name="smartphone" size={20} className="text-primary" />
-                  <span className="flex-1 text-sm font-semibold text-ink">Orange Money or Afrimoney</span>
-                </label>
-              )}
-              {!canWallet && onSignIn && (
-                <button type="button" onClick={onSignIn} className="text-left text-sm text-primary font-semibold h-10 cursor-pointer">
-                  Have Anbarr Pay? Sign in to give from your wallet
-                </button>
-              )}
-            </div>
-          </fieldset>
+        </Field>
+        <Field id="give-name" label="Your name (optional)">
+          <input id="give-name" maxLength={60} autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} className={inputLook} />
+        </Field>
+        {error && <Notice tone="bad">{error}</Notice>}
+        <MainButton type="submit" missing={!amount ? 'Type how much.' : !network && 'Type your Orange Money or Afrimoney number.'} busy={busy && 'One moment…'}>
+          {amount ? `Give ${formatSLE(amount)}` : 'Give'}
+        </MainButton>
+        {onSignIn && (
+          <TextButton className="block w-full" onClick={onSignIn}>
+            Give from my Anbarr Pay wallet
+          </TextButton>
         )}
-
-        {!noWay && method === 'phone' && (
-          <div>
-            <label htmlFor="donate-phone" className="block text-sm font-semibold text-ink mb-1.5">
-              Mobile money number
-            </label>
-            <input
-              id="donate-phone"
-              type="tel"
-              inputMode="tel"
-              autoComplete="tel"
-              value={phone}
-              onChange={(e) => setPhone(e.target.value)}
-              placeholder="076 123456"
-              className={fieldClass}
-            />
-            <p className="mt-1 text-xs text-ink-muted" aria-live="polite">
-              {network ? `${network === 'orange' ? 'Orange Money' : 'Afrimoney'}: you will get a code to dial and approve.` : 'You will get a code to dial and approve on that phone.'}
-            </p>
-          </div>
-        )}
-
-        {!noWay && (
-          <>
-            {!snapshot && method === 'phone' && !anonymous && (
-              <div>
-                <label htmlFor="donate-name" className="block text-sm font-semibold text-ink mb-1.5">
-                  Your name <span className="font-normal text-ink-muted">(optional)</span>
-                </label>
-                <input id="donate-name" value={name} onChange={(e) => setName(e.target.value)} maxLength={60} autoComplete="name" className={fieldClass} />
-              </div>
-            )}
-            <div>
-              <label htmlFor="donate-message" className="block text-sm font-semibold text-ink mb-1.5">
-                Message <span className="font-normal text-ink-muted">(optional)</span>
-              </label>
-              <input
-                id="donate-message"
-                value={message}
-                onChange={(e) => setMessage(e.target.value)}
-                maxLength={140}
-                placeholder="Words of support"
-                className={fieldClass}
-              />
-            </div>
-            <label className="flex items-center gap-3 min-h-[44px] cursor-pointer">
-              <input type="checkbox" checked={anonymous} onChange={(e) => setAnonymous(e.target.checked)} className="w-5 h-5 accent-[var(--color-primary)]" />
-              <span className="text-sm text-ink">Don’t show my name on the page</span>
-            </label>
-          </>
-        )}
-
-        {error && (
-          <div className="p-3 rounded-xl bg-danger-soft text-danger text-sm" role="alert">
-            {error}
-          </div>
-        )}
-
-        {!noWay && (
-          <button
-            type="submit"
-            disabled={busy || !valid}
-            className="w-full min-h-[52px] rounded-full bg-coral text-on-coral text-base font-bold font-display disabled:opacity-60 cursor-pointer"
-          >
-            {busy ? 'One moment…' : `Give ${valid ? formatSLE(numeric) : ''}`}
-          </button>
-        )}
-        <p className="text-xs text-ink-muted text-center">The organiser pays the usual 1% fee when they cash out to mobile money.</p>
       </form>
     </Sheet>
   );
 };
 
-// ---------------------------------------------------------------- organiser
-
-const OrganiserTools: React.FC<{
+/** What the person who started it can do: take the money out, and look after the page. */
+const OwnerTools: React.FC<{
   campaign: FundraiserCampaign;
-  /** Missing when there is nothing to take out. */
-  onWithdraw?: () => void;
-  onChanged: (c: FundraiserCampaign) => void;
+  snapshot: WorkspaceSnapshot | null;
+  /** Orange Money and Afrimoney can be paid right now. */
+  phones: boolean;
+  takeOut?: boolean;
+  onUnsure: () => void;
+  onChanged: (campaign: FundraiserCampaign) => void;
   onSnapshotUpdate?: (snapshot: WorkspaceSnapshot, toast?: string) => void;
-  onPosted: (u: FundraiserUpdate) => void;
-}> = ({ campaign, onWithdraw, onChanged, onSnapshotUpdate, onPosted }) => {
-  const [updateText, setUpdateText] = useState('');
-  const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [done, setDone] = useState<string | null>(null);
-  const [confirmClose, setConfirmClose] = useState(false);
-  const fileRef = useRef<HTMLInputElement>(null);
+  onPosted: (update: FundraiserUpdate) => void;
+}> = ({ campaign, snapshot, phones, takeOut, onUnsure, onChanged, onSnapshotUpdate, onPosted }) => {
   const available = campaign.availableBalance ?? 0;
   const frozen = campaign.status === 'taken_down';
-  const report = (c: FundraiserCampaign, message: string) => {
-    onChanged(c);
-    setDone(message);
-  };
+  const closed = campaign.status === 'completed';
+  const canTake = Boolean(snapshot) && !frozen && available > 0;
+  const [open, setOpen] = useState<'money' | 'news' | 'close' | null>(takeOut && canTake ? 'money' : null);
+  const [news, setNews] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const photo = useRef<HTMLInputElement>(null);
 
-  const run = async (label: string, fn: () => Promise<void>) => {
-    setBusy(label);
+  const run = async (work: () => Promise<void>) => {
+    setBusy(true);
     setError(null);
-    setDone(null);
     try {
-      await fn();
+      await work();
+      setOpen(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'That did not work. Try again.');
+      setError(said(err));
     } finally {
-      setBusy(null);
+      setBusy(false);
     }
   };
-
-  const setStatus = (status: 'active' | 'paused' | 'completed') =>
-    run(status, async () => {
-      const res = await api.updateFundraiser(campaign.id, { status });
-      report(res.campaign, status === 'paused' ? 'Paused. The page is hidden and nobody can give until you resume.' : status === 'active' ? 'Resumed. People can give again.' : 'Closed. You can still withdraw what it holds.');
-      onSnapshotUpdate?.(res.snapshot);
-      setConfirmClose(false);
-    });
-
-  const setListed = (listed: boolean) =>
-    run('listed', async () => {
-      const res = await api.updateFundraiser(campaign.id, { listed });
-      report(res.campaign, listed ? 'It now shows in the public fundraiser list.' : 'Hidden from the public list. Your link still works.');
+  const change = (changes: { status?: 'active' | 'paused' | 'completed'; listed?: boolean }) =>
+    run(async () => {
+      const res = await api.updateFundraiser(campaign.id, changes);
+      onChanged(res.campaign);
       onSnapshotUpdate?.(res.snapshot);
     });
-
-  const pickPhoto = (file: File | undefined) =>
-    file &&
-    run('photo', async () => {
-      const blob = await preparePhoto(file);
-      const res = await api.uploadFundraiserPhoto(campaign.id, blob);
-      report(res.campaign, 'Photo updated.');
-    });
-
-  const postUpdate = (e: React.FormEvent) => {
-    e.preventDefault();
-    const body = updateText.trim();
-    if (body.length < 5) return setError('Write a few words for your update.');
-    void run('update', async () => {
-      const res = await api.postFundraiserUpdate(campaign.id, body);
-      setUpdateText('');
-      onPosted(res.update);
-      setDone('Update posted. Supporters see it on the page.');
-    });
-  };
 
   return (
-    <section className="bg-surface-muted rounded-3xl p-4 sm:p-5 space-y-4" aria-labelledby="org-title">
-      <div className="flex items-center justify-between gap-3">
-        <h2 id="org-title" className="font-display text-base font-bold text-ink">
-          Your fundraiser
-        </h2>
-        <StatusChip campaign={campaign} />
-      </div>
-
-      <div className="bg-surface-card rounded-2xl p-4 space-y-3">
-        <div className="flex items-end justify-between gap-3">
+    <section className="space-y-4">
+      <div className="rounded-3xl border border-border bg-surface-card p-5">
+        <div className="flex items-start justify-between gap-3">
           <div>
-            <div className="text-xs text-ink-muted">Ready to withdraw</div>
-            <div className="font-display text-2xl font-bold text-ink tabular-nums">{formatSLE(available)}</div>
+            <p className="text-base text-ink-muted">Money you can take</p>
+            <p className="font-display text-[1.75rem] leading-tight font-bold text-ink tabular-nums">{formatSLE(available)}</p>
           </div>
-          {(campaign.withdrawnAmount ?? 0) > 0 && (
-            <div className="text-right text-xs text-ink-muted">
-              Withdrawn
-              <div className="text-sm font-semibold text-ink tabular-nums">{formatSLE(campaign.withdrawnAmount ?? 0)}</div>
-            </div>
-          )}
+          {statusLabel(campaign).tone !== 'success' && <StatusChip campaign={campaign} />}
         </div>
-        {onWithdraw ? (
-          <button type="button" onClick={onWithdraw} className="w-full min-h-[48px] px-4 rounded-full bg-primary text-on-primary text-sm font-semibold hover:bg-primary-hover cursor-pointer">
-            Withdraw to your phone or wallet
-          </button>
-        ) : (
-          !frozen && <p className="text-xs text-ink-muted">When people give, you can withdraw the money here.</p>
+        {(campaign.withdrawnAmount ?? 0) > 0 && (
+          <p className="mt-1 text-[15px] text-ink-muted">You already took {formatSLE(campaign.withdrawnAmount ?? 0)}.</p>
+        )}
+        {canTake && (
+          <MainButton className="mt-4" onClick={() => setOpen('money')}>
+            Take it out
+          </MainButton>
         )}
       </div>
 
-      {!frozen && (
-        <div className="flex flex-wrap gap-2">
-          {campaign.status === 'active' && (
-            <button type="button" onClick={() => void setStatus('paused')} disabled={busy !== null} className="h-11 px-4 rounded-full bg-surface-card border border-border text-sm font-semibold text-ink hover:bg-surface cursor-pointer inline-flex items-center gap-1.5">
-              <Icon name="pause" size={18} /> Pause
-            </button>
-          )}
-          {campaign.status === 'paused' && (
-            <button type="button" onClick={() => void setStatus('active')} disabled={busy !== null} className="h-11 px-4 rounded-full bg-primary text-on-primary text-sm font-semibold cursor-pointer inline-flex items-center gap-1.5">
-              <Icon name="play_arrow" size={18} /> Resume
-            </button>
-          )}
-          <button type="button" onClick={() => fileRef.current?.click()} disabled={busy !== null} className="h-11 px-4 rounded-full bg-surface-card border border-border text-sm font-semibold text-ink hover:bg-surface cursor-pointer inline-flex items-center gap-1.5">
-            <Icon name="add_a_photo" size={18} /> {busy === 'photo' ? 'Uploading…' : campaign.photoUrl ? 'Change photo' : 'Add a photo'}
-          </button>
-          <input ref={fileRef} type="file" accept="image/jpeg,image/png,image/webp" className="hidden" onChange={(e) => void pickPhoto(e.target.files?.[0])} />
-          {campaign.status !== 'completed' && (
-            <button type="button" onClick={() => setConfirmClose(true)} disabled={busy !== null} className="h-11 px-4 rounded-full bg-surface-card border border-border text-sm font-semibold text-danger hover:bg-surface cursor-pointer inline-flex items-center gap-1.5">
-              <Icon name="stop_circle" size={18} /> Close
-            </button>
-          )}
-        </div>
-      )}
-
-      {!frozen && campaign.status !== 'completed' && (
-        <label className="flex items-start gap-3 bg-surface-card rounded-2xl p-4 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={campaign.listed !== false}
-            disabled={busy !== null}
-            onChange={(e) => void setListed(e.target.checked)}
-            className="mt-0.5 w-5 h-5 shrink-0 accent-[var(--color-primary)]"
+      {!frozen && !closed && (
+        <List>
+          <Row
+            icon="volunteer_activism"
+            title="People can give"
+            detail={campaign.status === 'paused' ? 'Off. Nobody sees this page.' : 'On'}
+            end={
+              <Switch
+                on={campaign.status === 'active'}
+                label="People can give"
+                disabled={busy}
+                onChange={() => void change({ status: campaign.status === 'active' ? 'paused' : 'active' })}
+              />
+            }
           />
-          <span className="space-y-0.5">
-            <span className="block text-sm font-semibold text-ink">Show in the public fundraiser list</span>
-            <span className="block text-xs text-ink-muted">
-              {campaign.listed !== false
-                ? 'Anyone can find it by searching Anbarr Pay fundraisers.'
-                : 'Hidden from the list. Only people you send the link to can find it.'}
-            </span>
-          </span>
-        </label>
+          <Row
+            icon="travel_explore"
+            title="Anybody can find it"
+            detail={campaign.listed === false ? 'Off. Only people with the link see it.' : 'On. It is in the public list.'}
+            end={
+              <Switch
+                on={campaign.listed !== false}
+                label="Anybody can find it"
+                disabled={busy}
+                onChange={() => void change({ listed: campaign.listed === false })}
+              />
+            }
+          />
+          <Row icon="campaign" title="Write some news" detail="Everyone who opens the page reads it" onClick={() => setOpen('news')} />
+          <Row icon="add_a_photo" title={busy ? 'One moment…' : campaign.photoUrl ? 'Change the photo' : 'Add a photo'} onClick={() => !busy && photo.current?.click()} />
+          <Row icon="block" title="Close this fundraiser" danger onClick={() => setOpen('close')} />
+        </List>
       )}
+      <input
+        ref={photo}
+        type="file"
+        accept="image/jpeg,image/png,image/webp"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void run(async () => onChanged((await api.uploadFundraiserPhoto(campaign.id, await preparePhoto(file))).campaign));
+        }}
+      />
+      {error && !open && <Notice tone="bad">{error}</Notice>}
 
-      {confirmClose && (
-        <div className="bg-surface-card rounded-2xl p-4 space-y-3" role="alertdialog" aria-labelledby="close-title">
-          <div id="close-title" className="text-sm font-semibold text-ink">Close this fundraiser?</div>
-          <p className="text-sm text-ink-muted">People can no longer give, and you cannot open it again. You can still withdraw the money it holds.</p>
-          <div className="flex gap-2">
-            <button type="button" onClick={() => setConfirmClose(false)} className="flex-1 h-11 rounded-full border border-border text-sm font-semibold text-ink cursor-pointer">
-              Keep it open
-            </button>
-            <button type="button" onClick={() => void setStatus('completed')} disabled={busy !== null} className="flex-1 h-11 rounded-full bg-danger text-white text-sm font-semibold cursor-pointer">
-              Close it
-            </button>
+      {open === 'money' && snapshot && (
+        <WithdrawSheet
+          campaign={campaign}
+          snapshot={snapshot}
+          phones={phones && snapshot.open.sendOut !== false}
+          onClose={() => setOpen(null)}
+          onTaken={(next, wallet) => {
+            onChanged(next);
+            onSnapshotUpdate?.(wallet);
+          }}
+          onUnsure={onUnsure}
+        />
+      )}
+      {open === 'news' && (
+        <Sheet title="Write some news" onClose={() => setOpen(null)}>
+          <form
+            className="space-y-5"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void run(async () => {
+                onPosted((await api.postFundraiserUpdate(campaign.id, news.trim())).update);
+                setNews('');
+              });
+            }}
+          >
+            <Field id="news-text" label="How is it going?">
+              <textarea
+                id="news-text"
+                rows={4}
+                maxLength={1500}
+                value={news}
+                onChange={(e) => setNews(e.target.value)}
+                placeholder="The surgery is on Friday. Thank you all."
+                className={`${inputLook} h-auto py-3.5`}
+              />
+            </Field>
+            {error && <Notice tone="bad">{error}</Notice>}
+            <MainButton type="submit" missing={news.trim().length < 5 && 'Write a few words first.'} busy={busy && 'One moment…'}>
+              Put it on the page
+            </MainButton>
+          </form>
+        </Sheet>
+      )}
+      {open === 'close' && (
+        <Sheet title="Close this fundraiser?" onClose={() => setOpen(null)}>
+          <div className="space-y-5">
+            <p className="text-base text-ink">Nobody can give any more, and you cannot open it again. You can still take the money it holds.</p>
+            {error && <Notice tone="bad">{error}</Notice>}
+            <QuietButton className="text-danger" busy={busy && 'Closing…'} onClick={() => void change({ status: 'completed' })}>
+              Yes, close it
+            </QuietButton>
+            <MainButton onClick={() => setOpen(null)}>Keep it open</MainButton>
           </div>
-        </div>
-      )}
-
-      {!frozen && campaign.status !== 'completed' && (
-        <form onSubmit={postUpdate} className="space-y-2">
-          <label htmlFor="post-update" className="block text-sm font-semibold text-ink">
-            Post an update
-          </label>
-          <textarea
-            id="post-update"
-            value={updateText}
-            onChange={(e) => setUpdateText(e.target.value)}
-            maxLength={1500}
-            rows={3}
-            placeholder="Tell your supporters how things are going"
-            className={`${fieldClass} py-3 min-h-[96px]`}
-          />
-          <button type="submit" disabled={busy !== null || updateText.trim().length < 5} className="h-11 px-5 rounded-full bg-primary text-on-primary text-sm font-semibold disabled:opacity-60 cursor-pointer">
-            {busy === 'update' ? 'Posting…' : 'Post update'}
-          </button>
-        </form>
-      )}
-
-      {error && (
-        <div className="p-3 rounded-xl bg-danger-soft text-danger text-sm" role="alert">
-          {error}
-        </div>
-      )}
-      {done && (
-        <div className="p-3 rounded-xl bg-success-soft text-success text-sm font-semibold" role="status">
-          {done}
-        </div>
+        </Sheet>
       )}
     </section>
   );
 };
 
-// ---------------------------------------------------------------- report
-
-const REASONS: Array<[string, string]> = [
-  ['scam', 'It looks like a scam'],
-  ['misleading', 'The story is not true or is misleading'],
-  ['offensive', 'It is offensive or hateful'],
-  ['not_allowed', 'It raises money for something not allowed'],
-  ['other', 'Something else'],
+const REASONS = [
+  { value: 'scam', title: 'It looks like a scam' },
+  { value: 'misleading', title: 'The story is not true' },
+  { value: 'offensive', title: 'It is rude or hateful' },
+  { value: 'not_allowed', title: 'It is for something not allowed' },
+  { value: 'other', title: 'Something else' },
 ];
 
-const ReportDialog: React.FC<{ campaignId: string; onClose: () => void }> = ({ campaignId, onClose }) => {
-  const [reason, setReason] = useState('');
+const Report: React.FC<{ campaignId: string; onClose: () => void }> = ({ campaignId, onClose }) => {
+  const [reason, setReason] = useState<string | null>(null);
   const [details, setDetails] = useState('');
   const [sent, setSent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const send = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!reason) return setError('Choose what is wrong.');
-    setBusy(true);
-    setError(null);
-    try {
-      await api.reportFundraiser(campaignId, { reason, details: details.trim() || undefined });
-      setSent(true);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Your report could not be sent. Try again.');
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <Sheet title="Report this fundraiser" onClose={onClose}>
-      {sent ? (
-        <div className="space-y-4">
-          <p className="text-sm text-ink">Thank you. Anbarr Pay will look at this fundraiser.</p>
-          <button type="button" onClick={onClose} className="w-full h-12 rounded-full bg-primary text-on-primary font-semibold cursor-pointer">
-            Done
-          </button>
+  if (sent) {
+    return (
+      <Sheet title="Thank you" onClose={onClose}>
+        <div className="space-y-5">
+          <p className="text-base text-ink">We will look at this fundraiser.</p>
+          <MainButton onClick={onClose}>Done</MainButton>
         </div>
-      ) : (
-        <form onSubmit={send} className="space-y-3">
-          <fieldset className="space-y-1">
-            <legend className="text-sm text-ink-muted mb-1">What is wrong?</legend>
-            {REASONS.map(([id, label]) => (
-              <label key={id} className="flex items-center gap-3 min-h-[44px] cursor-pointer">
-                <input type="radio" name="reason" value={id} checked={reason === id} onChange={() => setReason(id)} className="w-4 h-4 accent-[var(--color-primary)]" />
-                <span className="text-sm text-ink">{label}</span>
-              </label>
-            ))}
-          </fieldset>
-          <label htmlFor="report-details" className="block text-sm font-semibold text-ink">
-            Anything else we should know? <span className="font-normal text-ink-muted">(optional)</span>
-          </label>
-          <textarea id="report-details" value={details} onChange={(e) => setDetails(e.target.value)} maxLength={600} rows={3} className={`${fieldClass} py-3`} />
-          {error && (
-            <div className="p-3 rounded-xl bg-danger-soft text-danger text-sm" role="alert">
-              {error}
-            </div>
-          )}
-          <button type="submit" disabled={busy} className="w-full h-12 rounded-full bg-primary text-on-primary font-semibold disabled:opacity-60 cursor-pointer">
-            {busy ? 'Sending…' : 'Send report'}
-          </button>
-        </form>
-      )}
+      </Sheet>
+    );
+  }
+  return (
+    <Sheet title="Tell us about it" onClose={onClose}>
+      <form
+        className="space-y-5"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          if (!reason) return;
+          setBusy(true);
+          setError(null);
+          try {
+            await api.reportFundraiser(campaignId, { reason, details: details.trim() || undefined });
+            setSent(true);
+          } catch (err) {
+            setError(said(err));
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        <Choices label="What is wrong?" options={REASONS} value={reason} onChange={setReason} />
+        <Field id="report-details" label="Tell us more (optional)">
+          <textarea
+            id="report-details"
+            rows={3}
+            maxLength={600}
+            value={details}
+            onChange={(e) => setDetails(e.target.value)}
+            className={`${inputLook} h-auto py-3.5`}
+          />
+        </Field>
+        {error && <Notice tone="bad">{error}</Notice>}
+        <MainButton type="submit" missing={!reason && 'Choose what is wrong.'} busy={busy && 'Sending…'}>
+          Send
+        </MainButton>
+      </form>
     </Sheet>
   );
 };

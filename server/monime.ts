@@ -8,6 +8,8 @@ import crypto from 'node:crypto';
  *   paid from any Orange Money or Afrimoney number; checkouts and gifts lock it to the payer's
  *   phone. The payer dials the returned USSD code and approves in their own wallet. Monime says
  *   which network and number paid in `payment_code.processed`.
+ * - A CHECKOUT SESSION is a page of Monime's own, where a bank card or a bank account pays the
+ *   exact amount. Card numbers are typed there, never here.
  * - Payouts send money from the Monime account to a phone (`destination.type = momo`).
  * - Outcomes arrive as signed webhooks (`monime-signature: t=<unix>,v1=<base64 HMAC-SHA256 of
  *   "<t>_<raw body>">`). Nothing is ever marked paid from the request's own response.
@@ -16,6 +18,14 @@ import crypto from 'node:crypto';
  */
 
 export type Network = 'orange' | 'africell';
+
+/** Where money is sent: a mobile-money number, or an account at one of the rail's banks. */
+export type PayoutTo = { network: Network; phoneE164: string } | { bankId: string; accountNumber: string };
+
+export interface Bank {
+  id: string;
+  name: string;
+}
 
 export interface CollectionRequest {
   reference: string;
@@ -29,10 +39,20 @@ export interface CollectionRequest {
   label: string;
 }
 
+/** A page of Monime's own where a bank account pays. Cards have their own request below. */
+export interface PageRequest {
+  reference: string;
+  amountMinor: number;
+  currency: 'SLE';
+  idempotencyKey: string;
+  label: string;
+  /** Where Monime sends the person afterwards, paid or not. */
+  backUrl: string;
+}
+
 export interface PayoutRequest {
   reference: string;
-  network: Network;
-  phoneE164: string;
+  to: PayoutTo;
   amountMinor: number;
   currency: 'SLE';
   idempotencyKey: string;
@@ -78,7 +98,11 @@ export interface PayoutResult {
 export class RailUnavailableError extends Error {}
 
 /** The rail answered and said no (bad request, no permission…): this request moved nothing. */
-export class RailRefusedError extends RailUnavailableError {}
+export class RailRefusedError extends RailUnavailableError {
+  constructor(message: string, public readonly status = 400) {
+    super(message);
+  }
+}
 
 const REFUSED = new Set([400, 401, 403, 404, 422]);
 
@@ -89,10 +113,18 @@ export interface MobileMoneyRail {
   networks(): Network[];
   collect(req: CollectionRequest): Promise<{ providerRef: string; instruction?: string }>;
   payout(req: PayoutRequest): Promise<PayoutResult>;
+  /** Whether we may send money out at all, with the rail's own words when not. Null when it gave no clear answer. */
+  maySend?(): Promise<{ ok: boolean; said: string } | null>;
   /** Where a payout stands now, for when its webhook never came. */
   payoutStatus?(providerRef: string): Promise<PayoutResult>;
   /** Where a payment code stands now, for when its webhook never came. */
   collectionStatus?(providerRef: string): Promise<CollectionState>;
+  /** Makes a page where a bank account pays this amount. */
+  openPage?(req: PageRequest): Promise<{ providerRef: string; url: string }>;
+  /** The banks that can be paid right now. */
+  banks?(): Promise<Bank[]>;
+  /** The name on the account or number, or null when the network does not say. */
+  holderName?(to: PayoutTo): Promise<string | null>;
   /** A page of the rail's own where the person types their card. We never see the number. */
   startCardPayment?(req: CardPaymentRequest): Promise<{ providerRef: string; url: string }>;
   cardPaymentState?(providerRef: string): Promise<CardPaymentState>;
@@ -239,15 +271,40 @@ export class MonimeRail implements MobileMoneyRail {
     return Object.keys(this.config.providerIds) as Network[];
   }
 
+  private readonly headers = () => ({
+    Authorization: `Bearer ${this.config.accessToken}`,
+    'Monime-Space-Id': this.config.spaceId,
+    'Monime-Version': this.config.apiVersion,
+  });
+
+  /** Reads something. Moves nothing, so it needs no idempotency key. `said` is why not, when it was not given. */
+  private async get(path: string): Promise<{ status: number; result: unknown; said: string }> {
+    let res: Response;
+    try {
+      res = await this.fetchImpl(this.config.baseUrl + path, {
+        headers: this.headers(),
+        signal: AbortSignal.timeout(this.config.timeoutMs),
+      });
+    } catch {
+      throw new RailUnavailableError('Monime could not be reached.');
+    }
+    const text = await res.text().catch(() => '');
+    let result: unknown;
+    try {
+      result = (JSON.parse(text) as { result?: unknown } | null)?.result;
+    } catch {
+      // not JSON: the status says enough
+    }
+    return { status: res.status, result, said: res.ok ? '' : monimeReason(text) };
+  }
+
   private async post(path: string, body: unknown, idempotencyKey: string): Promise<Record<string, unknown>> {
     let res: Response;
     try {
       res = await this.fetchImpl(this.config.baseUrl + path, {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${this.config.accessToken}`,
-          'Monime-Space-Id': this.config.spaceId,
-          'Monime-Version': this.config.apiVersion,
+          ...this.headers(),
           'Idempotency-Key': monimeIdempotencyKey(idempotencyKey),
           'Content-Type': 'application/json',
         },
@@ -263,7 +320,7 @@ export class MonimeRail implements MobileMoneyRail {
       console.error(`[monime] ${path} refused: HTTP ${res.status} ${text.slice(0, 300)}`);
       // Monime's own words, kept (without headers) so a refusal can be explained later.
       const message = `Monime did not accept the request (HTTP ${res.status}): ${monimeReason(text)}`;
-      throw REFUSED.has(res.status) ? new RailRefusedError(message) : new RailUnavailableError(message);
+      throw REFUSED.has(res.status) ? new RailRefusedError(message, res.status) : new RailUnavailableError(message);
     }
     try {
       const parsed = JSON.parse(text) as { result?: Record<string, unknown> };
@@ -275,35 +332,22 @@ export class MonimeRail implements MobileMoneyRail {
 
   /** Read-only connection check: which providers the ids mean, and whether the token may use the Space. */
   async diagnose() {
-    const get = async (path: string) => {
-      try {
-        const res = await this.fetchImpl(this.config.baseUrl + path, {
-          headers: {
-            Authorization: `Bearer ${this.config.accessToken}`,
-            'Monime-Space-Id': this.config.spaceId,
-            'Monime-Version': this.config.apiVersion,
-          },
-          signal: AbortSignal.timeout(this.config.timeoutMs),
-        });
-        return { status: res.status, body: (await res.json().catch(() => ({}))) as { result?: unknown } };
-      } catch {
-        return { status: 0, body: {} as { result?: unknown } };
-      }
-    };
-    const [momos, codes, payouts, cards, banks] = await Promise.all([
+    const get = (path: string) => this.get(path).catch(() => ({ status: 0, result: undefined as unknown, said: 'no answer' }));
+    const [momos, codes, payouts, cards, banks, accounts] = await Promise.all([
       get('/v1/momos?country=SL'),
       get('/v1/payment-codes?limit=1'),
-      get('/v1/payouts?limit=1'),
+      get(MonimeRail.SENDING),
       get('/v1/checkout-sessions?limit=1'),
       get('/v1/banks?country=SL'),
+      get('/v1/financial-accounts?withBalance=true&limit=10'),
     ]);
-    const list = Array.isArray(momos.body.result) ? (momos.body.result as Record<string, unknown>[]) : [];
+    const list = Array.isArray(momos.result) ? (momos.result as Record<string, unknown>[]) : [];
     return {
       mode: this.live ? 'live' : 'test',
       configuredProviders: this.config.providerIds,
       providers: list.map((m) => ({ id: m.providerId ?? m.id, name: m.name })),
-      // Which banks Monime can take a payment from (canPayFrom) or pay out to, for a future bank top-up.
-      banks: (Array.isArray(banks.body.result) ? (banks.body.result as Record<string, unknown>[]) : []).map((b) => {
+      // Which banks Monime can take a payment from (canPayFrom) or pay out to.
+      banks: (Array.isArray(banks.result) ? (banks.result as Record<string, unknown>[]) : []).map((b) => {
         const features = (b.featureSet ?? {}) as { payment?: { canPayFrom?: unknown }; payout?: { canPayTo?: unknown } };
         return {
           id: b.providerId ?? b.id,
@@ -313,8 +357,35 @@ export class MonimeRail implements MobileMoneyRail {
           canPayTo: features.payout?.canPayTo === true,
         };
       }),
-      httpStatus: { providers: momos.status, paymentCodes: codes.status, payouts: payouts.status, cardPayments: cards.status, banks: banks.status },
+      // What there is to send from.
+      accounts: (Array.isArray(accounts.result) ? (accounts.result as Record<string, unknown>[]) : []).map((a) => {
+        const available = (a.balance as { available?: { currency?: unknown; value?: unknown } } | undefined)?.available;
+        return { name: a.name, currency: available?.currency ?? a.currency, availableMinor: available?.value ?? null };
+      }),
+      httpStatus: {
+        providers: momos.status, paymentCodes: codes.status, payouts: payouts.status,
+        cardPayments: cards.status, banks: banks.status, accounts: accounts.status,
+      },
+      // Monime's own words for whatever it did not give.
+      refused: Object.fromEntries(
+        Object.entries({ providers: momos, paymentCodes: codes, payouts, cardPayments: cards, banks, accounts })
+          .filter(([, answer]) => answer.said)
+          .map(([name, answer]) => [name, answer.said]),
+      ),
     };
+  }
+
+  private static readonly SENDING = '/v1/payouts?limit=1';
+
+  /**
+   * Monime gives "take money in" and "send money out" to a key separately, and a key without the
+   * second still works for everything else. Listing payouts needs the same permission group, and we
+   * read each payout later to see whether it arrived.
+   */
+  async maySend(): Promise<{ ok: boolean; said: string } | null> {
+    const { status, said } = await this.get(MonimeRail.SENDING);
+    if (status === 200) return { ok: true, said: '' };
+    return status === 401 || status === 403 ? { ok: false, said: `HTTP ${status}: ${said}` } : null;
   }
 
   async collect(req: CollectionRequest): Promise<{ providerRef: string; instruction?: string }> {
@@ -358,14 +429,36 @@ export class MonimeRail implements MobileMoneyRail {
     };
   }
 
+  async openPage(req: PageRequest): Promise<{ providerRef: string; url: string }> {
+    const label = req.label.slice(0, 60);
+    const result = await this.post('/v1/checkout-sessions', {
+      name: label,
+      lineItems: [{ type: 'custom', name: label, quantity: 1, price: { currency: req.currency, value: req.amountMinor } }],
+      paymentOptions: {
+        card: { disable: true },
+        bank: { disable: false },
+        momo: { disable: true },
+        wallet: { disable: true },
+      },
+      successUrl: req.backUrl,
+      cancelUrl: req.backUrl,
+      brandingOptions: { primaryColor: '#0E6E6B' },
+      reference: req.reference,
+      metadata: { reference: req.reference },
+    }, req.idempotencyKey);
+    const id = String(result.id ?? '');
+    const url = String(result.redirectUrl ?? '');
+    if (!id || !/^https:\/\//.test(url)) throw new RailUnavailableError('Monime returned no payment page.');
+    return { providerRef: id, url };
+  }
+
   async payout(req: PayoutRequest): Promise<PayoutResult> {
     const body: Record<string, unknown> = {
       amount: { currency: req.currency, value: req.amountMinor },
-      destination: {
-        type: 'momo',
-        providerId: this.config.providerIds[req.network],
-        phoneNumber: req.phoneE164,
-      },
+      destination:
+        'bankId' in req.to
+          ? { type: 'bank', providerId: req.to.bankId, accountNumber: req.to.accountNumber }
+          : { type: 'momo', providerId: this.config.providerIds[req.to.network], phoneNumber: req.to.phoneE164 },
       metadata: { reference: req.reference },
     };
     if (this.config.payoutFinancialAccountId) {
@@ -377,22 +470,34 @@ export class MonimeRail implements MobileMoneyRail {
     return payoutResult(id, result);
   }
 
+  async banks(): Promise<Bank[]> {
+    const { status, result } = await this.get('/v1/banks?country=SL&limit=50');
+    if (status !== 200) throw new RailUnavailableError(`Monime could not list the banks (HTTP ${status}).`);
+    const list = (Array.isArray(result) ? result : []) as Array<{
+      providerId?: string;
+      name?: string;
+      status?: { active?: boolean };
+      featureSet?: { payout?: { canPayTo?: boolean } };
+    }>;
+    return list
+      .filter((b) => b.providerId && b.name && b.status?.active !== false && b.featureSet?.payout?.canPayTo)
+      .map((b) => ({ id: b.providerId!, name: b.name! }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  async holderName(to: PayoutTo): Promise<string | null> {
+    const [provider, account] =
+      'bankId' in to ? [to.bankId, to.accountNumber] : [this.config.providerIds[to.network], to.phoneE164];
+    const { status, result } = await this.get(`/v1/provider-kyc/${encodeURIComponent(provider)}?accountId=${encodeURIComponent(account)}`);
+    if (status !== 200) return null;
+    return (result as { account?: { holderName?: string } } | null)?.account?.holderName?.trim() || null;
+  }
+
+  /** The same as `get`, for answers that must be there. */
   private async read(path: string): Promise<unknown> {
-    let res: Response;
-    try {
-      res = await this.fetchImpl(this.config.baseUrl + path, {
-        headers: {
-          Authorization: `Bearer ${this.config.accessToken}`,
-          'Monime-Space-Id': this.config.spaceId,
-          'Monime-Version': this.config.apiVersion,
-        },
-        signal: AbortSignal.timeout(this.config.timeoutMs),
-      });
-    } catch {
-      throw new RailUnavailableError('Monime could not be reached.');
-    }
-    if (!res.ok) throw new RailUnavailableError(`Monime could not answer (HTTP ${res.status}).`);
-    return ((await res.json().catch(() => ({}))) as { result?: unknown }).result;
+    const { status, result } = await this.get(path);
+    if (status < 200 || status > 299) throw new RailUnavailableError(`Monime could not answer (HTTP ${status}).`);
+    return result;
   }
 
   /** A Monime checkout session that only takes cards. */
@@ -469,21 +574,8 @@ export class MonimeRail implements MobileMoneyRail {
   }
 
   async payoutStatus(providerRef: string): Promise<PayoutResult> {
-    let res: Response;
-    try {
-      res = await this.fetchImpl(`${this.config.baseUrl}/v1/payouts/${encodeURIComponent(providerRef)}`, {
-        headers: {
-          Authorization: `Bearer ${this.config.accessToken}`,
-          'Monime-Space-Id': this.config.spaceId,
-          'Monime-Version': this.config.apiVersion,
-        },
-        signal: AbortSignal.timeout(this.config.timeoutMs),
-      });
-    } catch {
-      throw new RailUnavailableError('Monime could not be reached.');
-    }
-    if (!res.ok) throw new RailUnavailableError(`Monime could not report the payout (HTTP ${res.status}).`);
-    const body = (await res.json().catch(() => ({}))) as { result?: Record<string, unknown> };
-    return payoutResult(providerRef, body.result ?? {});
+    const { status, result } = await this.get(`/v1/payouts/${encodeURIComponent(providerRef)}`);
+    if (status !== 200) throw new RailUnavailableError(`Monime could not report the payout (HTTP ${status}).`);
+    return payoutResult(providerRef, (result ?? {}) as Record<string, unknown>);
   }
 }

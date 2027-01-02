@@ -1,11 +1,12 @@
 // The official Anbarr Pay receipt.
 //
-// One description of the receipt, used by the Receipt screen, its Print / PDF copy and the
-// downloaded picture, so every copy of a receipt shows the same logo, wording and details.
+// One description of the receipt, used by the Receipt screen, its printed copy and the picture
+// people send, so every copy of a receipt shows the same logo, wording and details.
 // Change the receipt here, not in the screens.
 
-import type { LedgerTransaction, TransactionStatus } from '../types';
-import { channelLabel, formatShortDate, formatSLE, txTypeLabel } from './api';
+import type { LedgerTransaction } from '../types';
+import { describePayment, paymentState } from './activity';
+import { formatSLE } from './api';
 
 export type ReceiptTone = 'success' | 'warning' | 'danger' | 'muted';
 
@@ -19,73 +20,82 @@ export interface ReceiptStatus {
 export interface ReceiptRow {
   label: string;
   value: string;
-  /** A smaller second line under the value, such as a handle. */
+  /** A smaller second line under the value, such as an Anbarr ID. */
   sub?: string;
-  /** Shown with even-width digits, for IDs and amounts. */
-  mono?: boolean;
-  strong?: boolean;
+  /** Only on the copies people keep or send: on the screen it says nothing new. */
+  copyOnly?: boolean;
 }
 
 export interface Receipt {
+  /** The payment's own number, to find it again. */
+  id: string;
+  title: string;
+  what: string;
   amount: string;
   credit: boolean;
-  summary: string;
   date: string;
   status: ReceiptStatus;
-  token?: string;
+  /** A code to type somewhere or to show, and what it is for. */
+  code?: { label: string; value: string };
   rows: ReceiptRow[];
 }
 
-export const RECEIPT_TITLE = 'Anbarr Pay Receipt';
+export const RECEIPT_TITLE = 'Anbarr Pay receipt';
 export const RECEIPT_FOOTER = 'anbarrpay.com';
 
-export function receiptStatus(status: TransactionStatus): ReceiptStatus {
-  switch (status) {
-    case 'in_escrow':
-      return { label: 'Held in Escrow', icon: 'hourglass_top', tone: 'warning' };
-    case 'refunded':
-      return { label: 'Refunded', icon: 'undo', tone: 'muted' };
-    case 'pending':
-      return { label: 'Sending, not arrived yet', icon: 'schedule', tone: 'warning' };
-    case 'failed':
-      return { label: 'Did not go through', icon: 'error', tone: 'danger' };
-    default:
-      return { label: 'Completed', icon: 'check_circle', tone: 'success' };
-  }
-}
+const TONES = {
+  waiting: { icon: 'schedule', tone: 'warning' },
+  bad: { icon: 'error', tone: 'danger' },
+  quiet: { icon: 'undo', tone: 'muted' },
+} as const;
 
-export function buildReceipt(
-  transaction: LedgerTransaction,
-  accountName: string,
-  accountHandle: string,
-): Receipt {
-  const credit = transaction.direction === 'credit';
-  const rows: ReceiptRow[] = [
-    { label: 'Transaction ID', value: transaction.id, mono: true, strong: true },
-    { label: 'Account', value: accountName, sub: accountHandle },
-    {
-      label: 'Counterparty',
-      value: transaction.counterpartyName,
-      sub: transaction.counterpartyHandle || undefined,
-    },
-    { label: 'Payment Channel', value: channelLabel(transaction.channel) },
-  ];
-  if (transaction.orderId) {
-    rows.push({ label: 'Order Reference', value: transaction.orderId, mono: true });
+/** What a code on a receipt is for. */
+const CODE_FOR: Partial<Record<LedgerTransaction['type'], string>> = {
+  bill_payment: 'Type this into your meter',
+  agent_cash_in: 'The agent and the customer both see this code',
+  agent_cash_out: 'The agent and the customer both see this code',
+};
+
+/** A receipt is read again months later, so it has the whole date and never "Today". */
+const wholeDate = (iso: string) => {
+  const date = new Date(iso);
+  const day = date.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+  return `${day}, ${date.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}`;
+};
+
+/**
+ * People send a receipt to whoever they paid, so it says who paid whom, how much and when, and
+ * never how much money is left in the wallet.
+ */
+export function buildReceipt(tx: LedgerTransaction, account: { name: string; handle: string }): Receipt {
+  const credit = tx.direction === 'credit';
+  const { title, what } = describePayment(tx);
+  const state = paymentState(tx);
+  // The server writes "Wallet transfer" when the person who paid wrote nothing.
+  const note = tx.note && ![what, title, 'Wallet transfer'].includes(tx.note) ? tx.note : null;
+  // A meter or phone number is already in `what`.
+  const handle = tx.type === 'bill_payment' || tx.type === 'airtime' ? undefined : tx.counterpartyHandle || undefined;
+
+  const me: ReceiptRow = { label: credit ? 'To' : 'From', value: account.name, sub: account.handle, copyOnly: true };
+  const them: ReceiptRow = { label: credit ? 'From' : 'To', value: tx.counterpartyName, sub: handle, copyOnly: !handle };
+  const rows = credit ? [them, me] : [me, them];
+  if (note) rows.push({ label: 'For', value: note });
+  if (tx.fee > 0) {
+    rows.push(
+      { label: 'Fee', value: formatSLE(tx.fee) },
+      { label: credit ? 'You got' : 'You paid', value: formatSLE(credit ? tx.amount - tx.fee : tx.amount + tx.fee) },
+    );
   }
-  rows.push(
-    { label: 'Fee', value: formatSLE(transaction.fee), mono: true },
-    { label: 'Balance After', value: formatSLE(transaction.balanceAfter), mono: true, strong: true },
-    { label: 'Reference Note', value: transaction.note || 'None' },
-  );
 
   return {
-    amount: `${credit ? '+' : '-'}${formatSLE(transaction.amount)}`,
+    id: tx.id,
+    title,
+    what,
+    amount: `${credit ? '+' : '−'}${formatSLE(tx.amount)}`,
     credit,
-    summary: `${txTypeLabel(transaction.type)} · ${transaction.counterpartyName}`,
-    date: formatShortDate(transaction.createdAt),
-    status: receiptStatus(transaction.status),
-    token: transaction.receiptToken || undefined,
+    date: wholeDate(tx.createdAt),
+    status: state ? { label: state.text, ...TONES[state.tone] } : { label: 'Done', icon: 'check_circle', tone: 'success' },
+    code: tx.receiptToken ? { label: CODE_FOR[tx.type] ?? 'Code', value: tx.receiptToken } : undefined,
     rows,
   };
 }
@@ -160,8 +170,9 @@ export async function drawReceiptImage(receipt: Receipt): Promise<Blob | null> {
   const inner = 64; // card padding
   const rowHeight = 92;
   const subExtra = 34;
-  const tokenHeight = receipt.token ? 150 : 0;
-  const rowsHeight = receipt.rows.reduce((sum, row) => sum + rowHeight + (row.sub ? subExtra : 0), 0);
+  const tokenHeight = receipt.code ? 150 : 0;
+  const rows = [...receipt.rows, { label: 'Payment number', value: receipt.id } as ReceiptRow];
+  const rowsHeight = rows.reduce((sum, row) => sum + rowHeight + (row.sub ? subExtra : 0), 0);
   const headerHeight = 132;
   const amountHeight = 190;
   const footerHeight = 110;
@@ -221,24 +232,24 @@ export async function drawReceiptImage(receipt: Receipt): Promise<Blob | null> {
   ctx.fillText(fit(ctx, receipt.amount, right - left), left, y + 96);
   ctx.fillStyle = INK_MUTED;
   ctx.font = `400 28px ${TEXT_FONT}`;
-  ctx.fillText(fit(ctx, receipt.summary, right - left), left, y + 146);
+  ctx.fillText(fit(ctx, `${receipt.title} · ${receipt.what}`, right - left), left, y + 146);
   y += amountHeight;
 
-  if (receipt.token) {
+  if (receipt.code) {
     roundedRect(ctx, left, y, right - left, 118, 20);
     ctx.fillStyle = PRIMARY_SOFT;
     ctx.fill();
     ctx.fillStyle = PRIMARY;
     ctx.font = `700 22px ${TEXT_FONT}`;
-    ctx.fillText('Utility / Recharge Token', left + 28, y + 44);
+    ctx.fillText(fit(ctx, receipt.code.label, right - left - 56), left + 28, y + 44);
     ctx.fillStyle = INK;
     ctx.font = `700 34px ${DISPLAY_FONT}`;
-    ctx.fillText(fit(ctx, receipt.token, right - left - 56), left + 28, y + 92);
+    ctx.fillText(fit(ctx, receipt.code.value, right - left - 56), left + 28, y + 92);
     y += tokenHeight;
   }
 
   // Detail rows, with a line between each, as on the screen.
-  receipt.rows.forEach((row, index) => {
+  rows.forEach((row, index) => {
     const h = rowHeight + (row.sub ? subExtra : 0);
     if (index > 0) {
       ctx.fillStyle = BORDER;
@@ -253,7 +264,7 @@ export async function drawReceiptImage(receipt: Receipt): Promise<Blob | null> {
 
     ctx.textAlign = 'right';
     ctx.fillStyle = INK;
-    ctx.font = `${row.strong ? 700 : 500} 26px ${row.mono ? DISPLAY_FONT : TEXT_FONT}`;
+    ctx.font = `700 26px ${TEXT_FONT}`;
     ctx.fillText(fit(ctx, row.value, right - left - labelWidth), right, mid);
     if (row.sub) {
       ctx.fillStyle = INK_SUBTLE;
@@ -276,10 +287,11 @@ export function receiptText(receipt: Receipt): string {
   const lines = [
     RECEIPT_TITLE.toUpperCase(),
     `${receipt.amount}  ${receipt.status.label}`,
-    receipt.summary,
+    `${receipt.title}: ${receipt.what}`,
     receipt.date,
-    receipt.token ? `Utility / Recharge Token: ${receipt.token}` : '',
+    receipt.code ? `${receipt.code.label}: ${receipt.code.value}` : '',
     ...receipt.rows.map((row) => `${row.label}: ${row.value}${row.sub ? ` (${row.sub})` : ''}`),
+    `Payment number: ${receipt.id}`,
     RECEIPT_FOOTER,
   ];
   return lines.filter(Boolean).join('\n');

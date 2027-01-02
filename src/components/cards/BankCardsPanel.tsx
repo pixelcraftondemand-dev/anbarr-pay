@@ -1,83 +1,91 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { api } from '../../lib/api';
-import { CARD_HOLD_DAYS, cardTitle } from '../../lib/bankCards';
-import type { BankCard, BankCardsInfo, WorkspaceSnapshot } from '../../types';
-import { AddMoneyFlow } from '../modals/AddMoneyFlow';
-import { ErrorNote, mainButton, messageOf, quietButton } from '../moneyUi';
+import { cardTitle } from '../../lib/bankCards';
+import type { BankCard, BankCardsInfo, ScreenProps } from '../../types';
+import { messageOf } from '../moneyUi';
+import { List, MainButton, Notice, QuietButton, Row, Sheet } from '../ui';
 
-/** Cards → the Visa or Mastercard someone already has, used to add money to spend. */
-export const BankCardsPanel: React.FC<{ snapshot: WorkspaceSnapshot; onSnapshotUpdate: (snapshot: WorkspaceSnapshot, toast?: string) => void }> = ({ snapshot, onSnapshotUpdate }) => {
+const AddMoneyFlow = lazy(() => import('../modals/AddMoneyFlow').then((m) => ({ default: m.AddMoneyFlow })));
+
+/** Cards → the Visa or Mastercard somebody already has, to add money from. */
+export const BankCardsPanel: React.FC<ScreenProps> = ({ snapshot, onSnapshotUpdate }) => {
+  const canPay = snapshot.open.fromCard;
   const [info, setInfo] = useState<BankCardsInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [using, setUsing] = useState<'new-card' | BankCard | null>(null);
-  const [removing, setRemoving] = useState<string | null>(null);
+  const [chosen, setChosen] = useState<BankCard | null>(null);
+  const [adding, setAdding] = useState<'new' | BankCard | null>(null);
+  const [busy, setBusy] = useState(false);
 
-  const load = useCallback(() => api.bankCards().then((i) => { setInfo(i); setError(null); }).catch((err) => setError(messageOf(err))), []);
-  useEffect(() => {
-    void load();
-  }, [load]);
+  const load = useCallback(() => {
+    api.bankCards().then(setInfo, (err) => setError(messageOf(err)));
+  }, []);
+  useEffect(load, [load]);
 
   const remove = async (card: BankCard) => {
+    setBusy(true);
+    setError(null);
     try {
       const { cards } = await api.removeBankCard(card.id);
-      setInfo((i) => i && { ...i, cards });
-      setRemoving(null);
+      setInfo((now) => now && { ...now, cards });
     } catch (err) {
       setError(messageOf(err));
+    } finally {
+      setChosen(null);
+      setBusy(false);
     }
   };
 
+  const cards = info?.cards ?? [];
+  if (!canPay && cards.length === 0) return null;
   return (
-    <section aria-labelledby="bank-cards" className="bg-surface-card border border-border rounded-3xl p-5 space-y-4">
-      <div>
-        <h2 id="bank-cards" className="font-display text-lg font-bold text-ink">Your bank cards</h2>
-        <p className="text-sm text-ink-muted">Add money from a Visa or Mastercard you already have, then spend it anywhere Anbarr Pay is taken. It can be spent, sent or cashed out {CARD_HOLD_DAYS} days after it arrives.</p>
-      </div>
-      {error && <ErrorNote>{error}</ErrorNote>}
-      {info && info.cards.length > 0 && (
-        <ul className="divide-y divide-border border-y border-border">
-          {info.cards.map((c) => (
-            <li key={c.id} className="py-3.5 space-y-3">
-              <div className="flex items-center gap-3">
-                <span className="w-11 h-8 shrink-0 rounded-md bg-primary text-on-primary flex items-center justify-center">
-                  <span className="material-symbols-outlined text-[20px]" aria-hidden="true">credit_card</span>
-                </span>
-                <span className="min-w-0 flex-1 font-semibold text-ink tabular-nums">{cardTitle(c)}</span>
-                <button type="button" aria-label={`Remove ${cardTitle(c)}`} onClick={() => setRemoving(c.id)} className="w-11 h-11 shrink-0 rounded-full flex items-center justify-center text-ink-muted hover:bg-surface-muted cursor-pointer">
-                  <span className="material-symbols-outlined text-[20px]" aria-hidden="true">delete</span>
-                </button>
-              </div>
-              {removing === c.id ? (
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm text-ink mr-auto">Remove this card?</span>
-                  <button type="button" onClick={() => void remove(c)} className="min-h-[44px] px-4 rounded-full bg-danger text-white text-sm font-semibold cursor-pointer">Remove</button>
-                  <button type="button" onClick={() => setRemoving(null)} className={quietButton}>Keep it</button>
-                </div>
-              ) : (
-                info.available && <button type="button" onClick={() => setUsing(c)} className={`${quietButton} w-full`}>Add money from this card</button>
-              )}
-            </li>
-          ))}
-        </ul>
+    <>
+      <List title="Your bank cards">
+        {cards.map((card) => (
+          <Row key={card.id} icon="credit_card" title={cardTitle(card)} onClick={() => setChosen(card)} />
+        ))}
+        {canPay && (
+          <Row
+            icon="add_card"
+            title={cards.length ? 'Use another card' : 'Add money from a bank card'}
+            detail="Visa or Mastercard"
+            onClick={() => setAdding('new')}
+          />
+        )}
+      </List>
+      {error && <Notice tone="bad">{error}</Notice>}
+
+      {chosen && (
+        <Sheet title={cardTitle(chosen)} onClose={() => setChosen(null)}>
+          <div className="space-y-3">
+            {canPay && (
+              <MainButton
+                onClick={() => {
+                  setAdding(chosen);
+                  setChosen(null);
+                }}
+              >
+                Add money from it
+              </MainButton>
+            )}
+            <QuietButton busy={busy && 'One moment…'} onClick={() => void remove(chosen)}>
+              Remove it from here
+            </QuietButton>
+          </div>
+        </Sheet>
       )}
-      {info && (info.available ? (
-        <button type="button" onClick={() => setUsing('new-card')} className={mainButton}>{info.cards.length ? 'Add another card' : 'Add a card'}</button>
-      ) : (
-        <p className="text-sm font-semibold text-ink-muted">Card payments are not switched on for your account yet. Use mobile money for now.</p>
-      ))}
-      {!info && !error && <div className="h-[52px] rounded-full bg-surface-muted animate-pulse" />}
-      {using && (
-        <AddMoneyFlow
-          user={snapshot.user}
-          availableBalance={snapshot.user.balance}
-          initialCard={using}
-          onClose={() => {
-            setUsing(null);
-            void load();
-          }}
-          onUpdated={onSnapshotUpdate}
-        />
+      {adding && (
+        <Suspense fallback={null}>
+          <AddMoneyFlow
+            snapshot={snapshot}
+            card={adding}
+            onClose={() => {
+              setAdding(null);
+              load();
+            }}
+            onUpdated={onSnapshotUpdate}
+          />
+        </Suspense>
       )}
-    </section>
+    </>
   );
 };

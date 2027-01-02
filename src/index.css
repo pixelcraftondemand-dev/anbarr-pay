@@ -1,9 +1,22 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
+/* Small phones, where every line counts if the PIN keys are to fit without scrolling. */
+@custom-variant short (@media (max-height: 640px));
 
 /* "Lumley": sea-teal and coral on white, after the water at Lumley Beach. Lexend for headings
    and money (its digits are even-width with tabular-nums), Atkinson Hyperlegible Next for text,
-   which stays readable on small, dim screens. */
+   which stays readable on small, dim screens. Its 0 has a line through it, which people read as an
+   8 or a letter in an account number, so the digits in text come from Lexend too. */
+@font-face {
+  font-family: "Lexend Digits";
+  font-display: swap;
+  font-weight: 100 900;
+  /* The same height as the letters beside them. */
+  size-adjust: 95%;
+  src: url("@fontsource-variable/lexend/files/lexend-latin-wght-normal.woff2") format("woff2-variations");
+  unicode-range: U+0030-0039;
+}
+
 @theme {
   --color-primary: #0e6e6b;
   --color-primary-hover: #0b5a57;
@@ -38,7 +51,7 @@
   --color-danger-soft: #fdecea;
 
   --font-display: "Lexend Variable", "Lexend", system-ui, sans-serif;
-  --font-sans: "Atkinson Hyperlegible Next Variable", "Atkinson Hyperlegible Next", system-ui, sans-serif;
+  --font-sans: "Lexend Digits", "Atkinson Hyperlegible Next Variable", "Atkinson Hyperlegible Next", system-ui, sans-serif;
   /* Amounts used a code font; they now use Lexend with even-width digits (see .font-mono below). */
   --font-mono: "Lexend Variable", "Lexend", system-ui, sans-serif;
 
@@ -50,6 +63,8 @@
 }
 
 .dark {
+  /* The browser's own parts (the calendar in a date field, scroll bars) turn dark too. */
+  color-scheme: dark;
   --color-primary: #3cc1b8;
   --color-primary-hover: #5bd0c8;
   --color-primary-soft: #123a38;
@@ -112,8 +127,91 @@
   }
 }
 
-.pb-safe {
-  padding-bottom: max(env(safe-area-inset-bottom, 0px), 10px);
+/* The phone keeps two strips for itself: its clock at the top and its own buttons at the bottom.
+   Every page, sheet and bar stays clear of both. A browser says how big they are. The phone app
+   cannot, so src/lib/nativeApp.ts works out --app-top and --app-bottom there. The bottom strip can
+   grow while a browser's bars slide away; pages leave room for its largest size ("max"), so they
+   do not jump as people scroll. */
+:root {
+  --clock: max(env(safe-area-inset-top, 0px), var(--app-top, 0px));
+}
+
+body::before {
+  /* Behind the clock, so its white letters can always be read. */
+  content: "";
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 100;
+  height: var(--clock);
+  background: #0e6e6b;
+}
+
+body::after {
+  /* Behind the phone's own buttons, so a page never shows through them while it is moved. The
+     tabs and the sheets lie over it, in their own colour. */
+  content: "";
+  position: fixed;
+  inset-inline: 0;
+  bottom: calc(max(env(safe-area-inset-bottom, 0px), var(--app-bottom, 0px)) - max(env(safe-area-max-inset-bottom, 36px), var(--app-bottom, 0px)));
+  z-index: 20;
+  height: max(env(safe-area-max-inset-bottom, 36px), var(--app-bottom, 0px));
+  background: var(--color-surface-card);
+}
+
+@utility pt-phone {
+  padding-top: var(--clock);
+}
+
+@utility top-phone {
+  top: var(--clock);
+}
+
+@utility max-h-phone {
+  max-height: calc(100dvh - var(--clock));
+}
+
+/* The room for the phone's buttons is a border, because what moves inside a sheet stops at its
+   border. While somebody types in the phone app, the keyboard lies over the page's lower part (see
+   seeWhatYouType in src/lib/nativeApp.ts), so the page gets longer and can be moved up. */
+@utility pb-phone {
+  border-bottom: max(env(safe-area-max-inset-bottom, env(safe-area-inset-bottom, 0px)), var(--app-bottom, 0px)) solid transparent;
+  padding-bottom: 0;
+  html[data-typing] & {
+    padding-bottom: 45dvh;
+  }
+}
+
+/* A little more than the phone's buttons need, so nobody presses the wrong one. */
+@utility pb-safe {
+  border-bottom: max(env(safe-area-max-inset-bottom, env(safe-area-inset-bottom, 0px)), var(--app-bottom, 0px)) solid transparent;
+  padding-bottom: 10px;
+  html[data-typing] & {
+    padding-bottom: 45dvh;
+  }
+}
+
+/* The end of a page that has the tabs over its bottom. */
+@utility pb-tabs {
+  padding-bottom: calc(max(env(safe-area-max-inset-bottom, env(safe-area-inset-bottom, 0px)), var(--app-bottom, 0px)) + 5.5rem);
+  html[data-typing] & {
+    padding-bottom: 45dvh;
+  }
+}
+
+/* Short messages come in under the clock, like the phone's own: the buttons people press are lower. */
+@utility below-clock {
+  top: calc(var(--clock) + 0.625rem);
+}
+
+/* How much of the screen's height is really free. The PIN keys take their size from it. */
+@utility phone-room {
+  --room: var(--frame-room, calc(100dvh - var(--clock) - max(env(safe-area-inset-bottom, 0px), var(--app-bottom, 0px))));
+}
+
+/* A bar fixed to the bottom: its colour goes down to the edge, and what is on it stays 10px clear. */
+@utility phone-bar {
+  bottom: calc(max(env(safe-area-inset-bottom, 0px), var(--app-bottom, 0px)) - max(env(safe-area-max-inset-bottom, 36px), var(--app-bottom, 0px)));
+  padding-bottom: calc(max(env(safe-area-max-inset-bottom, 36px), var(--app-bottom, 0px)) + 10px);
 }
 
 @keyframes anbarr-pin-shake {
@@ -195,11 +293,19 @@
    icon already takes the size Google's stylesheet gives it, and its name never shows as a word. */
 html:not(.icons-ready) .material-symbols-outlined {
   display: inline-block;
-  font-size: 24px;
   line-height: 1;
   width: 1em;
   height: 1em;
   overflow: hidden;
   white-space: nowrap;
   color: transparent;
+}
+html:not(.icons-ready) .material-symbols-outlined:not([class*='text-[']) {
+  font-size: 24px;
+}
+
+/* Google's stylesheet makes every icon 24px and is stronger than our size classes. This hands the
+   size back to them. */
+.material-symbols-outlined[class*='text-['] {
+  font-size: revert-layer;
 }

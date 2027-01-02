@@ -87,7 +87,7 @@ async function start() {
   };
   const sweep = async () => (await call('POST', '/api/internal/rail-sweep', 'cron-secret-for-tests-123')).body;
   return {
-    memDb, merchant, buyer, shop, newCheckout, authorize, pay, money, sweep,
+    memDb, merchant, buyer, shop, newCheckout, authorize, pay, money, sweep, shopless: call,
     stop: async () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       close();
@@ -122,6 +122,34 @@ test('a wallet payment for a DealGuard order is held in full, refunded from the 
     assert.deepEqual(await app.money(app.merchant.userId), { balance: 200, reserved: 0 });
     view = (await app.shop(`/api/v1/checkout/sessions/${checkout.id}`)).body.session;
     assert.equal(view.escrowStatus, 'released');
+  } finally {
+    await app.stop();
+  }
+});
+
+test('on a phone that knows the buyer, one PIN signs in and pays', async () => {
+  const app = await start();
+  try {
+    const { id } = await app.newCheckout(250, false);
+    const { handle } = (await app.memDb.getUserById(app.buyer.userId))!;
+    const signIn = (body: Record<string, unknown>) => app.shopless('POST', `/api/gateway/sessions/${id}/sign-in`, '', { method: 'pin', ...body });
+
+    const wrong = await signIn({ identifier: `@${handle}`, pin: '111222' });
+    assert.equal(wrong.status, 401, JSON.stringify(wrong.body));
+    assert.equal(wrong.body.token, undefined);
+    assert.equal((await signIn({ identifier: '@nobody_here', pin: PIN })).body.code, 'no_account');
+
+    const opened = await signIn({ identifier: `@${handle}`, pin: PIN });
+    assert.equal(opened.status, 200, JSON.stringify(opened.body));
+    assert.equal(opened.body.snapshot.user.balance, 1000);
+    const paid = await app.shopless('POST', `/api/gateway/sessions/${id}/pay`, opened.body.token, { scaToken: opened.body.scaToken });
+    assert.equal(paid.status, 201, JSON.stringify(paid.body));
+    assert.deepEqual(await app.money(app.buyer.userId), { balance: 750, reserved: 0 });
+
+    // The same agreement cannot pay a second time, or another order.
+    const next = await app.newCheckout(100, false);
+    assert.equal((await app.shopless('POST', `/api/gateway/sessions/${next.id}/pay`, opened.body.token, { scaToken: opened.body.scaToken })).status, 403);
+    assert.equal((await signIn({ identifier: `@${handle}`, pin: PIN })).status, 400, 'a paid order asks for nothing more');
   } finally {
     await app.stop();
   }

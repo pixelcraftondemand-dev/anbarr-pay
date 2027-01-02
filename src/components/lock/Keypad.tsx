@@ -5,6 +5,8 @@ import { KeypadKey } from './KeypadKey';
 
 interface KeypadProps {
   disabled?: boolean;
+  /** Smaller keys, for the sheets that open over a screen. */
+  compact?: boolean;
   canBackspace: boolean;
   biometricAvailable: boolean;
   biometricPrompting?: boolean;
@@ -34,6 +36,7 @@ const DIALER_ROWS: Array<Array<{ digit: string; letters?: string }>> = [
 
 export const Keypad: React.FC<KeypadProps> = ({
   disabled = false,
+  compact = false,
   canBackspace,
   biometricAvailable,
   biometricPrompting = false,
@@ -84,7 +87,12 @@ export const Keypad: React.FC<KeypadProps> = ({
 
   return (
     <div
-      className="grid grid-cols-3 gap-[20px] justify-items-center mx-auto select-none touch-manipulation"
+      // The keys shrink with the height of the phone, so the whole keypad always fits.
+      className={`phone-room grid grid-cols-3 w-fit justify-items-center mx-auto select-none touch-manipulation ${
+        compact
+          ? 'gap-x-7 gap-y-[clamp(8px,calc(var(--room)*0.0165),12px)] [--key:clamp(48px,calc(var(--room)*0.086),62px)]'
+          : 'gap-x-6 gap-y-[clamp(8px,calc(var(--room)*0.022),18px)] [--key:clamp(54px,calc(var(--room)*0.104),72px)]'
+      }`}
       role="group"
       aria-label="PIN keypad"
     >
@@ -116,7 +124,7 @@ export const Keypad: React.FC<KeypadProps> = ({
         onPointerLeave={handleBackspacePointerEnd}
         onPointerCancel={handleBackspacePointerEnd}
         onClick={handleBackspaceClick}
-        className={`w-[72px] h-[72px] rounded-full bg-transparent flex items-center justify-center select-none touch-manipulation transition-transform duration-[80ms] cursor-pointer text-ink disabled:opacity-30 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary motion-reduce:transition-none motion-reduce:active:scale-100 ${
+        className={`w-(--key) h-(--key) rounded-full bg-transparent flex items-center justify-center select-none touch-manipulation transition-transform duration-[80ms] cursor-pointer text-ink disabled:opacity-30 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary motion-reduce:transition-none motion-reduce:active:scale-100 ${
           backspacePressed ? 'scale-95 motion-reduce:scale-100' : 'active:scale-95'
         }`}
       >

@@ -1,4 +1,5 @@
 import { APP_LOCK_CONFIG, BackgroundLockOption } from '../config/appLockConfig';
+import { forgetFingerprint } from './deviceFingerprint';
 
 export interface StoredPinDigest {
   saltB64: string;
@@ -135,25 +136,25 @@ export function validatePinStrength(pin: string, expectedLength = APP_LOCK_CONFI
     return `PIN must be ${expectedLength} numeric digits.`;
   }
   if (/^(\d)\1+$/.test(pin)) {
-    return `Avoid repeated digits like ${pin}.`;
+    return `${pin} is too easy to guess. Choose another PIN.`;
   }
   const digits = pin.split('').map(Number);
   const ascending = digits.every((d, i) => i === 0 || d === (digits[i - 1] + 1) % 10);
   const descending = digits.every((d, i) => i === 0 || (d + 1) % 10 === digits[i - 1]);
   if (ascending || descending) {
-    return `Avoid sequential PINs like ${pin}.`;
+    return `${pin} is too easy to guess. Choose another PIN.`;
   }
   if (
     pin.length === 4 &&
     (/^(\d{2})\1$/.test(pin) || /^(\d)\1(\d)\2$/.test(pin) || pin === '2580' || pin === '0852')
   ) {
-    return 'Avoid predictable repeating or keypad patterns.';
+    return 'That PIN is too easy to guess. Choose another one.';
   }
   if (
     pin.length === 6 &&
     (/^(\d{2})\1\1$/.test(pin) || /^(\d)\1(\d)\2(\d)\3$/.test(pin) || /^(\d{3})\1$/.test(pin))
   ) {
-    return 'Avoid predictable repeating PIN patterns.';
+    return 'That PIN is too easy to guess. Choose another one.';
   }
   return null;
 }
@@ -265,14 +266,32 @@ export function clearRememberedProfile(): void {
   }
 }
 
-/** After an account is deleted, this phone must not offer to unlock it again. */
-export function forgetAccountOnDevice(userId: string): void {
-  clearRememberedProfile();
-  clearLockoutState(userId);
+/** Where the sign-in page keeps who was here last, to fill in their ID. */
+export const LAST_SIGN_IN_KEY = 'anbarr_last_identifier';
+
+/** Somebody else wants to use this phone: they start on the first page, not with another person's ID filled in. */
+export function forgetLastSignIn(): void {
   try {
-    localStorage.removeItem(`${PIN_DIGEST_KEY_PREFIX}${userId}`);
-    localStorage.removeItem('anbarr_last_identifier');
+    localStorage.removeItem(LAST_SIGN_IN_KEY);
   } catch {
     // Storage may be unavailable.
   }
+}
+
+/** The PIN changed on another phone: this one must ask the server again. */
+export function forgetPin(userId: string): void {
+  try {
+    localStorage.removeItem(`${PIN_DIGEST_KEY_PREFIX}${userId}`);
+  } catch {
+    // Storage may be unavailable.
+  }
+}
+
+/** After an account is deleted, this phone must not offer to unlock it again. */
+export function forgetAccountOnDevice(userId: string, handle: string): void {
+  clearRememberedProfile();
+  clearLockoutState(userId);
+  forgetPin(userId);
+  forgetFingerprint(handle);
+  forgetLastSignIn();
 }

@@ -1,20 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { APP_LOCK_CONFIG, PinLength } from '../config/appLockConfig';
-import { api, setAuthToken } from '../lib/api';
-import {
-  authenticateWithBiometrics,
-  checkBiometricAvailability,
-} from '../lib/biometrics';
+import { api, ApiError, NoConnectionError, setAuthToken } from '../lib/api';
+import { savedFingerprint } from '../lib/deviceFingerprint';
 import {
   clearLockoutState,
   hashPinDigest,
   loadLockoutState,
   loadUserPinDigest,
+  PersistedLockoutState,
   saveLockoutState,
   saveUserPinDigest,
   validatePinStrength,
   verifyPinDigest,
 } from '../lib/pinCrypto';
+import { FingerprintError, phoneHasFingerprint, signInWithFingerprint } from '../lib/webauthn';
 import { WorkspaceSnapshot } from '../types';
 
 export type LockFlowMode =
@@ -37,10 +36,17 @@ interface UseAppLockOptions {
   resetToken?: string | null;
   /** Account password, already checked, that authorises replacing a forgotten PIN. */
   accountPassword?: string;
-  onUnlockSuccess: (snapshot?: WorkspaceSnapshot) => void;
+  onUnlockSuccess: (snapshot: WorkspaceSnapshot) => void;
+  /**
+   * The wallet is already loaded and this phone recognised the PIN, so it can open at once. The
+   * caller confirms the PIN with the server behind the screen.
+   */
+  onQuickUnlock: (pin: string) => void;
   onSetupSuccess: (snapshot: WorkspaceSnapshot) => void;
   onRequireFullLogin: () => void;
 }
+
+const NO_FAILURES: PersistedLockoutState = { failedAttempts: 0, totalFailures: 0, lockoutTier: 0, lockoutUntil: null };
 
 function triggerVibration(pattern: number | number[]): void {
   if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
@@ -59,6 +65,32 @@ export function formatLockoutCountdown(secondsRemaining: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+/** Remembers the PIN's check on this phone, so the next unlock does not wait for the internet. */
+export async function rememberPin(userId: string, pin: string): Promise<void> {
+  saveUserPinDigest(userId, await hashPinDigest(pin));
+}
+
+/**
+ * Checks the PIN with the server: with the open session, or by signing in again when the session
+ * has ended (it lasts a week, or until the PIN is changed on another phone).
+ */
+export async function checkPinWithServer(options: {
+  handle: string;
+  pin: string;
+  hasActiveSession: boolean;
+}): Promise<WorkspaceSnapshot> {
+  if (options.hasActiveSession) {
+    try {
+      return (await api.verifyPin(options.pin)).snapshot;
+    } catch (err) {
+      if (!(err instanceof ApiError) || err.code !== 'signed_out') throw err;
+    }
+  }
+  const res = await api.loginWithPin({ identifier: options.handle, pin: options.pin });
+  setAuthToken(res.token);
+  return res.snapshot;
+}
+
 export function useAppLock({
   userId,
   userHandle,
@@ -69,11 +101,12 @@ export function useAppLock({
   resetToken = null,
   accountPassword = '',
   onUnlockSuccess,
+  onQuickUnlock,
   onSetupSuccess,
   onRequireFullLogin,
 }: UseAppLockOptions) {
   const [mode, setMode] = useState<LockFlowMode>(initialMode);
-  const [digits, setDigits] = useState('');
+  const [digits, setDigitsState] = useState('');
   const [firstPinDraft, setFirstPinDraft] = useState('');
   const [verifiedCurrentPin, setVerifiedCurrentPin] = useState('');
 
@@ -84,15 +117,23 @@ export function useAppLock({
   const [shakeTrigger, setShakeTrigger] = useState(0);
   const [busy, setBusy] = useState(false);
 
-  const [biometricAvailable, setBiometricAvailable] = useState(false);
+  const [phoneCanCheckFinger, setPhoneCanCheckFinger] = useState(false);
   const [biometricPrompting, setBiometricPrompting] = useState(false);
-  const [biometricFailures, setBiometricFailures] = useState(0);
   const [accountNotFound, setAccountNotFound] = useState(false);
+  const [blockedByServer, setBlockedByServer] = useState(false);
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
 
+  // What was typed so far, readable at once: a quick second tap can come before the screen redraws.
+  const digitsRef = useRef('');
+  const setDigits = useCallback((next: string) => {
+    digitsRef.current = next;
+    setDigitsState(next);
+  }, []);
   const verifyingRef = useRef(false);
-  const biometricAbortRef = useRef<AbortController | null>(null);
-  const autoPromptedRef = useRef(false);
+  const fingerAbortRef = useRef<AbortController | null>(null);
+  // The screen passes new functions on every redraw; the latest ones are always read from here.
+  const callbacks = useRef({ onUnlockSuccess, onQuickUnlock, onSetupSuccess, onRequireFullLogin });
+  callbacks.current = { onUnlockSuccess, onQuickUnlock, onSetupSuccess, onRequireFullLogin };
 
   const lockoutRemainingSeconds =
     persistedLockout.lockoutUntil && persistedLockout.lockoutUntil > nowMs
@@ -102,7 +143,7 @@ export function useAppLock({
   const checksExistingPin = mode === 'unlock' || mode === 'change-current';
   const isLockedOut = checksExistingPin && lockoutRemainingSeconds > 0;
   const requiresFullLogin =
-    checksExistingPin && persistedLockout.totalFailures >= APP_LOCK_CONFIG.maxTotalFailures;
+    checksExistingPin && (blockedByServer || persistedLockout.totalFailures >= APP_LOCK_CONFIG.maxTotalFailures);
 
   // Sync initialMode when parent switches between unlock and setup-create (e.g., after OTP reset)
   useEffect(() => {
@@ -112,19 +153,18 @@ export function useAppLock({
     setVerifiedCurrentPin('');
     setError(null);
     setVisualStatus('idle');
-  }, [initialMode]);
+  }, [initialMode, setDigits]);
 
   useEffect(() => {
     setPersistedLockout(loadLockoutState(userId));
-    autoPromptedRef.current = false;
-    setBiometricFailures(0);
     setAccountNotFound(false);
+    setBlockedByServer(false);
   }, [userId]);
 
   useEffect(() => {
     let active = true;
-    checkBiometricAvailability().then((supported) => {
-      if (active) setBiometricAvailable(supported);
+    void phoneHasFingerprint().then((supported) => {
+      if (active) setPhoneCanCheckFinger(supported);
     });
     return () => {
       active = false;
@@ -147,321 +187,231 @@ export function useAppLock({
     return () => window.clearInterval(id);
   }, [persistedLockout, userId]);
 
-  const cancelBiometrics = useCallback(() => {
-    if (biometricAbortRef.current) {
-      biometricAbortRef.current.abort();
-      biometricAbortRef.current = null;
-    }
-    setBiometricPrompting(false);
-  }, []);
+  const clearFailures = useCallback(() => {
+    clearLockoutState(userId);
+    setPersistedLockout(NO_FAILURES);
+  }, [userId]);
 
-  const triggerBiometrics = useCallback(async () => {
-    if (
-      mode !== 'unlock' ||
-      !biometricsEnabled ||
-      !biometricAvailable ||
-      isLockedOut ||
-      requiresFullLogin ||
-      busy ||
-      verifyingRef.current
-    ) {
-      return;
-    }
-
-    cancelBiometrics();
-    const controller = new AbortController();
-    biometricAbortRef.current = controller;
-    setBiometricPrompting(true);
-    setError(null);
-
-    try {
-      const result = await authenticateWithBiometrics({
-        identifier: userHandle,
-        hasServerCredential: true,
-        hasActiveSession,
-        signal: controller.signal,
-      });
-
-      if (controller.signal.aborted) return;
-
-      if (result.status === 'verified') {
-        clearLockoutState(userId);
-        setPersistedLockout({ failedAttempts: 0, totalFailures: 0, lockoutTier: 0, lockoutUntil: null });
-        setVisualStatus('success');
-        setLiveAnnouncement('Unlocked');
-        window.setTimeout(() => {
-          onUnlockSuccess(result.snapshot);
-        }, APP_LOCK_CONFIG.unlockFadeOutMs);
-        return;
-      }
-
-      if (result.status === 'cancelled' || result.status === 'failed') {
-        setBiometricFailures((prev) => prev + 1);
-        setError(result.reason);
-        setLiveAnnouncement(result.reason);
-      }
-    } finally {
-      if (biometricAbortRef.current === controller) {
-        biometricAbortRef.current = null;
-        setBiometricPrompting(false);
-      }
-    }
-  }, [
-    mode,
-    biometricsEnabled,
-    biometricAvailable,
-    isLockedOut,
-    requiresFullLogin,
-    busy,
-    cancelBiometrics,
-    userHandle,
-    hasActiveSession,
-    userId,
-    onUnlockSuccess,
-  ]);
-
-  // Auto-trigger biometrics once on load after 400ms when enabled & under 3 failures
-  useEffect(() => {
-    if (
-      mode !== 'unlock' ||
-      !biometricsEnabled ||
-      !biometricAvailable ||
-      isLockedOut ||
-      requiresFullLogin ||
-      autoPromptedRef.current ||
-      biometricFailures >= APP_LOCK_CONFIG.maxBiometricAutoFailures
-    ) {
-      return;
-    }
-
-    autoPromptedRef.current = true;
-    const timer = window.setTimeout(() => {
-      void triggerBiometrics();
-    }, APP_LOCK_CONFIG.biometricAutoPromptDelayMs);
-
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, [
-    mode,
-    biometricsEnabled,
-    biometricAvailable,
-    isLockedOut,
-    requiresFullLogin,
-    biometricFailures,
-    triggerBiometrics,
-  ]);
-
-  useEffect(() => () => cancelBiometrics(), [cancelBiometrics]);
-
-  const recordFailure = useCallback(
-    (serverMessage?: string) => {
-      const nextInTier = persistedLockout.failedAttempts + 1;
-      const nextTotal = persistedLockout.totalFailures + 1;
-      let nextTier = persistedLockout.lockoutTier;
-      let lockoutUntil: number | null = null;
-      let nextInTierReset = nextInTier;
-
-      if (nextTotal >= APP_LOCK_CONFIG.maxTotalFailures) {
-        const nextState: PersistedLockoutStateShape = {
-          failedAttempts: 0,
-          totalFailures: nextTotal,
-          lockoutTier: nextTier,
-          lockoutUntil: null,
-        };
-        setPersistedLockout(nextState);
-        saveLockoutState(userId, nextState);
-        const msg = 'Too many failed attempts. Sign in with email and password.';
-        setError(msg);
-        setLiveAnnouncement(msg);
-        setVisualStatus('error');
-        setShakeTrigger((c) => c + 1);
-        triggerVibration(APP_LOCK_CONFIG.hapticErrorPattern);
-        window.setTimeout(() => {
-          setDigits('');
-          setVisualStatus('idle');
-          onRequireFullLogin();
-        }, APP_LOCK_CONFIG.wrongPinShakeMs);
-        return;
-      }
-
-      if (nextInTier >= APP_LOCK_CONFIG.attemptsPerLockout) {
-        const tierIndex = Math.min(nextTier, APP_LOCK_CONFIG.lockoutDurationsSeconds.length - 1);
-        const lockSecs = APP_LOCK_CONFIG.lockoutDurationsSeconds[tierIndex];
-        lockoutUntil = Date.now() + lockSecs * 1000;
-        nextTier += 1;
-        nextInTierReset = 0;
-        setNowMs(Date.now());
-      }
-
-      const nextState = {
-        failedAttempts: nextInTierReset,
-        totalFailures: nextTotal,
-        lockoutTier: nextTier,
-        lockoutUntil,
-      };
-      setPersistedLockout(nextState);
-      saveLockoutState(userId, nextState);
-
-      const remainingInTier = APP_LOCK_CONFIG.attemptsPerLockout - nextInTier;
-      const errText = lockoutUntil
-        ? `Too many incorrect attempts. Try again in ${formatLockoutCountdown(Math.ceil((lockoutUntil - Date.now()) / 1000))}.`
-        : serverMessage ||
-          `Incorrect PIN. ${remainingInTier} ${remainingInTier === 1 ? 'attempt' : 'attempts'} left.`;
-
-      setError(errText);
-      setLiveAnnouncement(errText);
+  /** Red dots, a shake and a short buzz, then ready to type again. */
+  const showProblem = useCallback(
+    (message: string) => {
+      setError(message);
+      setLiveAnnouncement(message);
       setVisualStatus('error');
       setShakeTrigger((c) => c + 1);
       triggerVibration(APP_LOCK_CONFIG.hapticErrorPattern);
-
       window.setTimeout(() => {
         setDigits('');
         setVisualStatus('idle');
       }, APP_LOCK_CONFIG.wrongPinShakeMs);
     },
-    [persistedLockout, userId, onRequireFullLogin],
+    [setDigits],
   );
 
-  const verifyOrSubmitPin = useCallback(
-    async (completedPin: string) => {
+  // ---------------- fingerprint ----------------
+
+  // Shown when this phone has it on, or may have (it was turned on before phones remembered it).
+  const turnedOnHere = savedFingerprint(userHandle) !== null;
+  const canUseFinger = mode === 'unlock' && phoneCanCheckFinger && (turnedOnHere || biometricsEnabled) && !isLockedOut && !requiresFullLogin;
+
+  const cancelBiometrics = useCallback(() => {
+    fingerAbortRef.current?.abort();
+    fingerAbortRef.current = null;
+    setBiometricPrompting(false);
+  }, []);
+
+  const triggerBiometrics = useCallback(
+    async (pressed = true) => {
+      if (!canUseFinger || verifyingRef.current || fingerAbortRef.current) return;
+      const controller = new AbortController();
+      fingerAbortRef.current = controller;
+      setBiometricPrompting(true);
+      setError(null);
+      try {
+        const res = await signInWithFingerprint(userHandle, controller.signal);
+        if (controller.signal.aborted) return;
+        setAuthToken(res.token);
+        clearFailures();
+        setVisualStatus('success');
+        setLiveAnnouncement('Unlocked');
+        callbacks.current.onUnlockSuccess(res.snapshot);
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        const closed = err instanceof FingerprintError && err.problem === 'cancelled';
+        // Closing the window is a choice, not a mistake. The PIN is right there.
+        if (closed && (!pressed || turnedOnHere)) return;
+        const message = closed
+          ? 'If fingerprint is not turned on for this phone yet, use your PIN, then turn it on in your account.'
+          : err instanceof Error && err.message
+            ? err.message
+            : 'We could not confirm your fingerprint. Use your PIN instead.';
+        setError(message);
+        setLiveAnnouncement(message);
+      } finally {
+        if (fingerAbortRef.current === controller) {
+          fingerAbortRef.current = null;
+          setBiometricPrompting(false);
+        }
+      }
+    },
+    [canUseFinger, clearFailures, turnedOnHere, userHandle],
+  );
+
+  // Ask for the finger once by itself, on a phone where it is turned on, as soon as the person is
+  // really looking at this screen (it can also appear while the app is in the background).
+  const latestTrigger = useRef(triggerBiometrics);
+  latestTrigger.current = triggerBiometrics;
+  const askedByItself = useRef(false);
+  const askByItself = canUseFinger && turnedOnHere;
+  useEffect(() => {
+    if (!askByItself || askedByItself.current) return;
+    let looks = 0;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      looks += 1;
+      // Some phones never report the focus, so after a moment the screen being visible is enough.
+      if (!document.hasFocus() && looks < 5) return;
+      window.clearInterval(timer);
+      if (digitsRef.current) return; // already typing the PIN
+      askedByItself.current = true;
+      void latestTrigger.current(false);
+    }, APP_LOCK_CONFIG.biometricAutoPromptDelayMs);
+    return () => window.clearInterval(timer);
+  }, [askByItself]);
+
+  useEffect(() => () => fingerAbortRef.current?.abort(), []);
+
+  // ---------------- PIN ----------------
+
+  /** Counts a really wrong PIN, and locks this phone for a while after several. */
+  const recordFailure = useCallback(() => {
+    const failedAttempts = persistedLockout.failedAttempts + 1;
+    const totalFailures = persistedLockout.totalFailures + 1;
+    const next: PersistedLockoutState = { ...persistedLockout, failedAttempts, totalFailures };
+    let message: string;
+
+    if (totalFailures >= APP_LOCK_CONFIG.maxTotalFailures) {
+      next.failedAttempts = 0;
+      message = 'Too many wrong PINs. Sign in with your password.';
+      window.setTimeout(() => callbacks.current.onRequireFullLogin(), APP_LOCK_CONFIG.wrongPinShakeMs);
+    } else if (failedAttempts >= APP_LOCK_CONFIG.attemptsPerLockout) {
+      const steps = APP_LOCK_CONFIG.lockoutDurationsSeconds;
+      const seconds = steps[Math.min(persistedLockout.lockoutTier, steps.length - 1)];
+      next.failedAttempts = 0;
+      next.lockoutTier += 1;
+      next.lockoutUntil = Date.now() + seconds * 1000;
+      setNowMs(Date.now());
+      message = `Too many wrong PINs. Try again in ${formatLockoutCountdown(seconds)}.`;
+    } else {
+      const left = APP_LOCK_CONFIG.attemptsPerLockout - failedAttempts;
+      message = `That PIN is wrong. You have ${left} ${left === 1 ? 'try' : 'tries'} left.`;
+    }
+    setPersistedLockout(next);
+    saveLockoutState(userId, next);
+    showProblem(message);
+  }, [persistedLockout, showProblem, userId]);
+
+  const checkExistingPin = useCallback(
+    async (pin: string) => {
+      const saved = loadUserPinDigest(userId);
+      const knownHere = saved && saved.pinLength === pin.length ? verifyPinDigest(pin, saved) : Promise.resolve(false);
+
+      if (mode === 'unlock' && hasActiveSession && (await knownHere)) {
+        clearFailures();
+        setVisualStatus('success');
+        setLiveAnnouncement('Unlocked');
+        callbacks.current.onQuickUnlock(pin);
+        return;
+      }
+
+      let snapshot: WorkspaceSnapshot;
+      try {
+        // Both checks run at once: nobody waits for this phone's own check before asking the server.
+        snapshot = await checkPinWithServer({ handle: userHandle, pin, hasActiveSession });
+      } catch (err) {
+        if (err instanceof ApiError) {
+          if (err.code === 'wrong_pin') recordFailure();
+          else if (err.code === 'no_account') {
+            setAccountNotFound(true);
+            showProblem('We could not find this account. Sign in again or create one.');
+          } else {
+            if (err.code === 'pin_blocked') setBlockedByServer(true);
+            showProblem(err.message);
+          }
+          return;
+        }
+        // No answer is not a wrong PIN, so it is never counted as one.
+        showProblem(
+          err instanceof NoConnectionError
+            ? 'No internet. Your PIN was not checked. Connect and try again.'
+            : 'We could not check your PIN. Please try again.',
+        );
+        return;
+      }
+
+      clearFailures();
+      // Saved after opening, so nobody waits for it.
+      void knownHere.then((known) => (known ? undefined : rememberPin(userId, pin))).catch(() => {});
+      if (mode === 'change-current') {
+        setVerifiedCurrentPin(pin);
+        setDigits('');
+        setMode('change-new');
+        setLiveAnnouncement('Enter your new PIN');
+        return;
+      }
+      setVisualStatus('success');
+      setLiveAnnouncement('Unlocked');
+      callbacks.current.onUnlockSuccess(snapshot);
+    },
+    [mode, userId, userHandle, hasActiveSession, clearFailures, recordFailure, setDigits, showProblem],
+  );
+
+  const submitPin = useCallback(
+    async (pin: string) => {
       if (verifyingRef.current) return;
       verifyingRef.current = true;
       cancelBiometrics();
       setBusy(true);
       setError(null);
-
       try {
+        if (mode === 'unlock' || mode === 'change-current') {
+          await checkExistingPin(pin);
+          return;
+        }
+
         if (mode === 'setup-create' || mode === 'change-new') {
-          const weakError = validatePinStrength(completedPin, pinLength);
-          if (weakError) {
-            setError(weakError);
-            setLiveAnnouncement(weakError);
-            setVisualStatus('error');
-            setShakeTrigger((c) => c + 1);
-            triggerVibration(APP_LOCK_CONFIG.hapticErrorPattern);
-            window.setTimeout(() => {
-              setDigits('');
-              setVisualStatus('idle');
-            }, APP_LOCK_CONFIG.wrongPinShakeMs);
+          const weak = validatePinStrength(pin, pinLength);
+          if (weak) {
+            showProblem(weak);
             return;
           }
-          setFirstPinDraft(completedPin);
+          setFirstPinDraft(pin);
           setDigits('');
           setMode(mode === 'setup-create' ? 'setup-confirm' : 'change-confirm');
           setLiveAnnouncement('Confirm your PIN');
           return;
         }
 
-        if (mode === 'setup-confirm' || mode === 'change-confirm') {
-          if (completedPin !== firstPinDraft) {
-            const mismatch = 'PINs do not match. Try again.';
-            setError(mismatch);
-            setLiveAnnouncement(mismatch);
-            setVisualStatus('error');
-            setShakeTrigger((c) => c + 1);
-            triggerVibration(APP_LOCK_CONFIG.hapticErrorPattern);
-            window.setTimeout(() => {
-              setDigits('');
-              setVisualStatus('idle');
-            }, APP_LOCK_CONFIG.wrongPinShakeMs);
-            return;
-          }
-
+        if (pin !== firstPinDraft) {
+          showProblem('That is not the same PIN. Try again.');
+          return;
+        }
+        try {
           const res = await api.setPin({
-            pin: completedPin,
+            pin,
             currentPin: mode === 'change-confirm' ? verifiedCurrentPin : undefined,
             resetToken: resetToken || undefined,
             password: accountPassword || undefined,
           });
           // A code-based reset ends the old session and answers with a new one.
           if (res.token) setAuthToken(res.token);
-          const digest = await hashPinDigest(completedPin);
-          saveUserPinDigest(userId, digest);
-          clearLockoutState(userId);
-          setPersistedLockout({ failedAttempts: 0, totalFailures: 0, lockoutTier: 0, lockoutUntil: null });
+          await rememberPin(userId, pin);
+          clearFailures();
           setVisualStatus('success');
           setLiveAnnouncement('PIN saved');
-          window.setTimeout(() => {
-            onSetupSuccess(res.snapshot);
-          }, APP_LOCK_CONFIG.unlockFadeOutMs);
-          return;
-        }
-
-        if (mode === 'change-current' || mode === 'unlock') {
-          const localDigest = loadUserPinDigest(userId);
-          let localMatched = false;
-
-          if (localDigest && localDigest.pinLength === completedPin.length) {
-            localMatched = await verifyPinDigest(completedPin, localDigest);
-          }
-
-          // Always verify with server session when available, or authenticate a fresh session via loginWithPin.
-          try {
-            let unlockedSnapshot: WorkspaceSnapshot;
-            if (hasActiveSession) {
-              const res = await api.verifyPin(completedPin);
-              unlockedSnapshot = res.snapshot;
-            } else {
-              const res = await api.loginWithPin({
-                identifier: userHandle,
-                pin: completedPin,
-              });
-              setAuthToken(res.token);
-              unlockedSnapshot = res.snapshot;
-            }
-            if (!localDigest || !localMatched) {
-              const digest = await hashPinDigest(completedPin);
-              saveUserPinDigest(userId, digest);
-            }
-            clearLockoutState(userId);
-            setPersistedLockout({ failedAttempts: 0, totalFailures: 0, lockoutTier: 0, lockoutUntil: null });
-
-            if (mode === 'change-current') {
-              setVerifiedCurrentPin(completedPin);
-              setDigits('');
-              setMode('change-new');
-              setLiveAnnouncement('Enter your new PIN');
-            } else {
-              setVisualStatus('success');
-              setLiveAnnouncement('Unlocked');
-              window.setTimeout(() => {
-                onUnlockSuccess(unlockedSnapshot);
-              }, APP_LOCK_CONFIG.unlockFadeOutMs);
-            }
-          } catch (err) {
-            const rawMsg = err instanceof Error ? err.message : '';
-            if (rawMsg.toLowerCase().includes('account not found')) {
-              const notFoundMsg = 'Account not found. Check your handle or register first.';
-              setAccountNotFound(true);
-              setError(notFoundMsg);
-              setLiveAnnouncement(notFoundMsg);
-              setVisualStatus('error');
-              setShakeTrigger((c) => c + 1);
-              triggerVibration(APP_LOCK_CONFIG.hapticErrorPattern);
-              window.setTimeout(() => {
-                setDigits('');
-                setVisualStatus('idle');
-              }, APP_LOCK_CONFIG.wrongPinShakeMs);
-              return;
-            }
-            // If offline and PBKDF2 local digest verified cleanly, allow unlock in offline PWA mode
-            if (localMatched && typeof navigator !== 'undefined' && !navigator.onLine) {
-              clearLockoutState(userId);
-              setPersistedLockout({ failedAttempts: 0, totalFailures: 0, lockoutTier: 0, lockoutUntil: null });
-              if (mode === 'change-current') {
-                setError('Reconnect to change your PIN.');
-              } else {
-                setVisualStatus('success');
-                setLiveAnnouncement('Unlocked');
-                window.setTimeout(() => {
-                  onUnlockSuccess();
-                }, APP_LOCK_CONFIG.unlockFadeOutMs);
-              }
-              return;
-            }
-            recordFailure();
-          }
+          callbacks.current.onSetupSuccess(res.snapshot);
+        } catch (err) {
+          showProblem(err instanceof Error ? err.message : 'Your PIN was not saved. Please try again.');
         }
       } finally {
         setBusy(false);
@@ -469,57 +419,39 @@ export function useAppLock({
       }
     },
     [
-      mode,
-      pinLength,
-      firstPinDraft,
-      verifiedCurrentPin,
-      resetToken,
-      accountPassword,
-      userId,
-      userHandle,
-      hasActiveSession,
-      cancelBiometrics,
-      onSetupSuccess,
-      onUnlockSuccess,
-      onRequireFullLogin,
-      recordFailure,
+      mode, pinLength, firstPinDraft, verifiedCurrentPin, resetToken, accountPassword, userId,
+      cancelBiometrics, checkExistingPin, clearFailures, setDigits, showProblem,
     ],
   );
 
+  const typingBlocked = isLockedOut || requiresFullLogin || busy || visualStatus !== 'idle';
+
   const appendDigit = useCallback(
     (digit: string) => {
-      if (isLockedOut || requiresFullLogin || busy || visualStatus !== 'idle') return;
-      if (!/^\d$/.test(digit) || digits.length >= pinLength) return;
-
+      if (typingBlocked || verifyingRef.current || !/^\d$/.test(digit) || digitsRef.current.length >= pinLength) return;
       triggerVibration(APP_LOCK_CONFIG.hapticTapMs);
       setError(null);
-      const next = digits + digit;
+      const next = digitsRef.current + digit;
       setDigits(next);
       setLiveAnnouncement(`${next.length} of ${pinLength} digits entered`);
-
-      if (next.length === pinLength) {
-        void verifyOrSubmitPin(next);
-      }
+      if (next.length === pinLength) void submitPin(next);
     },
-    [isLockedOut, requiresFullLogin, busy, visualStatus, digits, pinLength, verifyOrSubmitPin],
+    [typingBlocked, pinLength, setDigits, submitPin],
   );
 
   const backspace = useCallback(() => {
-    if (isLockedOut || requiresFullLogin || busy || visualStatus !== 'idle' || digits.length === 0) {
-      return;
-    }
+    if (typingBlocked || digitsRef.current.length === 0) return;
     triggerVibration(APP_LOCK_CONFIG.hapticTapMs);
-    const next = digits.slice(0, -1);
-    setDigits(next);
-    setLiveAnnouncement(`${next.length} of ${pinLength} digits entered`);
-  }, [isLockedOut, requiresFullLogin, busy, visualStatus, digits, pinLength]);
+    setDigits(digitsRef.current.slice(0, -1));
+    setLiveAnnouncement(`${digitsRef.current.length} of ${pinLength} digits entered`);
+  }, [typingBlocked, pinLength, setDigits]);
 
   const clearDigits = useCallback(() => {
-    if (isLockedOut || requiresFullLogin || busy || digits.length === 0) return;
+    if (typingBlocked || digitsRef.current.length === 0) return;
     triggerVibration(APP_LOCK_CONFIG.hapticTapMs);
     setDigits('');
     setLiveAnnouncement(`0 of ${pinLength} digits entered`);
-  }, [isLockedOut, requiresFullLogin, busy, digits.length, pinLength]);
+  }, [typingBlocked, pinLength, setDigits]);
 
   const restartSetupCreate = useCallback(() => {
     setDigits('');
@@ -527,7 +459,7 @@ export function useAppLock({
     setError(null);
     setVisualStatus('idle');
     setMode(mode === 'change-confirm' ? 'change-new' : 'setup-create');
-  }, [mode]);
+  }, [mode, setDigits]);
 
   return {
     mode,
@@ -540,9 +472,7 @@ export function useAppLock({
     isLockedOut,
     lockoutRemainingSeconds,
     requiresFullLogin,
-    failedAttempts: persistedLockout.failedAttempts,
-    totalFailures: persistedLockout.totalFailures,
-    biometricAvailable: mode === 'unlock' && biometricsEnabled && biometricAvailable,
+    biometricAvailable: canUseFinger,
     biometricPrompting,
     accountNotFound,
     liveAnnouncement,
@@ -553,10 +483,3 @@ export function useAppLock({
     restartSetupCreate,
   };
 }
-
-type PersistedLockoutStateShape = {
-  failedAttempts: number;
-  totalFailures: number;
-  lockoutTier: number;
-  lockoutUntil: number | null;
-};

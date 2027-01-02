@@ -2,6 +2,7 @@ import { lazy, StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
+import { fitPhoneApp } from './lib/nativeApp';
 // Served from this site; vite.config.ts preloads the two the sign-in screen needs first.
 import '@fontsource-variable/lexend/wght.css';
 import '@fontsource-variable/atkinson-hyperlegible-next/wght.css';
@@ -16,7 +17,8 @@ const EmbeddedCheckoutScreen = lazy(() =>
 );
 
 if (embedSessionId) {
-  // Nothing to set up.
+  // The frame can be taller than what is in it for a moment: one colour all the way down.
+  document.body.style.backgroundColor = 'var(--color-surface-card)';
 } else if (import.meta.env.PROD) {
   registerSW({ immediate: true });
 } else if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
@@ -39,6 +41,7 @@ if (embedSessionId) {
     });
 }
 
+fitPhoneApp();
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     {embedSessionId ? (

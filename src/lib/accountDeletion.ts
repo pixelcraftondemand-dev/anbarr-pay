@@ -6,12 +6,13 @@ export const DELETION_REMOVES = [
   'Saved people, meters, cards and payment links',
   'Your shop listings and shop connections',
   'Your fundraiser pages, with their stories and photos',
+  'Your messages to us and the answers',
 ];
 
 export const DELETION_KEEPS = [
   'Your payments: amounts, dates, who paid whom and the phone numbers used',
   'Your name, @name and phone number, so each payment can be matched to a person',
-  'Your ID details, if you sent them',
+  'Your ID details and photos, if you sent them',
 ];
 
 export const KEPT_FOR = `${RECORDS_KEPT_YEARS} years`;

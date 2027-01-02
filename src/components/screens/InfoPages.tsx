@@ -1,5 +1,11 @@
-import React, { useEffect } from 'react';
-import { COMPANY, hasSupportContact } from '../../config/company';
+import React, { useEffect, useState } from 'react';
+import { COMPANY } from '../../config/company';
+import { formatWhen } from '../../lib/activity';
+import { api, getAuthToken } from '../../lib/api';
+import type { HelpMessage } from '../../types';
+import { showPhone } from '../FindPerson';
+import { Field, inputLook, MainButton, Notice, QuietButton, Waiting } from '../ui';
+import { CARD_HOLD_DAYS } from '../../lib/bankCards';
 import { REFUND_HOLD_DAYS } from '../../lib/refundHold';
 import { DELETION_KEEPS, DELETION_REMOVES, KEPT_FOR } from '../../lib/accountDeletion';
 import {
@@ -18,7 +24,7 @@ import {
 const Section: React.FC<{ title: string; children: React.ReactNode }> = ({ title, children }) => (
   <section className="space-y-2.5">
     <h2 className="font-display text-lg font-bold text-ink">{title}</h2>
-    <div className="space-y-2.5 text-[15px] leading-relaxed text-ink-muted">{children}</div>
+    <div className="space-y-2.5 text-base leading-relaxed text-ink-muted">{children}</div>
   </section>
 );
 
@@ -59,7 +65,13 @@ const contactMethods = () =>
 
 const ContactLine: React.FC = () => {
   const ways = contactMethods();
-  if (ways.length === 0) return <>through the Help page in the app</>;
+  if (ways.length === 0) {
+    return (
+      <>
+        on the <a className="font-semibold text-primary hover:underline" href={infoPagePath('help')}>Help page</a>
+      </>
+    );
+  }
   return (
     <>
       {ways.map((w, i) => (
@@ -82,8 +94,8 @@ const QUESTIONS: Array<{ q: string; a: React.ReactNode }> = [
     q: 'How do I add money?',
     a: (
       <>
-        On your wallet, tap <Strong>Add money</Strong>, pick Orange Money or Afrimoney and enter the amount. Approve the
-        request on your phone and the money shows in your wallet as soon as the network confirms it.
+        On Home, press <Strong>Add money</Strong> and type how much. You get a code. Dial it on your Orange Money or
+        Afrimoney phone and approve it with that PIN. The money shows in Anbarr Pay by itself.
       </>
     ),
   },
@@ -91,8 +103,64 @@ const QUESTIONS: Array<{ q: string; a: React.ReactNode }> = [
     q: 'Can I use the bank card I already have?',
     a: (
       <>
-        Yes, a Visa or Mastercard. Open <Strong>Cards</Strong> and tap <Strong>Add a card</Strong>, enter an amount, and type your card on
-        the payment page. The money goes into your wallet, ready to spend, and the card is listed in Cards for next time.
+        Yes, a Visa or Mastercard that is yours. Press <Strong>Add money</Strong>, then <Strong>Bank card</Strong>. Type
+        how much, and type your card on the payment page that opens. You can use the money {CARD_HOLD_DAYS} days after it
+        arrives. Next time your card is already there.
+      </>
+    ),
+  },
+  {
+    q: 'How do I send money to someone?',
+    a: (
+      <>
+        Press <Strong>Send</Strong>. Type their Anbarr ID or account number, or scan their QR code. Check the name, type
+        how much and enter your PIN. It is free.
+      </>
+    ),
+  },
+  {
+    q: 'How do people send money to me?',
+    a: (
+      <>
+        Press <Strong>Receive</Strong>. Let them scan your QR code, or copy your Anbarr ID or account number and send it
+        to them.
+      </>
+    ),
+  },
+  {
+    q: 'How do I take my money out?',
+    a: (
+      <>
+        Press <Strong>Cash out</Strong> to send it to Orange Money, Afrimoney or a bank account. It costs 1%. Where
+        there is an Anbarr Pay agent you can also get cash from them.
+      </>
+    ),
+  },
+  {
+    q: 'How do I take money out of my fundraiser?',
+    a: (
+      <>
+        Press <Strong>Services</Strong>, then <Strong>Fundraisers</Strong>. Under your fundraiser, press{' '}
+        <Strong>Take out</Strong>. To your wallet is free. To Orange Money or Afrimoney costs 1%. Only the person who
+        started it can do this, and it can stay open.
+      </>
+    ),
+  },
+  {
+    q: 'I am buying from someone I do not know. Can I pay safely?',
+    a: (
+      <>
+        Press <Strong>Services</Strong>, then <Strong>Pay safely</Strong>. We hold your money and the seller sees that
+        it is there. They get it when you say the goods came.
+      </>
+    ),
+  },
+  {
+    q: 'How do I save with other people?',
+    a: (
+      <>
+        Press <Strong>Services</Strong>, then <Strong>Osusu</Strong>. Everybody puts in the same amount each time, and
+        each time one person gets all of it. Only join with people you know and trust.
       </>
     ),
   },
@@ -100,37 +168,19 @@ const QUESTIONS: Array<{ q: string; a: React.ReactNode }> = [
     q: 'How do I get a loan for my business?',
     a: (
       <>
-        Open <Strong>Services</Strong>, then <Strong>Microfinance</Strong>, and send a request. A lender reads it and decides. You pay back the
-        same amount you got, in weekly or monthly parts taken from your wallet. There is no interest. Your ID must be approved first.
+        Press <Strong>Services</Strong>, then <Strong>Microfinance</Strong>, and ask. A lender reads it and decides. You
+        pay back the same amount you got, a part each week or month, from your wallet. There is no interest. Show your
+        ID first.
       </>
     ),
   },
   {
-    q: 'How do I cash out to my phone?',
+    q: 'How do I send more in one day?',
     a: (
       <>
-        Tap <Strong>Send Money</Strong>, choose your mobile money network and enter your number. The fee is shown before
-        you confirm. Sending to another Anbarr Pay wallet is free.
-      </>
-    ),
-  },
-  {
-    q: 'How do I withdraw money from my fundraiser?',
-    a: (
-      <>
-        Open <Strong>Services</Strong>, then <Strong>Fundraisers</Strong>, and tap <Strong>Withdraw</Strong> under your fundraiser.
-        Send the money to an Orange Money or Afrimoney number for a 1% fee, or to your wallet for free. Only the person who
-        started the fundraiser can do this, and you do not have to close it first.
-      </>
-    ),
-  },
-  {
-    q: 'How do I raise my limits?',
-    a: (
-      <>
-        Send your ID from <Strong>Identity &amp; Limits</Strong>. We check it by hand, and once it is approved you can
-        send up to SLE 250,000 in one payment and SLE 1,000,000 a day. Until then the limits are SLE 2,500 per payment
-        and SLE 5,000 a day.
+        Press <Strong>Account</Strong>, then <Strong>Show your ID to send more</Strong>. A person checks it. After that
+        you can send up to SLE 250,000 at one time and SLE 1,000,000 in one day. Before that it is SLE 2,500 at one time
+        and SLE 5,000 in one day.
       </>
     ),
   },
@@ -138,8 +188,7 @@ const QUESTIONS: Array<{ q: string; a: React.ReactNode }> = [
     q: 'I forgot my PIN.',
     a: (
       <>
-        On the PIN screen, tap <Strong>Forgot PIN</Strong> and follow the steps to prove it is you. If you are stuck,
-        contact us below.
+        Where the app asks for your PIN, press <Strong>Forgot PIN?</Strong> You need your password to make a new one.
       </>
     ),
   },
@@ -147,17 +196,17 @@ const QUESTIONS: Array<{ q: string; a: React.ReactNode }> = [
     q: 'I sent money to the wrong person.',
     a: (
       <>
-        Contact us straight away with the receipt. We will ask the person who received it to send it back, but a
-        payment that has been spent cannot always be recovered, so check the name before you confirm.
+        Write to us at the top of this page at once, with the payment number from your receipt. We will ask them to send
+        it back. If they already spent it, it may not come back, so always check the name first.
       </>
     ),
   },
   {
-    q: 'My phone was lost or stolen.',
+    q: 'My phone is lost or stolen.',
     a: (
       <>
-        Contact us at once so we can pause your account. Nobody can open your wallet without your PIN, and you can
-        sign in again on a new phone.
+        Write to us at the top of this page at once, from any phone, and we will stop your account. Nobody can open it
+        without your PIN. On a new phone, sign in with your phone number and password.
       </>
     ),
   },
@@ -165,27 +214,145 @@ const QUESTIONS: Array<{ q: string; a: React.ReactNode }> = [
     q: 'How do I delete my account?',
     a: (
       <>
-        Open your account from your initials at the top of your wallet, then tap <Strong>Delete account</Strong>. You
-        can read <a className="font-semibold text-primary hover:underline" href={infoPagePath('delete-account')}>what is removed and what we keep</a>{' '}
-        first.
+        Press <Strong>Account</Strong>, then <Strong>Delete my account</Strong> at the bottom. First read{' '}
+        <a className="font-semibold text-primary hover:underline" href={infoPagePath('delete-account')}>what we remove and what we keep</a>.
       </>
     ),
   },
 ];
 
-const HelpPage: React.FC = () => {
+/** Write to a person, and read what they answered. Works without signing in, for a lost phone or a forgotten password. */
+const WriteToUs: React.FC<{ about: string }> = ({ about }) => {
+  const [signedIn, setSignedIn] = useState(() => Boolean(getAuthToken()));
+  /** What this person wrote before; null while it loads. */
+  const [mine, setMine] = useState<HelpMessage[] | null>(null);
+  const [writing, setWriting] = useState(Boolean(about));
+  const [text, setText] = useState(about);
+  const [phone, setPhone] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [sent, setSent] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!signedIn) return;
+    let gone = false;
+    api
+      .helpMessages()
+      .then(({ messages }) => !gone && setMine(messages))
+      // The sign-in ended meanwhile: they can still write, and leave their number.
+      .catch(() => !gone && setSignedIn(false));
+    return () => {
+      gone = true;
+    };
+  }, [signedIn]);
+
+  const digits = phone.replace(/\D/g, '');
+  const send = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setProblem(null);
+    try {
+      const { message } = await api.askForHelp({ text: text.trim(), ...(signedIn ? {} : { phone }) });
+      if (signedIn) setMine((before) => [message, ...(before ?? [])]);
+      setSent(signedIn ? 'We have your message. The answer will show here.' : `We have your message. We will call or text you on ${showPhone(phone)}.`);
+      setText('');
+      setWriting(false);
+    } catch (err) {
+      setProblem(err instanceof Error ? err.message : 'Your message was not sent. Please try again.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (signedIn && !mine) return <Waiting>One moment…</Waiting>;
+  const wrote = signedIn && mine ? mine : [];
+  const form = (
+    <form onSubmit={(e) => void send(e)} className="space-y-4">
+      <Field id="help-text" label="What happened?" hint="Never write your PIN or password, not even to us.">
+        <textarea
+          id="help-text"
+          rows={4}
+          maxLength={1000}
+          autoFocus={writing}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          className={`${inputLook} h-auto resize-none py-3 leading-snug`}
+        />
+      </Field>
+      {!signedIn && (
+        <Field id="help-phone" label="Your phone number" hint="We will call or text you.">
+          <input
+            id="help-phone"
+            type="tel"
+            autoComplete="tel"
+            placeholder="076 123456"
+            value={phone}
+            onChange={(e) => setPhone(e.target.value)}
+            className={inputLook}
+          />
+        </Field>
+      )}
+      {problem && <Notice tone="bad">{problem}</Notice>}
+      <MainButton
+        type="submit"
+        busy={busy && 'Sending…'}
+        missing={text.replace(about, '').trim().length < 5 ? 'Write what happened first.' : !signedIn && digits.length < 8 ? 'Type your whole phone number.' : null}
+      >
+        Send
+      </MainButton>
+    </form>
+  );
+  return (
+    <>
+      {sent && <Notice tone="good">{sent}</Notice>}
+      {!sent && (writing || wrote.length === 0) && form}
+
+      {wrote.length > 0 && (
+        <ul aria-label="Your messages" className={`divide-y divide-border ${writing ? 'border-t border-border pt-4' : ''}`}>
+          {wrote.map((message) => (
+            <li key={message.id} className="space-y-2 py-4 first:pt-0">
+              <p className="text-[15px] text-ink-muted">Your message · {formatWhen(message.createdAt)}</p>
+              <p className="text-base whitespace-pre-line break-words text-ink">{message.text}</p>
+              {message.answer ? (
+                <p className="rounded-2xl bg-primary-soft px-4 py-3 text-base whitespace-pre-line break-words text-ink">
+                  <strong className="block text-[15px]">Anbarr Pay answered</strong>
+                  {message.answer}
+                </p>
+              ) : (
+                <p className="text-[15px] font-semibold text-ink-muted">No answer yet</p>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {!writing && wrote.length > 0 && (
+        <QuietButton
+          onClick={() => {
+            setSent(null);
+            setWriting(true);
+          }}
+        >
+          Write to us again
+        </QuietButton>
+      )}
+    </>
+  );
+};
+
+const HelpPage: React.FC<{ about: string }> = ({ about }) => {
   const ways = contactMethods();
   return (
     <div className="space-y-8">
       <section className="rounded-3xl border border-border bg-surface-card p-5 sm:p-6 space-y-4">
         <div>
-          <h2 className="font-display text-xl font-bold text-ink">Talk to a person</h2>
-          <p className="mt-1 text-[15px] text-ink-muted">
-            {COMPANY.supportHours ? `We answer ${COMPANY.supportHours}.` : 'We reply as quickly as we can.'} Have your
-            @name ready, and never share your PIN with anyone, including us.
+          <h2 className="font-display text-xl font-bold text-ink">Write to us</h2>
+          <p className="mt-1 text-base text-ink-muted">
+            A person reads it and answers you.{COMPANY.supportHours && ` We answer ${COMPANY.supportHours}.`}
           </p>
         </div>
-        {hasSupportContact ? (
+        <WriteToUs about={about} />
+        {ways.length > 0 && (
           <div className="grid gap-2.5 sm:grid-cols-3">
             {ways.map((w) => (
               <a
@@ -197,31 +364,27 @@ const HelpPage: React.FC = () => {
               >
                 <span className="material-symbols-outlined text-[22px] text-primary">{w.icon}</span>
                 <span className="min-w-0">
-                  <span className="block text-sm font-semibold text-ink">{w.label}</span>
-                  <span className="block truncate text-sm text-ink-muted">{w.value}</span>
+                  <span className="block text-base font-semibold text-ink">{w.label}</span>
+                  <span className="block truncate text-[15px] text-ink-muted">{w.value}</span>
                 </span>
               </a>
             ))}
           </div>
-        ) : (
-          <p className="rounded-2xl bg-surface-muted px-4 py-3 text-sm text-ink-muted">
-            Our support line is being set up. It will appear here soon.
-          </p>
         )}
       </section>
 
       <section className="space-y-3">
-        <h2 className="font-display text-xl font-bold text-ink">Quick answers</h2>
+        <h2 className="font-display text-xl font-bold text-ink">Questions people ask</h2>
         <div className="divide-y divide-border rounded-3xl border border-border bg-surface-card">
           {QUESTIONS.map(({ q, a }) => (
             <details key={q} className="group px-5 py-4">
-              <summary className="flex min-h-[28px] cursor-pointer list-none items-center justify-between gap-4 text-[15px] font-semibold text-ink">
+              <summary className="flex min-h-9 cursor-pointer list-none items-center justify-between gap-4 text-[17px] leading-snug font-semibold text-ink">
                 {q}
                 <span className="material-symbols-outlined text-[20px] text-ink-subtle transition-transform group-open:rotate-180">
                   expand_more
                 </span>
               </summary>
-              <p className="mt-2 text-[15px] leading-relaxed text-ink-muted">{a}</p>
+              <p className="mt-2 text-base leading-relaxed text-ink-muted">{a}</p>
             </details>
           ))}
         </div>
@@ -234,7 +397,7 @@ const HelpPage: React.FC = () => {
 
 const TermsPage: React.FC = () => (
   <div className="space-y-7">
-    <p className="text-[15px] leading-relaxed text-ink-muted">
+    <p className="text-base leading-relaxed text-ink-muted">
       These terms are the agreement between you and {COMPANY.legalName} ({COMPANY.address}) for using Anbarr Pay. By
       creating an account you agree to them. Please read them; they are written to be short and clear.
     </p>
@@ -262,19 +425,25 @@ const TermsPage: React.FC = () => (
     <Section title="3. Adding and cashing out money">
       <List
         items={[
-          'You can add money and cash out with Orange Money and Afrimoney. We reach these networks through a payment partner.',
-          'You can also add money with a Visa or Mastercard that is yours. Your bank may refuse a payment or add its own charge.',
-          'Money arrives once the network or your bank confirms it. Sometimes this takes a few minutes.',
-          'Sending to another Anbarr Pay wallet is free. Cashing out to mobile money costs 1% of the amount. Every fee is shown before you confirm.',
+          'You can add money from Orange Money and Afrimoney, and from a bank card or bank account when the app offers it. You can cash out to mobile money or to a bank account. We reach them through a payment partner.',
+          `Only use a bank card that is yours. Your bank may refuse a payment or add its own charge. Money from a bank card can be used ${CARD_HOLD_DAYS} days after it arrives.`,
+          'Money arrives once the network or the bank confirms it. Mobile money sometimes takes a few minutes, a bank can take longer.',
+          'Sending to another Anbarr Pay wallet is free. Cashing out to mobile money or a bank costs 1% of the amount. Every fee is shown before you confirm.',
+          'An agent can take your cash and add it to your wallet, or give you cash from it. Count the cash before you leave, and only pay an agent when they have your cash ready.',
           'Your balance does not earn interest.',
         ]}
       />
     </Section>
 
-    <Section title="4. Paying shops and protected orders">
+    <Section title="4. Paying shops and paying safely">
       <p>
-        When you pay a shop with a protected order, we hold your payment until you confirm you received what you
-        bought, or until the order is refunded. If something goes wrong, contact the shop first, then us.
+        When you pay a shop with a protected order, or a person with <Strong>Pay safely</Strong>, we hold your payment
+        until you say you received what you bought, or until it is paid back to you. If something goes wrong, talk to
+        the seller first, then to us. We listen to both sides and decide who gets the money.
+      </p>
+      <p>
+        Airtime and electricity are bought for you when you pay. If we cannot buy it, you get your money back in your
+        wallet. Check the phone or meter number, because units sent to the wrong one cannot be returned.
       </p>
       <p>
         If you run a shop: for other sales through our checkout, most of the money is yours straight away and 15% is
@@ -324,9 +493,10 @@ const TermsPage: React.FC = () => (
         We may update these terms. We will let you know before an important change applies to you.
       </p>
       <p>
-        You can delete your account at any time: open your account in the app and tap{' '}
-        <Strong>Delete account</Strong>. First move out your balance, let payments in progress finish, settle any
-        protected order, close your fundraisers, and finish any Osusu or loan. Deleting cannot be undone. We keep payment records for{' '}
+        You can delete your account at any time: press <Strong>Account</Strong> in the app, then{' '}
+        <Strong>Delete my account</Strong>. First move out your balance, let payments in progress finish, settle any
+        protected order, close your fundraisers, and finish any Osusu or loan. Deleting cannot be undone. We keep
+        payment records for{' '}
         <Strong>{KEPT_FOR}</Strong> afterwards, and{' '}
         <a className="font-semibold text-primary hover:underline" href={infoPagePath('delete-account')}>this page</a>{' '}
         lists what is removed and what is kept.
@@ -343,7 +513,7 @@ const TermsPage: React.FC = () => (
 
 const PrivacyPage: React.FC = () => (
   <div className="space-y-7">
-    <p className="text-[15px] leading-relaxed text-ink-muted">
+    <p className="text-base leading-relaxed text-ink-muted">
       This explains what {COMPANY.legalName} collects when you use Anbarr Pay, why, and the choices you have. We do not
       sell your information, and the app has no advertising trackers.
     </p>
@@ -352,11 +522,12 @@ const PrivacyPage: React.FC = () => (
       <List
         items={[
           <><Strong>Your account:</Strong> name, @name, email and phone number.</>,
-          <><Strong>Your ID, if you send it:</Strong> document type and number, full name, date of birth, nationality and address.</>,
+          <><Strong>Your ID, if you send it:</Strong> document type and number, full name, date of birth, nationality and address. If we ask for photos, also photos of the ID and your face.</>,
           <><Strong>Your payments:</Strong> amounts, dates, who you paid or were paid by, and the phone numbers used to add or cash out money.</>,
-          <><Strong>Your bank card, if you add one:</Strong> whether it is a Visa or Mastercard, and its last four digits.</>,
+          <><Strong>Your bank card, if you use one:</Strong> whether it is a Visa or Mastercard, and its last four digits.</>,
           <><Strong>Your loan requests:</Strong> your business, what the money is for, and the lender’s answer.</>,
           <><Strong>Your device:</Strong> the address it connects from and basic device details, so we can keep accounts safe.</>,
+          <><Strong>Your messages:</Strong> what you write to us on the Help page, and our answers.</>,
           <>If you turn on fingerprint or face sign-in, your fingerprint or face never leaves your phone.</>,
         ]}
       />
@@ -418,7 +589,7 @@ const PrivacyPage: React.FC = () => (
 
 const DeleteAccountPage: React.FC<{ onOpenApp: () => void }> = ({ onOpenApp }) => (
   <div className="space-y-7">
-    <p className="text-[15px] leading-relaxed text-ink-muted">
+    <p className="text-base leading-relaxed text-ink-muted">
       You can delete your Anbarr Pay account yourself, in the Anbarr Pay app or here on the website. It takes a minute
       and cannot be undone.
     </p>
@@ -426,16 +597,18 @@ const DeleteAccountPage: React.FC<{ onOpenApp: () => void }> = ({ onOpenApp }) =
     <Section title="How to delete it">
       <ol className="list-decimal space-y-1.5 pl-5 marker:font-semibold marker:text-ink">
         <li>Open the app, or sign in at anbarrpay.com.</li>
-        <li>Tap your initials at the top of your wallet to open your account.</li>
         <li>
-          Scroll to the bottom and tap <Strong>Delete account</Strong>.
+          Press <Strong>Account</Strong>.
+        </li>
+        <li>
+          Go to the bottom and press <Strong>Delete my account</Strong>.
         </li>
         <li>Read what is removed and kept, then enter your PIN.</li>
       </ol>
       <button
         type="button"
         onClick={onOpenApp}
-        className="mt-2 min-h-12 rounded-2xl bg-primary px-5 text-sm font-semibold text-on-primary hover:bg-primary-hover cursor-pointer"
+        className="mt-2 min-h-12 rounded-full bg-primary px-6 text-base font-semibold text-on-primary hover:bg-primary-hover cursor-pointer"
       >
         Open Anbarr Pay
       </button>
@@ -447,7 +620,7 @@ const DeleteAccountPage: React.FC<{ onOpenApp: () => void }> = ({ onOpenApp }) =
         items={[
           'Your wallet and cards are empty. Cash the money out or send it to someone.',
           'No payment is still in progress.',
-          'Every protected order is confirmed or refunded.',
+          'Every payment we are holding for you is finished or paid back.',
           'Your fundraisers are closed and the money is withdrawn.',
           'You have left or finished every Osusu, and no loan is still being paid back.',
           `If you sell through Anbarr Pay, money held for refunds has reached your wallet. This takes about ${REFUND_HOLD_DAYS} days after a sale.`,
@@ -469,7 +642,7 @@ const DeleteAccountPage: React.FC<{ onOpenApp: () => void }> = ({ onOpenApp }) =
 
     <Section title="If you cannot sign in">
       <p>
-        Use <Strong>Forgot password</Strong> on the sign-in screen first. If that does not work, contact us{' '}
+        Press <Strong>I forgot my password</Strong> on the sign-in screen first. If that does not work, contact us{' '}
         <ContactLine /> with your @name and we will help you.
       </p>
     </Section>
@@ -507,8 +680,17 @@ function applyPageMeta(meta: PageMeta): () => void {
   };
 }
 
-export const InfoPage: React.FC<{ page: InfoPageId; onClose: () => void; onOpen: (page: InfoPageId) => void }> = ({
+interface InfoPageProps {
+  page: InfoPageId;
+  /** Already filled in when somebody asks for help with one payment. */
+  helpAbout?: string;
+  onClose: () => void;
+  onOpen: (page: InfoPageId) => void;
+}
+
+export const InfoPage: React.FC<InfoPageProps> = ({
   page,
+  helpAbout = '',
   onClose,
   onOpen,
 }) => {
@@ -528,13 +710,13 @@ export const InfoPage: React.FC<{ page: InfoPageId; onClose: () => void; onOpen:
   };
 
   return (
-    <div className="min-h-screen bg-surface text-ink antialiased">
-      <header className="sticky top-0 z-30 border-b border-border bg-surface-card/90 backdrop-blur-md">
+    <div className="min-h-screen pt-phone pb-phone bg-surface text-ink antialiased">
+      <header className="sticky top-phone z-30 border-b border-border bg-surface-card/90 backdrop-blur-md">
         <div className="mx-auto flex h-15 max-w-3xl items-center justify-between gap-3 px-4 sm:px-6">
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex min-h-[44px] items-center gap-1.5 text-sm font-semibold text-primary hover:underline cursor-pointer"
+            className="inline-flex min-h-12 items-center gap-1.5 text-base font-semibold text-primary hover:underline cursor-pointer"
           >
             <span className="material-symbols-outlined text-[20px]">arrow_back</span>
             Back to Anbarr Pay
@@ -546,23 +728,22 @@ export const InfoPage: React.FC<{ page: InfoPageId; onClose: () => void; onOpen:
       <main className="mx-auto max-w-3xl px-4 py-8 sm:px-6 sm:py-10 space-y-8" onClick={openLinkedPage}>
         <div className="space-y-1.5">
           <h1 className="font-display text-3xl font-bold text-ink">{TITLES[page]}</h1>
-          {page !== 'help' && <p className="text-sm text-ink-subtle">Last updated {COMPANY.policiesUpdated}</p>}
-          {page === 'help' && <p className="text-[15px] text-ink-muted">Answers to common questions, and how to reach us.</p>}
+          {page !== 'help' && <p className="text-base text-ink-muted">Last updated {COMPANY.policiesUpdated}</p>}
         </div>
 
-        {page === 'help' && <HelpPage />}
+        {page === 'help' && <HelpPage about={helpAbout} />}
         {page === 'terms' && <TermsPage />}
         {page === 'privacy' && <PrivacyPage />}
         {page === 'delete-account' && <DeleteAccountPage onOpenApp={onClose} />}
 
-        <nav aria-label="More information" className="flex flex-wrap gap-x-5 gap-y-2 border-t border-border pt-6 text-sm">
+        <nav aria-label="More information" className="flex flex-wrap gap-x-6 border-t border-border pt-4 text-base">
           {INFO_PAGES
             .filter((id) => id !== page)
             .map((id) => (
               <a
                 key={id}
                 href={infoPagePath(id)}
-                className="font-semibold text-primary hover:underline"
+                className="flex min-h-12 items-center font-semibold text-primary hover:underline"
               >
                 {TITLES[id]}
               </a>

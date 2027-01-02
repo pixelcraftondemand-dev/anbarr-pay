@@ -82,25 +82,25 @@ export function validateIsoPinStrength(pin: string): string | null {
     return 'PIN must be 4 or 6 numeric digits.';
   }
   if (/^(\d)\1+$/.test(pin)) {
-    return `Avoid repeated digits like ${pin}.`;
+    return `${pin} is too easy to guess. Choose another PIN.`;
   }
   const digits = pin.split('').map(Number);
   const ascending = digits.every((d, i) => i === 0 || d === (digits[i - 1] + 1) % 10);
   const descending = digits.every((d, i) => i === 0 || (d + 1) % 10 === digits[i - 1]);
   if (ascending || descending) {
-    return `Avoid sequential PINs like ${pin}.`;
+    return `${pin} is too easy to guess. Choose another PIN.`;
   }
   if (
     pin.length === 4 &&
     (/^(\d{2})\1$/.test(pin) || /^(\d)\1(\d)\2$/.test(pin) || pin === '2580' || pin === '0852')
   ) {
-    return 'Avoid predictable repeating or keypad patterns.';
+    return 'That PIN is too easy to guess. Choose another one.';
   }
   if (
     pin.length === 6 &&
     (/^(\d{2})\1\1$/.test(pin) || /^(\d)\1(\d)\2(\d)\3$/.test(pin) || /^(\d{3})\1$/.test(pin))
   ) {
-    return 'Avoid predictable repeating PIN patterns.';
+    return 'That PIN is too easy to guess. Choose another one.';
   }
   return null;
 }

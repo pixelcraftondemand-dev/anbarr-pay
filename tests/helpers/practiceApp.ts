@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createServerApp, type AppServerOptions } from '../../server';
 import type { AnbarrDatabase, StoredUser } from '../../server/db';
-import { MonimeRail, signMonimeBody } from '../../server/monime';
+import { MonimeRail, signMonimeBody, type MonimeConfig } from '../../server/monime';
 import { MemoryAnbarrDatabase } from './memoryStore';
 import { createMonitorStore } from './monitorStore';
 
@@ -29,6 +29,10 @@ async function standInMonime() {
     sendingAnswer: 200,
     /** How often it was asked to send money, refused or not. */
     sendsAsked: 0,
+    /** When true it pays out as asked, and the answer gets lost on the way back. */
+    loseAnswers: false,
+    /** Everything it was asked: with which key, and from which port the request came. */
+    calls: [] as Array<{ method: string; path: string; key: string; from: number }>,
     banks: [
       { providerId: 'slb001', name: 'Sierra Leone Commercial Bank', country: 'SL', status: { active: true }, featureSet: { payout: { canPayTo: true }, providerKycVerification: true } },
       { providerId: 'slb099', name: 'A bank that only takes money in', country: 'SL', status: { active: true }, featureSet: { payout: { canPayTo: false } } },
@@ -46,6 +50,9 @@ async function standInMonime() {
         res.end(JSON.stringify({ success: status < 300, messages, result }));
       };
       const last = decodeURIComponent(url.pathname.split('/').at(-1)!);
+      state.calls.push({
+        method: req.method!, path: url.pathname, key: String(req.headers.authorization).replace('Bearer ', ''), from: req.socket.remotePort!,
+      });
       if (req.method === 'GET') {
         if (url.pathname === '/v1/banks') return send(200, state.banks);
         if (url.pathname === '/v1/payouts') return send(state.sendingAnswer, [], state.sendingAnswer === 200 ? [] : ['payouts:read is missing']);
@@ -61,8 +68,11 @@ async function standInMonime() {
         state.sendsAsked += 1;
         if (state.refusePayouts) return send(state.refusePayouts === true ? 403 : state.refusePayouts, null, ['Payouts are not allowed']);
         if (asked.destination?.phoneNumber === '+23276000999') return send(422, null, ['That number has no wallet']);
-        const id = `pot-${payouts.size + 1}`;
-        payouts.set(id, { id, status: state.payoutStatus, amount: asked.amount, destination: asked.destination, metadata: asked.metadata });
+        // The same key twice is the same payout, as at Monime.
+        const key = String(req.headers['idempotency-key']);
+        const id = [...payouts.values()].find((p) => p.key === key)?.id ?? `pot-${payouts.size + 1}`;
+        if (!payouts.has(id)) payouts.set(id, { id, key, status: state.payoutStatus, amount: asked.amount, destination: asked.destination, metadata: asked.metadata });
+        if (state.loseAnswers) return req.socket.destroy();
         return send(200, payouts.get(id));
       }
       if (url.pathname === '/v1/checkout-sessions') {
@@ -77,11 +87,11 @@ async function standInMonime() {
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
   const { port } = server.address() as { port: number };
-  const rail = new MonimeRail({
+  const railWith = (more: Partial<MonimeConfig> = {}) => new MonimeRail({
     baseUrl: `http://127.0.0.1:${port}`, apiVersion: 'caph.2025-08-23', accessToken: 'mon_test_practice', spaceId: 'spc-practice',
-    webhookSecret: SECRET, codeDuration: '10m', timeoutMs: 5000, providerIds: { orange: 'm17', africell: 'm18' },
+    webhookSecret: SECRET, codeDuration: '10m', timeoutMs: 5000, providerIds: { orange: 'm17', africell: 'm18' }, ...more,
   });
-  return Object.assign(state, { rail, stop: () => new Promise<void>((r) => server.close(() => r())) });
+  return Object.assign(state, { rail: railWith(), railWith, stop: () => new Promise<void>((r) => server.close(() => r())) });
 }
 
 /**
@@ -93,14 +103,24 @@ async function makeDb(): Promise<AnbarrDatabase> {
   return ((await import(process.env.PRACTICE_DB)) as { makeDb: () => Promise<AnbarrDatabase> }).makeDb();
 }
 
+interface PracticeOptions extends Omit<AppServerOptions, 'db' | 'mobileMoneyRail'> {
+  noRail?: boolean;
+  withConsole?: boolean;
+  /** How this server talks to the stand-in Monime, where that differs from the usual. */
+  monimeSettings?: Partial<MonimeConfig>;
+  /** Another running app to share people, money and the stand-in Monime with, as two live servers do. */
+  beside?: { db: AnbarrDatabase; monime: Awaited<ReturnType<typeof standInMonime>> };
+}
+
 /** A running Anbarr Pay for tests: made-up people, a stand-in mobile-money company, no real money. */
-export async function startPracticeApp(options: Omit<AppServerOptions, 'db' | 'mobileMoneyRail'> & { noRail?: boolean; withConsole?: boolean } = {}) {
+export async function startPracticeApp(options: PracticeOptions = {}) {
   process.env.MONIME_WEBHOOK_SECRET = SECRET;
-  const { noRail, withConsole, ...serverOptions } = options;
-  const monime = await standInMonime();
-  const db = await makeDb();
+  const { noRail, withConsole, monimeSettings, beside, ...serverOptions } = options;
+  const monime = beside?.monime ?? (await standInMonime());
+  const db = beside?.db ?? (await makeDb());
   const { app, close } = await createServerApp({
-    isProd: false, attachVite: false, disableWorker: true, ...serverOptions, db, mobileMoneyRail: noRail ? null : monime.rail,
+    isProd: false, attachVite: false, disableWorker: true, ...serverOptions, db,
+    mobileMoneyRail: noRail ? null : monimeSettings ? monime.railWith(monimeSettings) : monime.rail,
     ...(withConsole ? { monitorStore: createMonitorStore() } : {}),
   });
   const server = http.createServer(app);

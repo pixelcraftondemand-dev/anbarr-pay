@@ -14,7 +14,7 @@ import {
 import { cardTitle } from '../src/lib/bankCards.ts';
 import { REFUND_HOLD_DAYS } from '../src/lib/refundHold.ts';
 import { Refusal } from './features.ts';
-import { localNumber, RailRefusedError, RailUnavailableError, type Bank, type MobileMoneyRail, type Network, type PayoutTo } from './monime.ts';
+import { localNumber, RailNotReachedError, RailRefusedError, RailUnavailableError, type Bank, type MobileMoneyRail, type Network, type PayoutTo } from './monime.ts';
 import { networkFromStart, NETWORK_NAMES } from '../src/lib/networks.ts';
 
 /**
@@ -67,7 +67,7 @@ export interface MobileMoneyDeps {
   checkCard?: (m: StoredRailMovement) => Promise<boolean>;
   /** Told once whenever a withdrawal reaches its final status (merchant payouts ride on these). */
   onWithdrawalSettled?: (m: StoredRailMovement) => Promise<void>;
-  /** The rail said no to sending money out: its own words, for the owner only. */
+  /** A payout did not go out: the real reason, for the owner only. `notAllowed` when none can. */
   onPayoutRefused?: (said: string, notAllowed: boolean) => Promise<void>;
 }
 
@@ -78,6 +78,7 @@ const FAILURE = new Set(['failed', 'expired', 'cancelled', 'canceled', 'declined
 /** Why a paid code whose amount is not the one we asked for waits for a person. */
 const MISMATCH = 'rail_amount_mismatch';
 const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
 
 /** "+23276123456", "076123456", "76123456" → "+23276123456". */
 export function sierraLeonePhone(raw: unknown): string {
@@ -295,31 +296,51 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
 
   const railFor = (user: StoredUser) => (deps.rail && (!deps.mayUse || deps.mayUse(user)) ? deps.rail : null);
 
-  /** What the rail last said about sending money out, and when it last refused to. */
-  let sending = { at: 0, open: true, said: '' };
-  let refusedAt = 0;
-  let asking: Promise<void> | null = null;
+  /**
+   * What the rail last said about sending money out, and when to ask it again. Kept in the database
+   * for every server to share, because the connection money goes out by is paid for by the request.
+   * Each key and address has its own answer, so a new one is asked about at once.
+   */
+  let sending = { open: true, said: '', askAt: 0 };
+  const sendingKept = `payouts.sending.${deps.rail?.sendsBy ?? ''}`;
+  let lookedAt = 0;
+  let looking: Promise<void> | null = null;
 
-  async function askAboutSending(rail: MobileMoneyRail) {
+  async function keepSending(open: boolean, said: string, wait: number) {
+    sending = { open, said, askAt: Date.now() + wait };
+    await db.setSetting(sendingKept, JSON.stringify(sending)).catch((err) => console.error('[mobile-money] answer about sending not kept:', err));
+  }
+
+  async function lookAtSending(rail: MobileMoneyRail, askNow: boolean) {
+    let known = sending;
+    const kept = await db.getSettings().then((all) => JSON.parse(all[sendingKept] ?? 'null') as typeof sending | null).catch(() => null);
+    // A payout that was refused while we looked is the newest answer.
+    if (sending !== known) return;
+    known = sending = kept ?? sending;
+    if (!askNow && Date.now() < sending.askAt) return;
     const answer = await rail.maySend!().catch(() => null);
-    // No clear answer changes nothing. A real refusal counts for more than a yes, for ten minutes.
-    const open = answer ? answer.ok && Date.now() - refusedAt > 10 * MINUTE : sending.open;
-    sending = { at: Date.now(), open, said: open ? '' : answer?.said || sending.said };
+    if (sending !== known) return;
+    // No clear answer changes nothing.
+    if (!answer) await keepSending(sending.open, sending.said, 15 * MINUTE);
+    else await keepSending(answer.ok, answer.said, answer.ok ? 24 * HOUR : 2 * HOUR);
   }
 
   /**
-   * Whether money can go out to phones and banks at all. The rail is asked again after ten minutes,
-   * or after one while it says no, so sending opens by itself once the rail allows it.
+   * Whether money can go out to phones and banks at all. While it can, a refused payout is what tells
+   * us otherwise, so the rail is asked once a day. While it cannot, every two hours, or at once with
+   * `askNow`.
    */
-  async function sendingOut(): Promise<{ open: boolean; said: string }> {
+  async function sendingOut(askNow = false): Promise<{ open: boolean; said: string }> {
     const { rail } = deps;
     if (!rail) return { open: false, said: '' };
-    if (rail.maySend && Date.now() - sending.at > (sending.open ? 10 : 1) * MINUTE) {
-      asking ??= askAboutSending(rail).finally(() => {
-        asking = null;
+    if (rail.maySend && (askNow || Date.now() - lookedAt > MINUTE)) {
+      if (askNow) await looking;
+      looking ??= lookAtSending(rail, askNow).finally(() => {
+        looking = null;
+        lookedAt = Date.now();
       });
       // The home screen waits for this, so a slow answer is left to arrive for the next person.
-      await Promise.race([asking, new Promise<void>((done) => setTimeout(done, 2000).unref())]);
+      await (askNow ? looking : Promise.race([looking, new Promise<void>((done) => setTimeout(done, 2000).unref())]));
     }
     return { open: sending.open, said: sending.said };
   }
@@ -444,8 +465,9 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
 
   /**
    * Asks the rail to pay; on no answer the movement stays processing for the sweep. A withdrawal
-   * refused on its very first try moved nothing, so its money goes straight back. A refusal on a
-   * later try proves nothing about an earlier one that got no answer, so that one stays put.
+   * that was refused or never got through on its very first try moved nothing, so its money goes
+   * straight back. On a later try that proves nothing about an earlier one that got no answer, so
+   * that one stays put.
    */
   async function sendPayout(m: StoredRailMovement, firstTry = false): Promise<void> {
     if (!deps.rail) return;
@@ -465,18 +487,19 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
       }
     } catch (err) {
       if (!(err instanceof RailUnavailableError)) throw err;
-      let notAllowed = false;
-      if (err instanceof RailRefusedError) {
-        notAllowed = err.status === 401 || err.status === 403;
-        if (notAllowed) {
-          refusedAt = Date.now();
-          sending = { at: refusedAt, open: false, said: err.message };
-        }
+      const refused = err instanceof RailRefusedError;
+      const notAllowed = refused && (err.status === 401 || err.status === 403);
+      // Nobody waits at a screen for a refund, so one that never got through is left for the sweep.
+      const notReached = err instanceof RailNotReachedError && m.kind === 'withdrawal';
+      if (notAllowed) await keepSending(false, err.message, 2 * HOUR);
+      if (refused || (firstTry && notReached)) {
         await deps.onPayoutRefused?.(`${err.message} (${m.id})`, notAllowed).catch((e) => console.error('[mobile-money] refusal not kept:', e));
       }
-      if (firstTry && (m.kind === 'withdrawal' || m.kind === 'refund_payout') && err instanceof RailRefusedError) {
-        console.error(`[mobile-money] payout ${m.id} refused on its first try: ${err.message}`);
-        const why = notAllowed ? NOT_OPEN : `${m.network === BANK ? 'The bank' : 'The mobile-money network'} did not accept this payment.`;
+      if (firstTry && (refused || notReached)) {
+        console.error(`[mobile-money] payout ${m.id} did not go out: ${err.message}`);
+        const why = notReached
+          ? 'We could not reach the network just now.'
+          : notAllowed ? NOT_OPEN : `${m.network === BANK ? 'The bank' : 'The mobile-money network'} did not accept this payment.`;
         await applyPayoutOutcome(
           () => db.getRailMovement(m.id, { forUpdate: true }),
           'failed',
@@ -1035,9 +1058,19 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     return m ? sendRefundPayout(m) : null;
   }
 
+  /**
+   * Whether to ask the rail about a payout again. Each wait is as long as all the waiting before it,
+   * so one that stays unfinished costs a few questions a day instead of one every few seconds.
+   */
+  const timeToAsk = (m: StoredRailMovement, shortest: number, longest: number) => {
+    const last = Date.parse(m.updatedAt);
+    const waited = last - Date.parse(m.createdAt);
+    return Date.now() - last >= (waited < MINUTE / 2 ? shortest : Math.min(waited, longest));
+  };
+
   /** Resends payouts the rail never answered, with the same idempotency key. */
   async function sweepUnsentPayouts(olderThanMs = 30_000) {
-    const stuck = await db.listUnsentPayouts(new Date(Date.now() - olderThanMs).toISOString());
+    const stuck = (await db.listUnsentPayouts(new Date(Date.now() - olderThanMs).toISOString())).filter((m) => timeToAsk(m, 0, HOUR));
     for (const m of stuck) {
       await sendPayout(m).catch((err) => console.warn(`[mobile-money] sweep could not resend ${m.id}:`, err));
     }
@@ -1055,18 +1088,22 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     await checkWaitingCollections({ userId, limit: 5, budgetMs: 3_000 });
     for (const m of await db.listWaitingPayouts(10, userId)) await checkWaitingPayouts(m);
     const before = new Date(Date.now() - 5 * 60_000).toISOString();
-    for (const m of await db.listUnsentPayouts(before, 10, userId)) {
+    for (const m of (await db.listUnsentPayouts(before, 10, userId)).filter((m) => timeToAsk(m, 0, HOUR))) {
       await sendPayout(m).catch((err) => console.warn(`[mobile-money] could not resend ${m.id}:`, err));
     }
   }
 
-  /** Asks the rail about payouts still waiting, in case their webhook never arrived. Sends nothing. */
+  /**
+   * Asks the rail about payouts still waiting, in case their webhook never arrived. Sends nothing.
+   * The app asks for this every few seconds while somebody watches, so most of the time it is too soon.
+   */
   async function checkWaitingPayouts(only?: StoredRailMovement): Promise<number> {
     if (!deps.rail?.payoutStatus) return 0;
     let settled = 0;
     for (const m of only ? [only] : await db.listWaitingPayouts()) {
-      if (m.status !== 'processing' || !m.providerRef) continue;
+      if (m.status !== 'processing' || !m.providerRef || !timeToAsk(m, 20_000, 6 * HOUR)) continue;
       try {
+        await db.touchRailMovement(m.id, now());
         const r = await deps.rail.payoutStatus(m.providerRef);
         if (r.status !== 'processing' && (await settlePayout(m.providerRef, r.status, r.failureReason))) settled += 1;
       } catch (err) {

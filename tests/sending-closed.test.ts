@@ -11,6 +11,7 @@ import { startPracticeApp, type Person } from './helpers/practiceApp';
  */
 
 const NOT_OPEN = /Sending to phones and banks is not open yet/;
+const MINUTE = 60_000;
 type App = Awaited<ReturnType<typeof startPracticeApp>>;
 
 async function start(t: TestContext, options: Parameters<typeof startPracticeApp>[0] = {}) {
@@ -68,19 +69,30 @@ test('a fundraiser keeps its money when it cannot reach the phone', async (t) =>
   assert.equal(await app.balance(aminata), 0);
 });
 
-test('sending opens by itself a minute after Monime allows it', async (t) => {
+test('once Monime allows it, sending opens within two hours, or at once when the owner checks', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-  const app = await start(t);
+  const app = await start(t, { withConsole: true });
   app.monime.sendingAnswer = 403;
   const aminata = await app.person('aminata_sesay', { balance: 500 });
+  const owner = await app.person('the_owner', { name: 'Fatu' });
   assert.equal(await isOpen(app, aminata), false);
 
   app.monime.sendingAnswer = 200;
-  t.mock.timers.tick(61_000);
+  t.mock.timers.tick(119 * MINUTE);
+  assert.equal(await isOpen(app, aminata), false);
+  t.mock.timers.tick(2 * MINUTE);
   assert.equal(await isOpen(app, aminata), true);
   const out = await cashOut(app, aminata, 50);
   assert.equal(out.status, 202, JSON.stringify(out.body));
   assert.equal(await app.balance(aminata), 449.5);
+
+  const desk = await app.console(owner);
+  app.monime.sendingAnswer = 403;
+  assert.equal((await desk('POST', '/check-now')).status, 200);
+  assert.equal(await isOpen(app, aminata), false);
+  app.monime.sendingAnswer = 200;
+  await desk('POST', '/check-now');
+  assert.equal(await isOpen(app, aminata), true);
 });
 
 test('a refusal after the PIN gives the money back, closes sending, and tells the owner what Monime said', async (t) => {
@@ -99,11 +111,11 @@ test('a refusal after the PIN gives the money back, closes sending, and tells th
   assert.equal(app.monime.sendsAsked, 1);
 
   const alerts = (await desk('GET', '/alerts')).body.alerts as Array<{ title: string; detail: string; advice: string; severity: string }>;
-  const alert = alerts.find((a) => /send money out/.test(a.title));
+  const alert = alerts.find((a) => /Money cannot go out/.test(a.title));
   assert.ok(alert, JSON.stringify(alerts));
   assert.equal(alert.severity, 'high', 'so it is emailed');
   assert.match(alert.detail, /Payouts are not allowed/, "Monime's own words");
-  assert.match(alert.advice, /Access Tokens/);
+  assert.match(alert.advice, /usefixie\.com.*FIXIE_URL.*Whitelist IP Address.*MONIME_PAYOUT_TOKEN/);
   const seen = JSON.stringify((await app.get('/api/me/security-events', aminata)).body);
   assert.doesNotMatch(seen, /Payouts are not allowed|403/, 'the customer is not shown it');
 });
@@ -125,16 +137,59 @@ test('one number that cannot be paid, or a slow moment at Monime, does not close
   assert.equal((await cashOut(other, sorie, 50)).status, 202);
 });
 
-test('Monime is asked at most once a minute, however many people open the app', async (t) => {
+test('Monime is asked once a day, and every server shares the answer', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const app = await start(t);
-  app.monime.sendingAnswer = 403;
-  let asked = 0;
-  const rail = app.monime.rail;
-  const real = rail.maySend.bind(rail);
-  rail.maySend = () => ((asked += 1), real());
+  const asked = () => app.monime.calls.filter((c) => c.method === 'GET' && c.path === '/v1/payouts').length;
   const aminata = await app.person('aminata_sesay', { balance: 500 });
   await Promise.all(Array.from({ length: 12 }, () => isOpen(app, aminata)));
-  assert.equal(asked, 1);
+  assert.equal(asked(), 1, 'however many people open the app');
+
+  const other = await start(t, { beside: app });
+  assert.equal(await isOpen(other, aminata), true);
+  t.mock.timers.tick(23 * 60 * MINUTE);
+  await isOpen(app, aminata);
+  await isOpen(other, aminata);
+  assert.equal(asked(), 1, 'another server reads it from the database');
+  t.mock.timers.tick(61 * MINUTE);
+  await isOpen(app, aminata);
+  await isOpen(other, aminata);
+  assert.equal(asked(), 2);
+
+  app.monime.refusePayouts = true;
+  assert.equal((await cashOut(app, aminata, 50)).body.movement.status, 'failed');
+  t.mock.timers.tick(61_000);
+  assert.equal(await isOpen(other, aminata), false, 'a refusal on one server closes sending on all');
+  assert.equal(asked(), 2);
+
+  const withNewKey = await start(t, { beside: app, monimeSettings: { payoutToken: 'mon_test_a_new_key' } });
+  assert.equal(await isOpen(withNewKey, aminata), true, 'a new key is tried at once');
+  assert.equal(app.monime.calls.at(-1)!.key, 'mon_test_a_new_key');
+});
+
+test('a cash-out that stays unfinished is asked about less and less often', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const app = await start(t);
+  app.monime.payoutStatus = 'processing';
+  const aminata = await app.person('aminata_sesay', { balance: 500 });
+  const sent = (await cashOut(app, aminata, 50)).body.movement;
+  assert.equal(sent.status, 'processing', JSON.stringify(sent));
+  const asked = () => app.monime.calls.filter((c) => c.path === '/v1/payouts/pot-1').length;
+  const look = async () => (await app.get(`/api/wallet/movements/${sent.id}`, aminata)).body.movement.status;
+
+  // The app asks every four seconds while somebody watches: ten minutes of that is five questions.
+  const seen: number[] = [];
+  for (let seconds = 0; seconds < 600; seconds += 4) {
+    const before = asked();
+    assert.equal(await look(), 'processing');
+    if (asked() > before) seen.push(seconds);
+    t.mock.timers.tick(4000);
+  }
+  assert.deepEqual(seen, [20, 40, 80, 160, 320]);
+
+  app.monime.payouts.get('pot-1')!.status = 'completed';
+  t.mock.timers.tick(60_000);
+  assert.equal(await look(), 'completed');
 });
 
 const railAnswering = (status: number, body: unknown) =>

@@ -256,21 +256,21 @@ export interface GuardOptions {
   perPaymentMax: (tier: string) => number;
   /** Told about each new high or critical alert, once. */
   notify?: (alert: { rule: string; title: string; detail: string; advice: string; severity: Severity }) => Promise<void>;
-  /** Whether Monime lets us send money out, and its own words when it does not. */
-  moneyOut?: () => Promise<{ open: boolean; said: string }>;
+  /** Whether money can go out to phones and banks, and why not. With `askNow`, Monime is asked again first. */
+  moneyOut?: (askNow: boolean) => Promise<{ open: boolean; said: string }>;
   now?: () => number;
 }
 
-/** The owner has to change this at Monime; nothing in the app can. */
+/** The owner has to change this at Monime, Fixie or Vercel; nothing in the app can. */
 const sendingClosed = (said: string): Finding => ({
   unit: 'money',
   rule: 'sending_closed',
   severity: 'high',
   subject: 'payouts',
-  title: 'Monime does not let us send money out',
-  detail: `Cash-outs to phones and banks are closed in the app until this is fixed. Nobody loses money. Monime said: ${said.slice(0, 300)}`,
+  title: 'Money cannot go out to phones and banks',
+  detail: `Cash-outs are closed in the app until this is fixed. Nobody loses money. ${said.slice(0, 300)}`,
   advice:
-    'In Monime, open Access Tokens and press Create token. Under Roles & Permissions choose payouts (read and write) as well as everything the token has now. Put the new token in Vercel as MONIME_ACCESS_TOKEN and redeploy. If Monime offers no payouts to choose, ask its support to turn them on for your Space.',
+    'Monime only sends money out for a key that lists the fixed addresses we send from. On usefixie.com make a free HTTP proxy. It gives one proxy address, which goes into Vercel as FIXIE_URL, and two IP addresses. In Monime, open Access Tokens and create a live token for payouts (read and write) with those two under Whitelist IP Address. Save it in Vercel as MONIME_PAYOUT_TOKEN and leave MONIME_ACCESS_TOKEN as it is. Redeploy, then press Check wallets now under Overview. If the reason above names Fixie, look at your plan there first.',
   quietMs: DAY,
 });
 
@@ -354,8 +354,8 @@ export function createGuard({ db, perPaymentMax, notify, moneyOut, now = Date.no
       `INSERT INTO guard_alerts (id, unit, rule, severity, title, detail, advice, subject, user_id, ip, first_at, last_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
        ON CONFLICT (rule, subject) WHERE status <> 'closed'
-       DO UPDATE SET hits = guard_alerts.hits + 1, last_at = excluded.last_at,
-                     detail = excluded.detail, severity = excluded.severity
+       DO UPDATE SET hits = guard_alerts.hits + 1, last_at = excluded.last_at, title = excluded.title,
+                     detail = excluded.detail, advice = excluded.advice, severity = excluded.severity
        RETURNING hits`,
       [
         guardId('ALT'), f.unit, f.rule, f.severity, f.title, f.detail, f.advice, f.subject,
@@ -650,8 +650,8 @@ export function createGuard({ db, perPaymentMax, notify, moneyOut, now = Date.no
 
   // ---------------- Money Controller ----------------
 
-  async function checkMoneyOut(): Promise<void> {
-    const out = await moneyOut?.().catch(() => null);
+  async function checkMoneyOut(askNow: boolean): Promise<void> {
+    const out = await moneyOut?.(askNow).catch(() => null);
     if (out && !out.open && out.said) await raise(sendingClosed(out.said));
     if (out?.open) {
       await db.query(
@@ -662,8 +662,8 @@ export function createGuard({ db, perPaymentMax, notify, moneyOut, now = Date.no
     }
   }
 
-  async function moneyController(): Promise<void> {
-    await checkMoneyOut();
+  async function moneyController(askNow: boolean): Promise<void> {
+    await checkMoneyOut(askNow);
     const at = now();
     const [negative, mismatch, stuck, failed, phones, stuckIn, unpaidRefunds] = await Promise.all([
       db.query(`SELECT id FROM users WHERE balance_minor < 0 OR reserved_balance_minor < 0 LIMIT 20`),
@@ -828,7 +828,7 @@ export function createGuard({ db, perPaymentMax, notify, moneyOut, now = Date.no
         nextSweepTry = now() + SWEEP_EVERY;
         jobs.push(
           (async () => {
-            if (await claimSweep(SWEEP_EVERY)) await moneyController();
+            if (await claimSweep(SWEEP_EVERY)) await moneyController(false);
           })(),
         );
       }
@@ -855,7 +855,7 @@ export function createGuard({ db, perPaymentMax, notify, moneyOut, now = Date.no
       return rows.length > 0;
     },
 
-    /** Monime refused to send one payment out. Its own words are kept here, where only staff read them. */
+    /** One payment could not be sent out. The real reason is kept here, where only staff read it. */
     async payoutRefused(said: string, notAllowed: boolean): Promise<void> {
       await raise(
         notAllowed
@@ -865,9 +865,9 @@ export function createGuard({ db, perPaymentMax, notify, moneyOut, now = Date.no
               rule: 'payout_refused',
               severity: 'medium',
               subject: 'payouts',
-              title: 'Monime refused a payment',
-              detail: `The money went back to the wallet it came from. Monime said: ${said.slice(0, 300)}`,
-              advice: 'Often the number or account cannot be paid. If it keeps happening, look at the payment in Monime.',
+              title: 'A payment did not go out',
+              detail: `The money went back to the wallet it came from. ${said.slice(0, 300)}`,
+              advice: 'Often the number or account cannot be paid. If it keeps happening, look at the payment in Monime, or at Fixie when the reason names it.',
             },
       );
     },
@@ -875,13 +875,13 @@ export function createGuard({ db, perPaymentMax, notify, moneyOut, now = Date.no
     /** The full money check, for the daily cron and the admin's "Check now". */
     async sweep(): Promise<void> {
       await claimSweep(0);
-      await moneyController();
+      await moneyController(true);
     },
 
     /** The money check for the frequent jobs: only when its 15-minute turn has come. True when it ran. */
     async sweepIfDue(): Promise<boolean> {
       if (!(await claimSweep(SWEEP_EVERY))) return false;
-      await moneyController();
+      await moneyController(false);
       return true;
     },
   };

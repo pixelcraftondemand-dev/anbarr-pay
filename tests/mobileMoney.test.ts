@@ -228,7 +228,10 @@ test('withdraw: debited first, reversed only when the payout fails, resent with 
     // Accepted, but its webhook never comes: asking about it finds the failure and returns the money once.
     app.rail.payoutAnswer = 'processing';
     const silent = (await (await withdraw(20, 'withdraw-key-silent')).json()) as { movement: { id: string; status: string } };
-    const look = async () => ((await (await fetch(`${app.baseUrl}/api/wallet/movements/${silent.movement.id}`, { headers: { Authorization: `Bearer ${user.token}` } })).json()) as { movement: { status: string } }).movement.status;
+    const look = async () => {
+      await app.memDb.touchRailMovement(silent.movement.id, new Date(Date.now() - 30_000).toISOString()); // half a minute since anybody asked
+      return ((await (await fetch(`${app.baseUrl}/api/wallet/movements/${silent.movement.id}`, { headers: { Authorization: `Bearer ${user.token}` } })).json()) as { movement: { status: string } }).movement.status;
+    };
     assert.equal(await look(), 'processing');
     app.rail.laterStatus = 'failed';
     assert.equal(await look(), 'failed');

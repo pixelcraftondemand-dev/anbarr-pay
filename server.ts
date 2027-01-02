@@ -409,7 +409,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         db: monitorStore,
         perPaymentMax: (tier) => KYC_TIER_LIMITS[tier === 'verified' ? 'verified' : 'standard'].perTransactionMax,
         notify: sendSecurityAlert,
-        moneyOut: async () => (mobileMoney.available() ? mobileMoney.sendingOut() : { open: false, said: '' }),
+        moneyOut: async (askNow) => (mobileMoney.available() ? mobileMoney.sendingOut(askNow) : { open: false, said: '' }),
       })
     : null;
   const assertNotHeld = async (userId: string) => {
@@ -3364,7 +3364,9 @@ export async function createServerApp(options: AppServerOptions = {}) {
   }));
   // Operator check of the Monime connection. Never returns the token, Space id or secret.
   app.get('/api/internal/rail-status', requireCronSecret, asyncHandler(async (_req, res) => {
+    const sending = await mobileMoney.sendingOut(true);
     res.json({
+      sending,
       connected: mobileMoney.available(),
       configError: railConfigError,
       webhookSecretSet: Boolean(monimeWebhookSecret),

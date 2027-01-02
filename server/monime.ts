@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { readProxy, sendThrough, TunnelError, type Outgoing } from './fixedAddress.ts';
 
 /**
  * Orange Money and Afrimoney through Monime (docs.monime.io, API release caph.2025-08-23), the
@@ -97,6 +98,9 @@ export interface PayoutResult {
 /** Thrown when the rail did not accept (or could not be asked): nothing moved; safe to retry the same key. */
 export class RailUnavailableError extends Error {}
 
+/** We never got through to the rail, so nothing can have moved. */
+export class RailNotReachedError extends RailUnavailableError {}
+
 /** The rail answered and said no (bad request, no permission…): this request moved nothing. */
 export class RailRefusedError extends RailUnavailableError {
   constructor(message: string, public readonly status = 400) {
@@ -113,8 +117,10 @@ export interface MobileMoneyRail {
   networks(): Network[];
   collect(req: CollectionRequest): Promise<{ providerRef: string; instruction?: string }>;
   payout(req: PayoutRequest): Promise<PayoutResult>;
-  /** Whether we may send money out at all, with the rail's own words when not. Null when it gave no clear answer. */
+  /** Whether we may send money out at all, and why not. Null when there was no clear answer. */
   maySend?(): Promise<{ ok: boolean; said: string } | null>;
+  /** A name for the key and address money goes out by. It tells nothing about either. */
+  readonly sendsBy?: string;
   /** Where a payout stands now, for when its webhook never came. */
   payoutStatus?(providerRef: string): Promise<PayoutResult>;
   /** Where a payment code stands now, for when its webhook never came. */
@@ -145,7 +151,15 @@ export interface MonimeConfig {
   timeoutMs: number;
   providerIds: Record<Network, string>;
   payoutFinancialAccountId?: string;
+  /** The key money goes out with. Monime only lets a key send from the internet addresses written on that key. */
+  payoutToken?: string;
+  /** The proxy that gives us those addresses. */
+  payoutProxy?: URL;
+  /** What is wrong with these two settings. Then no money goes out, and it still comes in. */
+  payoutProblem?: string;
 }
+
+const isTest = (token: string) => token.startsWith('mon_test_');
 
 /** Null when Monime is not configured; throws when it is half-configured. */
 export function monimeConfigFromEnv(env: NodeJS.ProcessEnv = process.env): MonimeConfig | null {
@@ -159,6 +173,13 @@ export function monimeConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Monim
   const baseUrl = (env.MONIME_BASE_URL?.trim() || 'https://api.monime.io').replace(/\/+$/, '');
   const local = /^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(baseUrl);
   if (!baseUrl.startsWith('https://') && !local) throw new Error('MONIME_BASE_URL must be https.');
+  const payoutToken = env.MONIME_PAYOUT_TOKEN?.trim() || undefined;
+  const fixie = env.FIXIE_URL?.trim();
+  const payoutProxy = (fixie && readProxy(fixie)) || undefined;
+  let payoutProblem: string | undefined;
+  if (payoutToken && !payoutToken.startsWith('mon_')) payoutProblem = 'MONIME_PAYOUT_TOKEN must be a Monime token (mon_…).';
+  else if (payoutToken && isTest(payoutToken) !== isTest(accessToken)) payoutProblem = 'MONIME_PAYOUT_TOKEN and MONIME_ACCESS_TOKEN must both be live tokens, or both test tokens.';
+  else if (fixie && !payoutProxy) payoutProblem = 'FIXIE_URL must be the address Fixie gave us.';
   return {
     baseUrl,
     apiVersion: env.MONIME_API_VERSION?.trim() || 'caph.2025-08-23',
@@ -172,6 +193,9 @@ export function monimeConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Monim
       africell: env.MONIME_PROVIDER_AFRICELL?.trim() || 'm18',
     },
     payoutFinancialAccountId: env.MONIME_PAYOUT_ACCOUNT_ID?.trim() || undefined,
+    payoutToken,
+    payoutProxy,
+    payoutProblem,
   };
 }
 
@@ -252,14 +276,26 @@ function payoutResult(providerRef: string, result: Record<string, unknown>): Pay
   return { providerRef, status, failureReason: status === 'failed' ? failureText(result.failureDetail) : undefined };
 }
 
+/** Why there was no answer. Without a connection nothing was sent, which is certain; otherwise we cannot know. */
+function noAnswer(err: unknown): RailUnavailableError {
+  if (err instanceof RailUnavailableError) return err;
+  if (!(err instanceof TunnelError)) return new RailUnavailableError('Monime could not be reached.');
+  return err.status >= 400 && err.status < 500
+    ? new RailRefusedError(`Fixie did not let us through (HTTP ${err.status}).`, 403)
+    : new RailNotReachedError('Monime could not be reached through Fixie.');
+}
+
 export class MonimeRail implements MobileMoneyRail {
   readonly name = 'monime';
   readonly live: boolean;
   readonly codeTtlMs: number;
+  readonly sendsBy: string;
 
   constructor(private readonly config: MonimeConfig, private readonly fetchImpl: typeof fetch = fetch) {
-    this.live = !config.accessToken.startsWith('mon_test_');
+    this.live = !isTest(config.accessToken);
     this.codeTtlMs = durationMs(config.codeDuration);
+    const by = [config.payoutToken ?? config.accessToken, config.payoutProxy?.href, config.payoutProblem].join(' ');
+    this.sendsBy = crypto.createHash('sha256').update(by).digest('hex').slice(0, 12);
   }
 
   networkForProvider(providerId: string): Network | null {
@@ -271,22 +307,31 @@ export class MonimeRail implements MobileMoneyRail {
     return Object.keys(this.config.providerIds) as Network[];
   }
 
-  private readonly headers = () => ({
-    Authorization: `Bearer ${this.config.accessToken}`,
-    'Monime-Space-Id': this.config.spaceId,
-    'Monime-Version': this.config.apiVersion,
-  });
+  /** Money out has a key and an address of its own. Everything else goes straight to Monime with the main key. */
+  private async ask(path: string, more: { method?: string; headers?: Record<string, string>; body?: string } = {}): Promise<Response> {
+    const { accessToken, payoutToken, payoutProxy, payoutProblem } = this.config;
+    const out = path.startsWith('/v1/payouts');
+    if (out && payoutProblem) throw new RailRefusedError(payoutProblem, 403);
+    const send: (url: string, init: Outgoing) => Promise<Response> = out && payoutProxy ? sendThrough(payoutProxy) : this.fetchImpl;
+    return send(this.config.baseUrl + path, {
+      ...more,
+      headers: {
+        Authorization: `Bearer ${(out && payoutToken) || accessToken}`,
+        'Monime-Space-Id': this.config.spaceId,
+        'Monime-Version': this.config.apiVersion,
+        ...more.headers,
+      },
+      signal: AbortSignal.timeout(this.config.timeoutMs),
+    });
+  }
 
   /** Reads something. Moves nothing, so it needs no idempotency key. `said` is why not, when it was not given. */
   private async get(path: string): Promise<{ status: number; result: unknown; said: string }> {
     let res: Response;
     try {
-      res = await this.fetchImpl(this.config.baseUrl + path, {
-        headers: this.headers(),
-        signal: AbortSignal.timeout(this.config.timeoutMs),
-      });
-    } catch {
-      throw new RailUnavailableError('Monime could not be reached.');
+      res = await this.ask(path);
+    } catch (err) {
+      throw noAnswer(err);
     }
     const text = await res.text().catch(() => '');
     let result: unknown;
@@ -301,18 +346,13 @@ export class MonimeRail implements MobileMoneyRail {
   private async post(path: string, body: unknown, idempotencyKey: string): Promise<Record<string, unknown>> {
     let res: Response;
     try {
-      res = await this.fetchImpl(this.config.baseUrl + path, {
+      res = await this.ask(path, {
         method: 'POST',
-        headers: {
-          ...this.headers(),
-          'Idempotency-Key': monimeIdempotencyKey(idempotencyKey),
-          'Content-Type': 'application/json',
-        },
+        headers: { 'Idempotency-Key': monimeIdempotencyKey(idempotencyKey), 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(this.config.timeoutMs),
       });
-    } catch {
-      throw new RailUnavailableError('Monime could not be reached.');
+    } catch (err) {
+      throw noAnswer(err);
     }
     const text = await res.text();
     if (!res.ok) {
@@ -332,7 +372,7 @@ export class MonimeRail implements MobileMoneyRail {
 
   /** Read-only connection check: which providers the ids mean, and whether the token may use the Space. */
   async diagnose() {
-    const get = (path: string) => this.get(path).catch(() => ({ status: 0, result: undefined as unknown, said: 'no answer' }));
+    const get = (path: string) => this.get(path).catch((err: Error) => ({ status: 0, result: undefined as unknown, said: err.message }));
     const [momos, codes, payouts, cards, banks, accounts] = await Promise.all([
       get('/v1/momos?country=SL'),
       get('/v1/payment-codes?limit=1'),
@@ -344,6 +384,7 @@ export class MonimeRail implements MobileMoneyRail {
     const list = Array.isArray(momos.result) ? (momos.result as Record<string, unknown>[]) : [];
     return {
       mode: this.live ? 'live' : 'test',
+      moneyOut: { ownKey: Boolean(this.config.payoutToken), fixedAddress: Boolean(this.config.payoutProxy) },
       configuredProviders: this.config.providerIds,
       providers: list.map((m) => ({ id: m.providerId ?? m.id, name: m.name })),
       // Which banks Monime can take a payment from (canPayFrom) or pay out to.
@@ -378,14 +419,19 @@ export class MonimeRail implements MobileMoneyRail {
   private static readonly SENDING = '/v1/payouts?limit=1';
 
   /**
-   * Monime gives "take money in" and "send money out" to a key separately, and a key without the
-   * second still works for everything else. Listing payouts needs the same permission group, and we
-   * read each payout later to see whether it arrived.
+   * Monime gives "take money in" and "send money out" to a key separately, the second only together
+   * with the addresses it may be used from. Listing payouts needs the same permission as making one,
+   * and we read each payout later to see whether it arrived.
    */
   async maySend(): Promise<{ ok: boolean; said: string } | null> {
-    const { status, said } = await this.get(MonimeRail.SENDING);
-    if (status === 200) return { ok: true, said: '' };
-    return status === 401 || status === 403 ? { ok: false, said: `HTTP ${status}: ${said}` } : null;
+    try {
+      const { status, said } = await this.get(MonimeRail.SENDING);
+      if (status === 200) return { ok: true, said: '' };
+      return status === 401 || status === 403 ? { ok: false, said: `Monime said no (HTTP ${status}): ${said}` } : null;
+    } catch (err) {
+      if (err instanceof RailRefusedError) return { ok: false, said: err.message };
+      throw err;
+    }
   }
 
   async collect(req: CollectionRequest): Promise<{ providerRef: string; instruction?: string }> {

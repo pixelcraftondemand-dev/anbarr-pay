@@ -5113,7 +5113,12 @@ export async function createServerApp(options: AppServerOptions = {}) {
         }
       },
       findByKey: (userId, key) => db.getRailMovementByKey('deposit', userId, key),
-      get: (id) => db.getRailMovement(id),
+      // The page asks every few seconds while the buyer dials, so this also asks the rail: its own
+      // message about the payment may be late or never come.
+      get: async (id) => {
+        const m = await db.getRailMovement(id);
+        return m?.status === 'processing' && (await mobileMoney.checkCollection(m)) ? db.getRailMovement(id) : m;
+      },
       view: (m) => publicMovement(m),
     },
     freeBalance: async (user) => fromMinor(toMinor(user.balance) - toMinor((await cardHoldSummary(db, user))?.amount ?? 0)),

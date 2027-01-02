@@ -25,12 +25,23 @@ test('embedded checkout: add the difference from mobile money, then pay once wit
   mock.method(crypto, 'randomInt', (...args: unknown[]) => (args[0] === 100_000 && args[1] === 1_000_000 ? 123456 : realRandomInt(...args)));
 
   const asked: Record<string, any>[] = [];
+  /** Codes a phone has paid without Monime telling us. It says so only when it is asked. */
+  const paidQuietly = new Map<string, number>();
   const monime = http.createServer((req, res) => {
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', () => {
-      asked.push(JSON.parse(body || '{}'));
       res.setHeader('content-type', 'application/json');
+      if (req.method === 'GET') {
+        const id = String(req.url).split('/').at(-1)!.split('?')[0];
+        const value = paidQuietly.get(id);
+        const paid = value === undefined
+          ? { status: 'pending' }
+          : { status: 'completed', processedPaymentData: { amount: { currency: 'SLE', value }, channelData: { providerId: 'm17', accountId: '+23276400002' } } };
+        res.end(JSON.stringify({ success: true, messages: [], result: { id, ...paid } }));
+        return;
+      }
+      asked.push(JSON.parse(body || '{}'));
       res.end(JSON.stringify({ success: true, messages: [], result: { id: `pmc-embed-${asked.length}`, ussdCode: `*715*${7000 + asked.length}#`, status: 'pending' } }));
     });
   });
@@ -153,6 +164,26 @@ test('embedded checkout: add the difference from mobile money, then pay once wit
     const refused = await call(`/api/embed/sessions/${big}/top-up`, { challengeId: over.challengeId, token: over.token });
     assert.equal(refused.status, 403);
     assert.equal(asked.length, 1, 'no second code was asked for');
+
+    // Monime sends nothing at all this time. The page's own question finds out, and the order goes on.
+    const second = await signUp('embed_second', '076400003', 'buyer');
+    const quiet = await checkoutFor(25);
+    const fourth = await verify(quiet, '076400003');
+    const code = await call(`/api/embed/sessions/${quiet}/top-up`, { challengeId: fourth.challengeId, token: fourth.token });
+    assert.equal(code.body.topUp.status, 'processing');
+    const look = () => call(`/api/embed/sessions/${quiet}/top-up/status`, { challengeId: fourth.challengeId, token: fourth.token, topUpId: code.body.topUp.id });
+    const aMomentAgo = () => memDb.touchRailMovement(code.body.topUp.id, new Date(Date.now() - 10_000).toISOString());
+    await aMomentAgo();
+    assert.equal((await look()).body.topUp.status, 'processing', 'nobody approved it yet');
+    paidQuietly.set('pmc-embed-2', 2500);
+    await aMomentAgo();
+    const seen = await look();
+    assert.equal(seen.body.topUp.status, 'completed', JSON.stringify(seen.body));
+    assert.equal(seen.body.payer.enoughBalance, true);
+    assert.equal((await look()).body.payer.shortBy, 0, 'asking again adds nothing');
+    const paid = await call(`/api/embed/sessions/${quiet}/pay`, { challengeId: fourth.challengeId, token: fourth.token, method: 'pin', pin: PIN });
+    assert.equal(paid.status, 200, JSON.stringify(paid.body));
+    assert.equal((await call('/api/me', undefined, second.token)).body.user.balance, 0, 'credited once, spent once');
 
     // Another checkout's payment cannot read this top-up.
     const other = await checkoutFor(10);

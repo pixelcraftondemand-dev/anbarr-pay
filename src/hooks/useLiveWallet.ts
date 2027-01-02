@@ -8,7 +8,7 @@ const NOBODY_LOOKING = 20_000;
 const NO_INTERNET = 15_000;
 /** Without a touch for this long, the phone is probably lying on a table. */
 const QUIET_AFTER = 60_000;
-/** A top-up code that is still unused after this is asked about at the normal pace. */
+/** Money that did not come by then is asked about at the normal pace. */
 const FAST_FOR = 5 * 60_000;
 
 /** What to tell the person about money that arrived between two looks at the wallet. */
@@ -31,6 +31,8 @@ interface LiveWalletOptions {
   snapshot: WorkspaceSnapshot | null;
   /** False while the wallet is locked or not open yet. */
   active: boolean;
+  /** Their QR code is on the screen, so somebody may be paying them right now. */
+  expecting: boolean;
   onChange: (snapshot: WorkspaceSnapshot, message?: string) => void;
   /** The sign-in has ended (after a week, or a new PIN on another phone). */
   onSignedOut: () => void;
@@ -41,12 +43,12 @@ interface LiveWalletOptions {
  * to be paid or want to pay. It asks one small question every few seconds, and loads the wallet again only
  * when something changed. Nothing is asked while the app is in the background.
  */
-export function useLiveWallet({ snapshot, active, onChange, onSignedOut }: LiveWalletOptions) {
+export function useLiveWallet({ snapshot, active, expecting, onChange, onSignedOut }: LiveWalletOptions) {
   const [approvals, setApprovals] = useState<ShopApproval[]>([]);
   const [links, setLinks] = useState<WalletLinkRequest[]>([]);
   const [topUpsOnTheWay, setTopUpsOnTheWay] = useState(0);
-  const latest = useRef({ snapshot, onChange, onSignedOut });
-  latest.current = { snapshot, onChange, onSignedOut };
+  const latest = useRef({ snapshot, expecting, onChange, onSignedOut });
+  latest.current = { snapshot, expecting, onChange, onSignedOut };
   const userId = snapshot?.user.id;
 
   useEffect(() => {
@@ -85,7 +87,7 @@ export function useLiveWallet({ snapshot, active, onChange, onSignedOut }: LiveW
           // A payment made meanwhile already brought a newer wallet: keep that one.
           if (before === latest.current.snapshot) latest.current.onChange(after, moneyThatArrived(before, after));
         }
-        waitingSince = pulse.waitingTopUps > 0 ? waitingSince || Date.now() : 0;
+        waitingSince = pulse.waitingTopUps > 0 || latest.current.expecting ? waitingSince || Date.now() : 0;
         if (waitingSince && Date.now() - waitingSince < FAST_FOR) wait = MONEY_ON_THE_WAY;
         else if (Date.now() - touchedAt > QUIET_AFTER) wait = NOBODY_LOOKING;
       } catch (err) {

@@ -5,7 +5,7 @@ import type { OsusuGroup, OsusuPerson, ScreenProps, WorkspaceSnapshot } from '..
 import { approval, dayName, messageOf } from '../moneyUi';
 import { PayFlow } from '../PayFlow';
 import { SecurityChallengeModal, type SecurityChallengeContext } from '../SecurityChallengeModal';
-import { ShareLink, WhatsAppLink } from '../ShareLink';
+import { WhatsAppLink } from '../ShareLink';
 import {
   amountFrom,
   AmountInput,
@@ -443,6 +443,7 @@ const OsusuPage: React.FC<ScreenProps & { initial: OsusuGroup }> = ({ initial, s
           target: `osusu:${g.id.toLowerCase()}:${g.round}`,
           amount: g.amount,
           fixed: true,
+          atOnce: true,
           send: async ({ scaToken, key }) => {
             const answer = await api.payOsusu(g.id, { round: g.round, scaToken, idempotencyKey: key });
             setG(answer.group);
@@ -478,6 +479,7 @@ const OsusuPage: React.FC<ScreenProps & { initial: OsusuGroup }> = ({ initial, s
   const whose = g.members.find((m) => m.turn === g.round);
   const waiting = g.members.filter((m) => !m.paid);
   const link = `${window.location.origin}/?osusu=${g.code}`;
+  const full = g.members.length >= g.size;
   const canLeave = g.canCancel || (g.status === 'gathering' && !g.isOrganiser);
 
   return (
@@ -499,13 +501,20 @@ const OsusuPage: React.FC<ScreenProps & { initial: OsusuGroup }> = ({ initial, s
 
         {g.status === 'gathering' && (
           <>
-            <BigCode label={`${g.members.length} of ${g.size} people are in. Send them this code`} code={g.code} what="code" />
-            <ShareLink title={g.name} text={`Join my Osusu "${g.name}" on Anbarr Pay: ${amountEvery(g)}, ${g.size} people. Code ${g.code}.`} url={link} />
-            {g.isOrganiser ? (
-              <MainButton missing={g.members.length < 2 && 'Somebody else has to join first.'} onClick={() => setStep('begin')}>
-                Everybody is in. Start
-              </MainButton>
-            ) : (
+            {g.isOrganiser && full && <MainButton onClick={() => setStep('begin')}>Everybody is in. Start</MainButton>}
+            <BigCode label={full ? 'Everybody is in. Your code' : `${g.members.length} of ${g.size} are in. Code for the others`} code={g.code} what="code" />
+            {!full && (
+              <WhatsAppLink
+                className="w-full"
+                text={`Join my Osusu "${g.name}" on Anbarr Pay: ${amountEvery(g)}, ${g.size} people. Code ${g.code}. ${link}`}
+              >
+                Send it on WhatsApp
+              </WhatsAppLink>
+            )}
+            {g.isOrganiser && !full && g.members.length > 1 && (
+              <QuietButton onClick={() => setStep('begin')}>Start with {g.members.length} people</QuietButton>
+            )}
+            {!g.isOrganiser && (
               <Notice>It starts when {g.members.find((m) => m.isOrganiser)?.name ?? 'the person who made it'} says everybody is in.</Notice>
             )}
           </>

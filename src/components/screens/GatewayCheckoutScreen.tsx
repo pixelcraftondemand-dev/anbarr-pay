@@ -248,7 +248,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
       else {
         setSession(now);
         go('pin');
-        setNote('It did not go through, and nothing was taken. Enter your PIN to try again.');
+        setNote('It did not go through, and nothing was taken.');
       }
     } catch (err) {
       setError(wrong(err));
@@ -380,7 +380,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
         return (
           <div className="space-y-5">
             {person}
-            <p className="text-center text-lg text-ink">
+            <p className="text-center text-lg text-balance text-ink">
               {free < wallet.user.balance ? `You can use ${formatSLE(free)} now.` : `You have ${formatSLE(free)}.`} Add {formatSLE(short)} and you can pay.
             </p>
             {bad}
@@ -391,11 +391,11 @@ export const GatewayCheckoutScreen: React.FC = () => {
       return (
         <div className="space-y-5 short:space-y-2.5">
           {person}
-          {said}
           {bad}
+          {/* In the same line as the question, so the keys stay clear of the phone's own buttons. */}
           <ConfirmPad
             key={buyer.id}
-            label="Enter your PIN to pay. No fee."
+            label={note ? <><span className="font-semibold text-ink">{note}</span> Enter your PIN to pay.</> : 'Enter your PIN to pay. No fee.'}
             context={{
               mode: 'gateway-pay',
               identifier: buyer.handle,
@@ -422,7 +422,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
         <div className="space-y-5 text-center">
           <div>
             <h2 className="font-display text-xl font-bold text-ink">Now open Anbarr Pay on your phone</h2>
-            <p className="mt-2 text-base text-ink-muted">Say yes to {order.merchantName} there with your PIN.</p>
+            <p className="mt-2 text-base text-balance text-ink-muted">Say yes to {order.merchantName} there with your PIN.</p>
           </div>
           <Waiting>This page goes on by itself</Waiting>
           <MainLink href="/" target="_blank" rel="noopener" className="md:hidden">
@@ -498,7 +498,7 @@ export const GatewayCheckoutScreen: React.FC = () => {
             onUpdated={setWallet}
             onAdded={() => {
               setAdding(false);
-              setNote('The money is in your wallet.');
+              setNote('The money is in.');
             }}
           />
         </Suspense>

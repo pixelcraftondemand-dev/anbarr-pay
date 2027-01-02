@@ -79,13 +79,13 @@ const PlateLine: React.FC<{ label: string; shown: string; text: string }> = ({ l
 };
 
 const Action: React.FC<{ icon: string; label: string; main?: boolean; onClick: () => void }> = ({ icon, label, main, onClick }) => (
-  <button type="button" onClick={onClick} className="flex min-h-24 flex-col items-center justify-center gap-2 rounded-2xl hover:bg-surface-muted cursor-pointer">
+  <button type="button" onClick={onClick} className="flex min-h-24 flex-col items-center gap-2 rounded-2xl py-1 hover:bg-surface-muted cursor-pointer">
     <span
       className={`flex h-14 w-14 items-center justify-center rounded-full ${main ? 'bg-coral text-on-coral' : 'bg-primary-soft text-primary'}`}
     >
       <Icon name={icon} className="text-[28px]" />
     </span>
-    <span className="text-[15px] font-semibold text-ink">{label}</span>
+    <span className="text-center text-[15px] leading-tight font-semibold text-ink">{label}</span>
   </button>
 );
 
@@ -169,7 +169,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           )}
           {!hidden && cardHold && (
             <p className="mt-1 text-[15px] text-white/90">
-              You can use {formatSLE(cardHold.amount)} of it, from your bank card, on {longDay(cardHold.until)}.
+              {formatSLE(cardHold.amount)} from your bank card can be used from {longDay(cardHold.until)}.
             </p>
           )}
         </div>
@@ -186,7 +186,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </div>
       </section>
 
-      <div className="mt-4 grid grid-cols-4 gap-1">
+      <div className="-mx-1 mt-4 grid grid-cols-4">
         <Action icon="add" label="Add money" main onClick={() => setAdding(true)} />
         <Action icon="north_east" label="Send" onClick={() => onOpen('send')} />
         <Action icon="south_west" label="Receive" onClick={() => onOpen('receive')} />

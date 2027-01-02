@@ -27,7 +27,7 @@ export const IdPhotos: React.FC<IdPhotosProps> = ({ passport, have, onHave, busy
   const [agreed, setAgreed] = useState(false);
 
   const photos = [
-    { id: 'id_front', title: passport ? 'The page with your photo' : 'Front of your ID', hint: 'All four corners, nothing shiny', done: have.includes('id_front') },
+    { id: 'id_front', title: passport ? 'The page with your photo' : 'Front of your ID', hint: 'Show all four corners', done: have.includes('id_front') },
     ...(passport ? [] : [{ id: 'id_back', title: 'Back of your ID', hint: 'Turn it over', done: have.includes('id_back') } as const]),
     { id: 'face', title: 'Your face', hint: 'Look straight, then turn your head', done: FACE.every((one) => have.includes(one)) },
   ] as const;

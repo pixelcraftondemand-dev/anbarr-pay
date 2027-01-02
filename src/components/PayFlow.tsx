@@ -54,6 +54,8 @@ export interface PayPlan<R extends PaymentOutcome = PaymentOutcome> {
   top?: React.ReactNode;
   /** What is still to be answered there. */
   missing?: string | false | null;
+  /** A choice that goes with this payment, under the note. */
+  choice?: React.ReactNode;
   /** Under the button. */
   bottom?: React.ReactNode;
   /** The heading over the PIN: "Send to Aminata Sesay". */
@@ -69,6 +71,8 @@ export interface PayPlan<R extends PaymentOutcome = PaymentOutcome> {
   /** The amount to start with; `fixed` when it cannot be changed. */
   amount?: number;
   fixed?: boolean;
+  /** The page before this one already said it all, so the PIN is asked for at once. */
+  atOnce?: boolean;
   min?: number;
   max?: number;
   quickAmounts?: number[];
@@ -179,6 +183,13 @@ export function PayFlow<R extends PaymentOutcome>({ plan, snapshot, onSnapshotUp
     });
   };
 
+  const asked = useRef(false);
+  useEffect(() => {
+    if (!plan.atOnce || asked.current || !amount || short > 0 || overLimit) return;
+    asked.current = true;
+    confirm();
+  });
+
   const movement = outcome?.result.movement;
   const moving = movement?.status === 'processing' || movement?.status === 'pending';
   const movementId = movement?.id;
@@ -277,32 +288,41 @@ export function PayFlow<R extends PaymentOutcome>({ plan, snapshot, onSnapshotUp
         )}
         {plan.top}
 
-        <Field
-          id="pay-amount"
-          label="How much?"
-          error={
-            tooLittle
-              ? `The least you can pay here is ${roundSLE(plan.min!)}.`
-              : tooMuch
-                ? `The most you can pay here is ${roundSLE(plan.max!)}.`
-                : null
-          }
-          hint={
-            <span className="flex flex-wrap justify-between gap-x-4 gap-y-1">
-              {!plan.chooseWallet && <span>{have}</span>}
+        {plan.fixed && amount ? (
+          <div>
+            <p className="font-display text-[2.4rem] leading-tight font-bold tabular-nums text-ink">{formatSLE(amount)}</p>
+            <p className="mt-1 flex flex-wrap justify-between gap-x-4 gap-y-1 text-[15px] text-ink-muted">
+              <span>{have}</span>
               <span>{feeWords}</span>
-              {amount && plan.gives && <span className="w-full font-semibold text-ink">{plan.gives(amount)}</span>}
-            </span>
-          }
-        >
-          <AmountInput
+            </p>
+          </div>
+        ) : (
+          <Field
             id="pay-amount"
-            value={text}
-            onChange={change(setText)}
-            autoFocus={!plan.fixed && !plan.top}
-            disabled={plan.fixed}
-          />
-        </Field>
+            label="How much?"
+            error={
+              tooLittle
+                ? `The least you can pay here is ${roundSLE(plan.min!)}.`
+                : tooMuch
+                  ? `The most you can pay here is ${roundSLE(plan.max!)}.`
+                  : null
+            }
+            hint={
+              <span className="flex flex-wrap justify-between gap-x-4 gap-y-1">
+                {!plan.chooseWallet && <span>{have}</span>}
+                <span>{feeWords}</span>
+                {amount && plan.gives && <span className="w-full font-semibold text-ink">{plan.gives(amount)}</span>}
+              </span>
+            }
+          >
+            <AmountInput
+              id="pay-amount"
+              value={text}
+              onChange={change(setText)}
+              autoFocus={!plan.top}
+            />
+          </Field>
+        )}
 
         {plan.quickAmounts && <QuickAmounts amounts={plan.quickAmounts} value={amount} onPick={(quick) => change(setText)(String(quick))} />}
 
@@ -319,6 +339,7 @@ export function PayFlow<R extends PaymentOutcome>({ plan, snapshot, onSnapshotUp
             />
           </Field>
         )}
+        {plan.choice}
 
         {plan.chooseWallet && (
           <Choices
@@ -351,7 +372,7 @@ export function PayFlow<R extends PaymentOutcome>({ plan, snapshot, onSnapshotUp
           type="submit"
           missing={plan.missing || (!amount ? 'Type how much.' : tooLittle ? 'Type a bigger amount.' : (tooMuch || overLimit) && 'Type a smaller amount.')}
         >
-          {wallet === 'anbarr' && short > 0 ? `Add ${formatSLE(short)} first` : 'Continue'}
+          {wallet === 'anbarr' && short > 0 ? `Add ${formatSLE(short)} first` : plan.fixed ? `Pay ${formatSLE(total)}` : 'Continue'}
         </MainButton>
       </form>
       {plan.bottom && <div className="mt-10">{plan.bottom}</div>}

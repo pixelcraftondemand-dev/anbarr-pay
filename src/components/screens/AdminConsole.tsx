@@ -3,7 +3,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { formatSLE, getAuthToken } from '../../lib/api';
 import { AgentsTab, BillsTab, HeldTab, MessagesTab, SwitchesTab } from '../admin/Desks';
 import { type Evidence, IdEvidence } from '../admin/IdEvidence';
-import { type Call, card, dangerButton, Empty, type GetFile, primaryButton, quietButton, useLoaded, when, words } from '../admin/kit';
+import { type Call, card, dangerButton, Empty, field, type GetFile, primaryButton, quietButton, useLoaded, when, words } from '../admin/kit';
 import { ExportPayments, LoansTab, PayoutMerchants } from '../admin/Money';
 
 /** The owner's console. It only draws what the server sends; the server decides who may see it. */
@@ -319,37 +319,38 @@ const FundraiserRow: React.FC<{ f: AdminFundraiser; call: Call; onChanged: () =>
     f.status === 'taken_down' ? 'bg-danger-soft text-danger' : f.status === 'paused' ? 'bg-warning-soft text-warning' : f.status === 'active' ? 'bg-success-soft text-success' : 'bg-surface-muted text-ink-muted';
   return (
     <li className="px-5 py-4">
-      <button type="button" onClick={() => void toggle()} className="w-full text-left flex items-start justify-between gap-3 cursor-pointer">
-        <span className="min-w-0">
-          <span className="block text-sm font-semibold text-ink truncate">{f.title}</span>
-          <span className="block mt-0.5 text-xs text-ink-subtle">
-            {f.creatorHandle} · {formatSLE(f.raisedAmount)} of {formatSLE(f.goalAmount)} · holds {formatSLE(f.availableBalance)} · {f.contributorCount} donations · {when(f.createdAt)}
+      <button type="button" aria-expanded={open} onClick={() => void toggle()} className="flex w-full items-center gap-3 text-left cursor-pointer">
+        <span className="min-w-0 flex-1">
+          <span className="block text-base font-semibold text-ink">{f.title}</span>
+          <span className="mt-1.5 flex flex-wrap gap-2">
+            {f.reportCount > 0 && <span className="rounded-full bg-danger-soft px-2.5 py-0.5 text-sm font-semibold text-danger">{f.reportCount} {f.reportCount === 1 ? 'report' : 'reports'}</span>}
+            <span className={`rounded-full px-2.5 py-0.5 text-sm font-semibold ${tone}`}>{words(f.status)}</span>
           </span>
+          <span className="mt-1.5 block text-sm text-ink-muted">
+            {formatSLE(f.raisedAmount)} of {formatSLE(f.goalAmount)}, from {f.contributorCount} {f.contributorCount === 1 ? 'gift' : 'gifts'}. {formatSLE(f.availableBalance)} not taken out yet.
+          </span>
+          <span className="mt-0.5 block text-sm text-ink-subtle">{f.creatorHandle} · {when(f.createdAt)}</span>
         </span>
-        <span className="flex items-center gap-2 shrink-0">
-          {f.reportCount > 0 && <span className="rounded-full bg-danger-soft px-2 py-0.5 text-xs font-semibold text-danger">{f.reportCount} {f.reportCount === 1 ? 'report' : 'reports'}</span>}
-          <span className={`rounded-full px-2 py-0.5 text-xs font-semibold ${tone}`}>{words(f.status)}</span>
-          <ChevronRight className={`h-4 w-4 text-ink-subtle transition-transform ${open ? 'rotate-90' : ''}`} aria-hidden="true" />
-        </span>
+        <ChevronRight className={`h-5 w-5 shrink-0 text-ink-subtle transition-transform ${open ? 'rotate-90' : ''}`} aria-hidden="true" />
       </button>
       {open && (
         <div className="mt-3 space-y-3">
           <p className="text-sm text-ink whitespace-pre-line line-clamp-6">{f.story}</p>
-          <div className="flex flex-wrap gap-2 text-xs">
-            <a href={f.sharePath} target="_blank" rel="noopener noreferrer" className="text-primary font-semibold">Open public page</a>
-            <button type="button" className="text-primary font-semibold cursor-pointer" onClick={() => onOpenAccount(f.organiserId)}>Organiser's account</button>
+          <div className="flex flex-wrap gap-2">
+            <a href={f.sharePath} target="_blank" rel="noopener noreferrer" className={`${quietButton} inline-flex items-center`}>See the page</a>
+            <button type="button" className={quietButton} onClick={() => onOpenAccount(f.organiserId)}>Who started it</button>
           </div>
-          {f.takedownReason && <p className="text-xs text-danger">Taken down: {f.takedownReason}</p>}
+          {f.takedownReason && <p className="text-sm text-danger">Taken down: {f.takedownReason}</p>}
           <div>
-            <p className="text-xs font-semibold text-ink-muted mb-1">Reports</p>
+            <p className="text-sm font-semibold text-ink-muted mb-1">Reports</p>
             {!reports ? (
-              <p className="text-xs text-ink-subtle">Loading…</p>
+              <p className="text-sm text-ink-subtle">Loading…</p>
             ) : reports.length === 0 ? (
-              <p className="text-xs text-ink-subtle">No reports.</p>
+              <p className="text-sm text-ink-subtle">No reports.</p>
             ) : (
               <ul className="space-y-1.5">
                 {reports.map((r) => (
-                  <li key={r.id} className="text-xs text-ink">
+                  <li key={r.id} className="text-sm text-ink">
                     <strong>{words(r.reason)}</strong> · {when(r.createdAt)}{r.status === 'closed' ? ' · closed' : ''}
                     {r.details && <span className="block text-ink-muted">{r.details}</span>}
                   </li>
@@ -357,14 +358,11 @@ const FundraiserRow: React.FC<{ f: AdminFundraiser; call: Call; onChanged: () =>
               </ul>
             )}
           </div>
+          <label className="block text-sm font-semibold text-ink">
+            Why? Needed to take it down. They see it.
+            <input value={reason} onChange={(e) => setReason(e.target.value)} maxLength={200} className={`${field} mt-1.5 font-normal`} />
+          </label>
           <div className="flex flex-wrap items-center gap-2">
-            <input aria-label="Why (the organiser sees this when taken down)"
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
-              maxLength={200}
-              placeholder="Why (the organiser sees this when taken down)"
-              className="h-10 min-w-0 flex-1 rounded-xl border border-border-strong bg-surface-card px-3 text-sm text-ink"
-            />
             {f.reportCount > 0 && (
               <button type="button" className={quietButton} disabled={busy} onClick={() => void act('keep')}>Nothing is wrong</button>
             )}
@@ -377,7 +375,7 @@ const FundraiserRow: React.FC<{ f: AdminFundraiser; call: Call; onChanged: () =>
               <button type="button" className={primaryButton} disabled={busy} onClick={() => void act('restore')}>Restore (paused)</button>
             )}
           </div>
-          {error && <p className="text-xs text-danger">{error}</p>}
+          {error && <p role="alert" className="text-sm text-danger">{error}</p>}
         </div>
       )}
     </li>

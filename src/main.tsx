@@ -17,7 +17,8 @@ const EmbeddedCheckoutScreen = lazy(() =>
 );
 
 if (embedSessionId) {
-  // Nothing to set up.
+  // The frame can be taller than what is in it for a moment: one colour all the way down.
+  document.body.style.backgroundColor = 'var(--color-surface-card)';
 } else if (import.meta.env.PROD) {
   registerSW({ immediate: true });
 } else if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {

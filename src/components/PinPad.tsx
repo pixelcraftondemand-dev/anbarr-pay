@@ -11,7 +11,7 @@ interface PinPadProps {
   disabled?: boolean;
   /** Shown in red under the dots. The dots shake when it appears. */
   error?: string | null;
-  label?: string;
+  label?: React.ReactNode;
   onFingerprint?: () => void;
   fingerprintOpen?: boolean;
 }
@@ -84,7 +84,7 @@ export const PinPad: React.FC<PinPadProps> = ({
 
   return (
     <div className="space-y-4 short:space-y-2">
-      <p className="text-center text-base text-ink-muted">{label}</p>
+      <p className="text-center text-base text-balance text-ink-muted">{label}</p>
       <PinDots
         length={length}
         filledCount={value.length}

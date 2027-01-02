@@ -260,10 +260,9 @@ interface AmountInputProps {
   onChange: (value: string) => void;
   currency?: string;
   autoFocus?: boolean;
-  disabled?: boolean;
 }
 
-export const AmountInput: React.FC<AmountInputProps> = ({ id, value, onChange, currency = 'SLE', autoFocus, disabled }) => (
+export const AmountInput: React.FC<AmountInputProps> = ({ id, value, onChange, currency = 'SLE', autoFocus }) => (
   <div className="flex h-20 items-center gap-3 rounded-3xl border border-border-strong bg-surface-card px-5 focus-within:border-primary focus-within:outline-2 focus-within:outline-primary/40">
     <span className="font-display text-xl font-semibold text-ink-muted" aria-hidden="true">
       {currency}
@@ -274,7 +273,6 @@ export const AmountInput: React.FC<AmountInputProps> = ({ id, value, onChange, c
       inputMode="decimal"
       autoComplete="off"
       autoFocus={autoFocus}
-      disabled={disabled}
       value={value}
       onChange={(e) => onChange(e.target.value.replace(/[^0-9.,]/g, ''))}
       placeholder="0.00"
@@ -464,7 +462,7 @@ export const Switch: React.FC<{ on: boolean; label: string; disabled?: boolean; 
     aria-label={label}
     disabled={disabled}
     onClick={onChange}
-    className={`relative inline-flex h-8 w-14 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50 ${
+    className={`relative inline-flex h-8 w-14 shrink-0 items-center rounded-full transition-colors cursor-pointer after:absolute after:-inset-2 after:content-[''] disabled:opacity-50 ${
       on ? 'bg-primary' : 'bg-border-strong'
     }`}
   >

@@ -307,7 +307,7 @@ export function EmbeddedCheckoutScreen({ sessionId }: { sessionId: string }) {
           <AddWhatIsMissing movement={topUp} busy={busy} problem={error} onAgain={() => void startTopUp()} />
         ) : !payer.enoughBalance && payer.canTopUp ? (
           <>
-            <p className="text-center text-lg text-ink">Add {formatSLE(payer.shortBy)} from Orange Money or Afrimoney and you can pay.</p>
+            <p className="text-center text-lg text-balance text-ink">Add {formatSLE(payer.shortBy)} from Orange Money or Afrimoney and you can pay.</p>
             {bad}
             <MainButton busy={busy && 'One moment…'} onClick={() => void startTopUp()}>
               Add {formatSLE(payer.shortBy)}
@@ -321,7 +321,6 @@ export function EmbeddedCheckoutScreen({ sessionId }: { sessionId: string }) {
           <Notice tone="careful">You have no PIN yet. Open your Anbarr Pay app and choose one, then start again here.</Notice>
         ) : (
           <>
-            {added !== null && <Notice tone="good">{formatSLE(added)} added. Now you can pay.</Notice>}
             {payer.hasPin ? (
               <PinPad
                 value={pin}
@@ -332,7 +331,17 @@ export function EmbeddedCheckoutScreen({ sessionId }: { sessionId: string }) {
                 onComplete={(typed) => void payWithPin(typed)}
                 disabled={busy}
                 error={error}
-                label={busy ? 'One moment…' : 'Enter your PIN to pay. No fee.'}
+                label={
+                  busy ? (
+                    'One moment…'
+                  ) : added !== null ? (
+                    <>
+                      <span className="font-semibold text-ink">{formatSLE(added)} added.</span> Enter your PIN to pay.
+                    </>
+                  ) : (
+                    'Enter your PIN to pay. No fee.'
+                  )
+                }
                 onFingerprint={payer.hasPasskey && hasFinger ? () => void payWithFinger() : undefined}
               />
             ) : (

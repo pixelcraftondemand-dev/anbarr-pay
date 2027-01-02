@@ -37,9 +37,7 @@ export const WalletLinkSheet: React.FC<WalletLinkSheetProps> = ({ link, onClose,
 
   return (
     <Sheet title={`${link.merchantName} wants to pay you here`} onClose={onClose}>
-      <p className="text-base text-ink-muted">
-        What you earn there comes into this wallet. It can never take money out. Did you not ask for this? Press No.
-      </p>
+      <p className="text-base text-ink-muted">What you earn there comes into this wallet. It can never take money out.</p>
       <div className="mt-5">
         <PinPad
           value={pin}
@@ -54,7 +52,7 @@ export const WalletLinkSheet: React.FC<WalletLinkSheetProps> = ({ link, onClose,
         />
       </div>
       <QuietButton className="mt-4" disabled={busy !== null} busy={busy === 'no' && 'One moment…'} onClick={() => void answer('no', () => api.declineWalletLink(link.id))}>
-        No
+        No, I did not ask for this
       </QuietButton>
     </Sheet>
   );

@@ -183,13 +183,9 @@ body::before {
   }
 }
 
-/* Short messages that float over the page: above the tabs, or above the phone's buttons. */
-@utility above-tabs {
-  bottom: calc(max(env(safe-area-inset-bottom, 0px), var(--app-bottom, 0px)) + 5.75rem);
-}
-
-@utility above-phone {
-  bottom: calc(max(env(safe-area-inset-bottom, 0px), var(--app-bottom, 0px)) + 1.5rem);
+/* Short messages come in under the clock, like the phone's own: the buttons people press are lower. */
+@utility below-clock {
+  top: calc(var(--clock) + 0.625rem);
 }
 
 /* How much of the screen's height is really free. The PIN keys take their size from it. */

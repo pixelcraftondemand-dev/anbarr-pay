@@ -97,7 +97,7 @@ export const SelfieCapture: React.FC<SelfieCaptureProps> = ({ onDone, onCancel }
         <>
           <video ref={videoRef} playsInline muted autoPlay className="absolute inset-0 h-full w-full -scale-x-100 object-cover" />
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-            <div ref={guideRef} className="aspect-[3/4] w-[70%] max-w-[360px] rounded-[50%] border-[3px] border-white shadow-[0_0_0_9999px_rgba(0,0,0,0.55)]" />
+            <div ref={guideRef} className="aspect-[3/4] h-[94%] max-h-[480px] max-w-[78%] rounded-[50%] border-[3px] border-white shadow-[0_0_0_9999px_rgba(0,0,0,0.55)]" />
           </div>
         </>
       }

@@ -48,7 +48,7 @@ async function agree(context: SecurityChallengeContext, proof: Proof): Promise<{
 interface ConfirmPadProps {
   context: SecurityChallengeContext;
   /** What the words above the dots say while nothing is happening. */
-  label?: string;
+  label?: React.ReactNode;
   onBusy?: (busy: boolean) => void;
   /** After everything that waited for the PIN is done. */
   onDone?: () => void;

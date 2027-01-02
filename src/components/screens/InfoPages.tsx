@@ -716,7 +716,7 @@ export const InfoPage: React.FC<InfoPageProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex min-h-[44px] items-center gap-1.5 text-sm font-semibold text-primary hover:underline cursor-pointer"
+            className="inline-flex min-h-12 items-center gap-1.5 text-base font-semibold text-primary hover:underline cursor-pointer"
           >
             <span className="material-symbols-outlined text-[20px]">arrow_back</span>
             Back to Anbarr Pay
@@ -728,7 +728,7 @@ export const InfoPage: React.FC<InfoPageProps> = ({
       <main className="mx-auto max-w-3xl px-4 py-8 sm:px-6 sm:py-10 space-y-8" onClick={openLinkedPage}>
         <div className="space-y-1.5">
           <h1 className="font-display text-3xl font-bold text-ink">{TITLES[page]}</h1>
-          {page !== 'help' && <p className="text-sm text-ink-subtle">Last updated {COMPANY.policiesUpdated}</p>}
+          {page !== 'help' && <p className="text-base text-ink-muted">Last updated {COMPANY.policiesUpdated}</p>}
         </div>
 
         {page === 'help' && <HelpPage about={helpAbout} />}
@@ -736,14 +736,14 @@ export const InfoPage: React.FC<InfoPageProps> = ({
         {page === 'privacy' && <PrivacyPage />}
         {page === 'delete-account' && <DeleteAccountPage onOpenApp={onClose} />}
 
-        <nav aria-label="More information" className="flex flex-wrap gap-x-5 gap-y-2 border-t border-border pt-6 text-sm">
+        <nav aria-label="More information" className="flex flex-wrap gap-x-6 border-t border-border pt-4 text-base">
           {INFO_PAGES
             .filter((id) => id !== page)
             .map((id) => (
               <a
                 key={id}
                 href={infoPagePath(id)}
-                className="font-semibold text-primary hover:underline"
+                className="flex min-h-12 items-center font-semibold text-primary hover:underline"
               >
                 {TITLES[id]}
               </a>

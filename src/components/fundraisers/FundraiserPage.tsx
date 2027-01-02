@@ -183,7 +183,7 @@ export const FundraiserPage: React.FC<FundraiserPageProps> = ({
           quickAmounts: AMOUNTS,
           note: { label: 'Your message (optional)', placeholder: 'Get well soon' },
           chooseWallet: true,
-          bottom: (
+          choice: (
             <List>
               <Row
                 title="Hide my name"

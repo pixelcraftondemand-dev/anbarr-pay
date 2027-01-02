@@ -409,6 +409,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
         db: monitorStore,
         perPaymentMax: (tier) => KYC_TIER_LIMITS[tier === 'verified' ? 'verified' : 'standard'].perTransactionMax,
         notify: sendSecurityAlert,
+        moneyOut: async () => (mobileMoney.available() ? mobileMoney.sendingOut() : { open: false, said: '' }),
       })
     : null;
   const assertNotHeld = async (userId: string) => {
@@ -930,6 +931,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
       electricity: isOn(settings, 'electricity'),
       fromCard: bankCards.usable(user),
       fromBank: mobileMoney.hasBankPage(user) && isOn(settings, 'fromBank'),
+      sendOut: mobileMoney.available() ? await mobileMoney.canSendOut(user) : !IS_PROD || Boolean(process.env.PAYOUT_RAIL_WEBHOOK_URL?.trim()),
     };
   }
 
@@ -3152,6 +3154,7 @@ export async function createServerApp(options: AppServerOptions = {}) {
     dispatchMerchantWebhookEvent: (merchantId, eventType, payload, sessionId) =>
       dispatchMerchantWebhookEvent(merchantId, eventType, payload, sessionId),
     onWithdrawalSettled: (m) => merchantPayouts.onWithdrawalSettled(m),
+    onPayoutRefused: async (said, notAllowed) => guard?.payoutRefused(said, notAllowed),
     checkCard: (m) => bankCards.check(m),
   });
 

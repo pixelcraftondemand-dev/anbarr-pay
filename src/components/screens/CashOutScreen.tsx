@@ -23,9 +23,13 @@ interface Payee {
 
 /** Take money out of the wallet: to mobile money, to a bank account, or in cash at an agent. */
 export const CashOutScreen: React.FC<ScreenProps> = ({ snapshot, openWith, onOpen, onBack, onDone, onSnapshotUpdate }) => {
-  const [step, setStep] = useState<'start' | 'phone' | 'bank'>(openWith.way === 'bank' ? 'bank' : openWith.way === 'mobile' ? 'phone' : 'start');
+  /** Monime does not let us send money out yet: only cash at an agent and Anbarr Pay itself are left. */
+  const closed = snapshot.open.sendOut === false;
+  const [step, setStep] = useState<'start' | 'phone' | 'bank'>(
+    closed ? 'start' : openWith.way === 'bank' ? 'bank' : openWith.way === 'mobile' ? 'phone' : 'start',
+  );
   const [payee, setPayee] = useState<Payee | null>(null);
-  const [checking, setChecking] = useState(Boolean(openWith.phone));
+  const [checking, setChecking] = useState(!closed && Boolean(openWith.phone));
   const [error, setError] = useState<string | null>(null);
   const mine = snapshot.user.phone;
   const myNetwork = isCompleteNumber(mine) ? networkFromStart(mine) : null;
@@ -60,7 +64,7 @@ export const CashOutScreen: React.FC<ScreenProps> = ({ snapshot, openWith, onOpe
 
   const begun = useRef(false);
   useEffect(() => {
-    if (begun.current || !openWith.phone) return;
+    if (begun.current || !openWith.phone || closed) return;
     begun.current = true;
     void toPhone(openWith.phone);
     // Only when it opens.
@@ -149,20 +153,34 @@ export const CashOutScreen: React.FC<ScreenProps> = ({ snapshot, openWith, onOpe
     <Page title="Cash out" hint="Where should the money go?" onBack={onBack}>
       <div className="space-y-5">
         {error && <Notice tone="bad">{error}</Notice>}
-        <List>
-          {myNetwork && PAYABLE.includes(myNetwork) && (
-            <Row icon="smartphone" title="My phone" detail={`${NETWORK_NAMES[myNetwork]}, ${showPhone(mine)}`} onClick={() => void toPhone(mine)} />
-          )}
-          <Row
-            icon="contact_phone"
-            title={myNetwork ? 'Another phone' : 'A phone'}
-            detail="Orange Money or Afrimoney"
-            onClick={() => setStep('phone')}
-          />
-          <Row icon="account_balance" title="A bank account" onClick={() => setStep('bank')} />
-          <Row icon="storefront" title="Cash at an agent" detail="No fee" onClick={() => onOpen('agents')} />
-        </List>
-        <p className="text-base text-ink-muted">Phones and banks cost 1%. You see the fee before you agree.</p>
+        {closed ? (
+          <>
+            <Notice>We cannot send to phones and banks yet. Your money is safe in your wallet.</Notice>
+            <List>
+              <Row icon="storefront" title="Cash at an agent" detail="No fee" onClick={() => onOpen('agents')} />
+              <Row icon="north_east" title="Somebody on Anbarr Pay" detail="No fee" onClick={() => onOpen('send')} />
+              <Row icon="smartphone" title="Orange Money or Afrimoney" later="Soon" />
+              <Row icon="account_balance" title="A bank account" later="Soon" />
+            </List>
+          </>
+        ) : (
+          <>
+            <List>
+              {myNetwork && PAYABLE.includes(myNetwork) && (
+                <Row icon="smartphone" title="My phone" detail={`${NETWORK_NAMES[myNetwork]}, ${showPhone(mine)}`} onClick={() => void toPhone(mine)} />
+              )}
+              <Row
+                icon="contact_phone"
+                title={myNetwork ? 'Another phone' : 'A phone'}
+                detail="Orange Money or Afrimoney"
+                onClick={() => setStep('phone')}
+              />
+              <Row icon="account_balance" title="A bank account" onClick={() => setStep('bank')} />
+              <Row icon="storefront" title="Cash at an agent" detail="No fee" onClick={() => onOpen('agents')} />
+            </List>
+            <p className="text-base text-ink-muted">Phones and banks cost 1%. You see the fee before you agree.</p>
+          </>
+        )}
         {raised.length > 0 && (
           <List title="From your fundraisers">
             {raised.map((one) => (

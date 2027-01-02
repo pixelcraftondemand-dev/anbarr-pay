@@ -91,7 +91,13 @@ export const FindPerson: React.FC<FindPersonProps> = ({ snapshot, label, start, 
         <Field
           id="find-person"
           label={label}
-          hint={onPhone ? 'Type their Anbarr ID, account number or phone number' : 'Type their Anbarr ID or account number'}
+          hint={
+            onPhone
+              ? 'Type their Anbarr ID, account number or phone number'
+              : kind === 'phone'
+                ? 'A phone number does not work here. Ask for their Anbarr ID or account number.'
+                : 'Type their Anbarr ID or account number'
+          }
           error={
             isMe
               ? 'That is your own account.'

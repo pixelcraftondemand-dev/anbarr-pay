@@ -32,7 +32,7 @@ test('money goes to a bank account, with the name shown first and 1% taken', asy
 
     assert.equal((await send(50, '003001234567', 'slb099')).status, 409, 'a bank that cannot be paid');
     assert.equal(await app.balance(aminata), 399);
-    app.monime.refusePayouts = true;
+    app.monime.refusePayouts = 422;
     const refused = await send(50);
     assert.equal(refused.body.movement.status, 'failed');
     assert.match(refused.body.movement.failureReason, /The bank did not accept this payment\. Your money is back/);

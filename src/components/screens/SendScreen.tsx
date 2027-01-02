@@ -18,7 +18,7 @@ export const SendScreen: React.FC<ScreenProps> = ({ snapshot, openWith, onOpen, 
           label="Who are you paying?"
           start={openWith.to}
           onFound={setPerson}
-          onPhone={(phone) => onOpen('cash-out', { way: 'mobile', phone })}
+          onPhone={snapshot.open.sendOut === false ? undefined : (phone) => onOpen('cash-out', { way: 'mobile', phone })}
           onRequest={(payCode) => onOpen('pay-request', { payCode })}
         />
       </Page>

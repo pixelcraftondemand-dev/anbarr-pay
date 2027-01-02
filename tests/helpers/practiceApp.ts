@@ -23,7 +23,12 @@ async function standInMonime() {
     payouts,
     /** What happens to the next payouts. */
     payoutStatus: 'completed' as 'completed' | 'processing' | 'failed',
-    refusePayouts: false,
+    /** True when this key may not send, or the status of another refusal. */
+    refusePayouts: false as boolean | number,
+    /** What it answers when asked whether money may be sent out: 200 yes, 403 no, anything else unclear. */
+    sendingAnswer: 200,
+    /** How often it was asked to send money, refused or not. */
+    sendsAsked: 0,
     banks: [
       { providerId: 'slb001', name: 'Sierra Leone Commercial Bank', country: 'SL', status: { active: true }, featureSet: { payout: { canPayTo: true }, providerKycVerification: true } },
       { providerId: 'slb099', name: 'A bank that only takes money in', country: 'SL', status: { active: true }, featureSet: { payout: { canPayTo: false } } },
@@ -43,6 +48,7 @@ async function standInMonime() {
       const last = decodeURIComponent(url.pathname.split('/').at(-1)!);
       if (req.method === 'GET') {
         if (url.pathname === '/v1/banks') return send(200, state.banks);
+        if (url.pathname === '/v1/payouts') return send(state.sendingAnswer, [], state.sendingAnswer === 200 ? [] : ['payouts:read is missing']);
         if (url.pathname.startsWith('/v1/provider-kyc/')) {
           const holderName = state.holders[url.searchParams.get('accountId') ?? ''];
           return holderName ? send(200, { account: { id: url.searchParams.get('accountId'), holderName } }) : send(404, null, ['not found']);
@@ -52,7 +58,9 @@ async function standInMonime() {
       }
       const asked = JSON.parse(body || '{}');
       if (url.pathname === '/v1/payouts') {
-        if (state.refusePayouts) return send(403, null, ['Payouts are not allowed']);
+        state.sendsAsked += 1;
+        if (state.refusePayouts) return send(state.refusePayouts === true ? 403 : state.refusePayouts, null, ['Payouts are not allowed']);
+        if (asked.destination?.phoneNumber === '+23276000999') return send(422, null, ['That number has no wallet']);
         const id = `pot-${payouts.size + 1}`;
         payouts.set(id, { id, status: state.payoutStatus, amount: asked.amount, destination: asked.destination, metadata: asked.metadata });
         return send(200, payouts.get(id));

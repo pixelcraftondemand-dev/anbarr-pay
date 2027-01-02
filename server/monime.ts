@@ -98,7 +98,11 @@ export interface PayoutResult {
 export class RailUnavailableError extends Error {}
 
 /** The rail answered and said no (bad request, no permission…): this request moved nothing. */
-export class RailRefusedError extends RailUnavailableError {}
+export class RailRefusedError extends RailUnavailableError {
+  constructor(message: string, public readonly status = 400) {
+    super(message);
+  }
+}
 
 const REFUSED = new Set([400, 401, 403, 404, 422]);
 
@@ -109,6 +113,8 @@ export interface MobileMoneyRail {
   networks(): Network[];
   collect(req: CollectionRequest): Promise<{ providerRef: string; instruction?: string }>;
   payout(req: PayoutRequest): Promise<PayoutResult>;
+  /** Whether we may send money out at all, with the rail's own words when not. Null when it gave no clear answer. */
+  maySend?(): Promise<{ ok: boolean; said: string } | null>;
   /** Where a payout stands now, for when its webhook never came. */
   payoutStatus?(providerRef: string): Promise<PayoutResult>;
   /** Where a payment code stands now, for when its webhook never came. */
@@ -271,8 +277,8 @@ export class MonimeRail implements MobileMoneyRail {
     'Monime-Version': this.config.apiVersion,
   });
 
-  /** Reads something. Moves nothing, so it needs no idempotency key. */
-  private async get(path: string): Promise<{ status: number; result: unknown }> {
+  /** Reads something. Moves nothing, so it needs no idempotency key. `said` is why not, when it was not given. */
+  private async get(path: string): Promise<{ status: number; result: unknown; said: string }> {
     let res: Response;
     try {
       res = await this.fetchImpl(this.config.baseUrl + path, {
@@ -282,8 +288,14 @@ export class MonimeRail implements MobileMoneyRail {
     } catch {
       throw new RailUnavailableError('Monime could not be reached.');
     }
-    const body = (await res.json().catch(() => ({}))) as { result?: unknown };
-    return { status: res.status, result: body.result };
+    const text = await res.text().catch(() => '');
+    let result: unknown;
+    try {
+      result = (JSON.parse(text) as { result?: unknown } | null)?.result;
+    } catch {
+      // not JSON: the status says enough
+    }
+    return { status: res.status, result, said: res.ok ? '' : monimeReason(text) };
   }
 
   private async post(path: string, body: unknown, idempotencyKey: string): Promise<Record<string, unknown>> {
@@ -308,7 +320,7 @@ export class MonimeRail implements MobileMoneyRail {
       console.error(`[monime] ${path} refused: HTTP ${res.status} ${text.slice(0, 300)}`);
       // Monime's own words, kept (without headers) so a refusal can be explained later.
       const message = `Monime did not accept the request (HTTP ${res.status}): ${monimeReason(text)}`;
-      throw REFUSED.has(res.status) ? new RailRefusedError(message) : new RailUnavailableError(message);
+      throw REFUSED.has(res.status) ? new RailRefusedError(message, res.status) : new RailUnavailableError(message);
     }
     try {
       const parsed = JSON.parse(text) as { result?: Record<string, unknown> };
@@ -320,13 +332,14 @@ export class MonimeRail implements MobileMoneyRail {
 
   /** Read-only connection check: which providers the ids mean, and whether the token may use the Space. */
   async diagnose() {
-    const get = (path: string) => this.get(path).catch(() => ({ status: 0, result: undefined as unknown }));
-    const [momos, codes, payouts, cards, banks] = await Promise.all([
+    const get = (path: string) => this.get(path).catch(() => ({ status: 0, result: undefined as unknown, said: 'no answer' }));
+    const [momos, codes, payouts, cards, banks, accounts] = await Promise.all([
       get('/v1/momos?country=SL'),
       get('/v1/payment-codes?limit=1'),
-      get('/v1/payouts?limit=1'),
+      get(MonimeRail.SENDING),
       get('/v1/checkout-sessions?limit=1'),
       get('/v1/banks?country=SL'),
+      get('/v1/financial-accounts?withBalance=true&limit=10'),
     ]);
     const list = Array.isArray(momos.result) ? (momos.result as Record<string, unknown>[]) : [];
     return {
@@ -344,8 +357,35 @@ export class MonimeRail implements MobileMoneyRail {
           canPayTo: features.payout?.canPayTo === true,
         };
       }),
-      httpStatus: { providers: momos.status, paymentCodes: codes.status, payouts: payouts.status, cardPayments: cards.status, banks: banks.status },
+      // What there is to send from.
+      accounts: (Array.isArray(accounts.result) ? (accounts.result as Record<string, unknown>[]) : []).map((a) => {
+        const available = (a.balance as { available?: { currency?: unknown; value?: unknown } } | undefined)?.available;
+        return { name: a.name, currency: available?.currency ?? a.currency, availableMinor: available?.value ?? null };
+      }),
+      httpStatus: {
+        providers: momos.status, paymentCodes: codes.status, payouts: payouts.status,
+        cardPayments: cards.status, banks: banks.status, accounts: accounts.status,
+      },
+      // Monime's own words for whatever it did not give.
+      refused: Object.fromEntries(
+        Object.entries({ providers: momos, paymentCodes: codes, payouts, cardPayments: cards, banks, accounts })
+          .filter(([, answer]) => answer.said)
+          .map(([name, answer]) => [name, answer.said]),
+      ),
     };
+  }
+
+  private static readonly SENDING = '/v1/payouts?limit=1';
+
+  /**
+   * Monime gives "take money in" and "send money out" to a key separately, and a key without the
+   * second still works for everything else. Listing payouts needs the same permission group, and we
+   * read each payout later to see whether it arrived.
+   */
+  async maySend(): Promise<{ ok: boolean; said: string } | null> {
+    const { status, said } = await this.get(MonimeRail.SENDING);
+    if (status === 200) return { ok: true, said: '' };
+    return status === 401 || status === 403 ? { ok: false, said: `HTTP ${status}: ${said}` } : null;
   }
 
   async collect(req: CollectionRequest): Promise<{ providerRef: string; instruction?: string }> {

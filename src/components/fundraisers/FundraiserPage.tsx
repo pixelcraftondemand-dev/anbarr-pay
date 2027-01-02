@@ -602,7 +602,7 @@ const OwnerTools: React.FC<{
         <WithdrawSheet
           campaign={campaign}
           snapshot={snapshot}
-          phones={phones}
+          phones={phones && snapshot.open.sendOut !== false}
           onClose={() => setOpen(null)}
           onTaken={(next, wallet) => {
             onChanged(next);

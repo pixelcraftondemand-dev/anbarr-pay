@@ -18,7 +18,8 @@ async function standInMonime() {
     req.on('end', () => {
       res.setHeader('content-type', 'application/json');
       if (req.method === 'GET') {
-        asked += 1;
+        // Whether money may be sent out is asked once in a while whatever happens: only top-ups count here.
+        if (!String(req.url).startsWith('/v1/payouts')) asked += 1;
         const code = codes.get(decodeURIComponent(String(req.url).split('/').at(-1)!));
         res.statusCode = code ? 200 : 404;
         res.end(JSON.stringify({ success: Boolean(code), messages: [], result: code ?? null }));

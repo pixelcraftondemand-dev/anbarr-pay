@@ -67,6 +67,8 @@ export interface MobileMoneyDeps {
   checkCard?: (m: StoredRailMovement) => Promise<boolean>;
   /** Told once whenever a withdrawal reaches its final status (merchant payouts ride on these). */
   onWithdrawalSettled?: (m: StoredRailMovement) => Promise<void>;
+  /** The rail said no to sending money out: its own words, for the owner only. */
+  onPayoutRefused?: (said: string, notAllowed: boolean) => Promise<void>;
 }
 
 export class MobileMoneyError extends Refusal {}
@@ -121,6 +123,9 @@ export const OPEN_NETWORK = 'mobile_money';
 
 /** A cash-out to a bank account: `phone` then holds the account number. */
 const BANK = 'bank';
+
+/** What people read while the rail does not let us send money out. */
+const NOT_OPEN = 'Sending to phones and banks is not open yet.';
 
 /** Shows only the end of a bank account number, and hides the middle of a phone number. */
 const maskPayee = (m: Pick<StoredRailMovement, 'network' | 'phone'>) =>
@@ -290,6 +295,42 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
 
   const railFor = (user: StoredUser) => (deps.rail && (!deps.mayUse || deps.mayUse(user)) ? deps.rail : null);
 
+  /** What the rail last said about sending money out, and when it last refused to. */
+  let sending = { at: 0, open: true, said: '' };
+  let refusedAt = 0;
+  let asking: Promise<void> | null = null;
+
+  async function askAboutSending(rail: MobileMoneyRail) {
+    const answer = await rail.maySend!().catch(() => null);
+    // No clear answer changes nothing. A real refusal counts for more than a yes, for ten minutes.
+    const open = answer ? answer.ok && Date.now() - refusedAt > 10 * MINUTE : sending.open;
+    sending = { at: Date.now(), open, said: open ? '' : answer?.said || sending.said };
+  }
+
+  /**
+   * Whether money can go out to phones and banks at all. The rail is asked again after ten minutes,
+   * or after one while it says no, so sending opens by itself once the rail allows it.
+   */
+  async function sendingOut(): Promise<{ open: boolean; said: string }> {
+    const { rail } = deps;
+    if (!rail) return { open: false, said: '' };
+    if (rail.maySend && Date.now() - sending.at > (sending.open ? 10 : 1) * MINUTE) {
+      asking ??= askAboutSending(rail).finally(() => {
+        asking = null;
+      });
+      // The home screen waits for this, so a slow answer is left to arrive for the next person.
+      await Promise.race([asking, new Promise<void>((done) => setTimeout(done, 2000).unref())]);
+    }
+    return { open: sending.open, said: sending.said };
+  }
+
+  const canSendOut = async (user: StoredUser): Promise<boolean> => Boolean(railFor(user)) && (await sendingOut()).open;
+
+  /** Said before anybody agrees with their PIN, and again before a wallet is touched. */
+  async function refuseWhenClosed(): Promise<void> {
+    if (deps.rail && !(await sendingOut()).open) throw new MobileMoneyError(`${NOT_OPEN} Nothing was taken from your wallet.`, 503);
+  }
+
   /** The banks somebody can send to. Asked again after ten minutes; a failed question keeps the last answer. */
   let bankList: { at: number; banks: Bank[] } = { at: 0, banks: [] };
   async function banksFor(user: StoredUser): Promise<Bank[]> {
@@ -322,14 +363,16 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
   /** The name on the number or account, so people see who they are about to pay. Null when nobody can say. */
   async function payeeName(user: StoredUser, input: { channel?: unknown; phone?: unknown; bankId?: unknown }): Promise<string | null> {
     const { to } = await readPayee(user, input);
+    await refuseWhenClosed();
     return (await railFor(user)?.holderName?.(to).catch(() => null)) ?? null;
   }
 
   /** Whether this number can be paid right now; throws the reason if not. Moves nothing. */
-  function checkPayoutPhone(user: StoredUser, input: { channel?: unknown; phone: unknown }): { phone: string; network: Network } {
+  async function checkPayoutPhone(user: StoredUser, input: { channel?: unknown; phone: unknown }): Promise<{ phone: string; network: Network }> {
     const phone = sierraLeonePhone(input.phone);
     const network = networkFor(input.channel, phone);
     requireRail(network, user);
+    await refuseWhenClosed();
     return { phone, network };
   }
 
@@ -342,6 +385,7 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     if ('network' in to) requireRail(to.network, user);
     const replay = await db.getRailMovementByKey('withdrawal', user.id, input.idempotencyKey);
     if (replay) return replay;
+    await refuseWhenClosed();
 
     const totalMinor = toMinor(input.amount) + toMinor(input.fee);
     const m = await db.runInTransaction(async () => {
@@ -421,14 +465,22 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
       }
     } catch (err) {
       if (!(err instanceof RailUnavailableError)) throw err;
+      let notAllowed = false;
+      if (err instanceof RailRefusedError) {
+        notAllowed = err.status === 401 || err.status === 403;
+        if (notAllowed) {
+          refusedAt = Date.now();
+          sending = { at: refusedAt, open: false, said: err.message };
+        }
+        await deps.onPayoutRefused?.(`${err.message} (${m.id})`, notAllowed).catch((e) => console.error('[mobile-money] refusal not kept:', e));
+      }
       if (firstTry && (m.kind === 'withdrawal' || m.kind === 'refund_payout') && err instanceof RailRefusedError) {
         console.error(`[mobile-money] payout ${m.id} refused on its first try: ${err.message}`);
+        const why = notAllowed ? NOT_OPEN : `${m.network === BANK ? 'The bank' : 'The mobile-money network'} did not accept this payment.`;
         await applyPayoutOutcome(
           () => db.getRailMovement(m.id, { forUpdate: true }),
           'failed',
-          m.kind === 'withdrawal'
-            ? `${m.network === BANK ? 'The bank' : 'The mobile-money network'} did not accept this payment. Your money is back in your wallet.`
-            : 'The mobile-money network did not accept this refund.',
+          m.kind === 'withdrawal' ? `${why} Your money is back in your wallet.` : 'The mobile-money network did not accept this refund.',
         );
         return;
       }
@@ -1102,6 +1154,8 @@ export function createMobileMoney(deps: MobileMoneyDeps) {
     startBankDeposit,
     /** Whether this person can add money from a bank account, once the owner has switched it on. */
     hasBankPage: (user: StoredUser) => Boolean(railFor(user)?.openPage),
+    canSendOut,
+    sendingOut,
     banksFor,
     payeeName,
     checkPayoutPhone,

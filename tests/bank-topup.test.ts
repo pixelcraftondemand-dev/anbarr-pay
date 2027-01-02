@@ -14,7 +14,7 @@ test('adding money from a bank account', async (t) => {
   const open = async (who: typeof aminata) => (await app.get('/api/me', who)).body.open;
 
   await t.test('is off until the owner switches it on', async () => {
-    assert.deepEqual(await open(aminata), { cards: true, airtime: false, electricity: false, fromCard: true, fromBank: false });
+    assert.deepEqual(await open(aminata), { cards: true, airtime: false, electricity: false, fromCard: true, fromBank: false, sendOut: true });
     const refused = await add(aminata, 50);
     assert.equal(refused.status, 403);
     assert.match(refused.body.error, /not open yet/);

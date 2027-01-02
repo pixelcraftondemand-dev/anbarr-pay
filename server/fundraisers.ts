@@ -389,7 +389,7 @@ export function createFundraiserRouter(deps: FundraiserDeps): Router {
     const phoneDigits = String(req.body?.phone ?? '').replace(/\D/g, '');
     const payPhone = phoneDigits
       ? {
-          ...deps.mobileMoney.checkPayoutPhone(user, { channel: req.body?.channel, phone: req.body.phone }),
+          ...(await deps.mobileMoney.checkPayoutPhone(user, { channel: req.body?.channel, phone: req.body.phone })),
           ...phonePayout(amount),
           key: `fundraiser:${deps.mobileMoney.idempotencyKeyFrom(req.headers['idempotency-key'])}`,
         }

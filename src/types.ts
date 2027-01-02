@@ -680,6 +680,8 @@ export interface WorkspaceSnapshot {
     /** Adding money to the wallet from a bank card, or from a bank account. */
     fromCard: boolean;
     fromBank: boolean;
+    /** Sending money from the wallet to a phone or a bank. */
+    sendOut: boolean;
   };
   /** Leones for one dollar, when money goes to or from a dollar card. */
   dollarRate: number;

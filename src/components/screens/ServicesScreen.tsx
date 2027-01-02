@@ -7,14 +7,26 @@ import { List, Page, Row } from '../ui';
 export const ServicesScreen: React.FC<ScreenProps> = ({ snapshot, onOpen }) => {
   const { open, agent } = snapshot;
   const later = (ready: boolean) => (ready ? undefined : 'Soon');
+  const toPhones = open.sendOut !== false;
   return (
     <Page title="Financial services">
       <div className="space-y-8">
         <List title="Send and ask">
-          <Row icon="north_east" title="Send money" detail="To an Anbarr ID, account or phone number" onClick={() => onOpen('send')} />
+          <Row
+            icon="north_east"
+            title="Send money"
+            detail={toPhones ? 'To an Anbarr ID, account or phone number' : 'To an Anbarr ID or account number'}
+            onClick={() => onOpen('send')}
+          />
           <Row icon="south_west" title="Ask for money" detail="With your QR code or a link" onClick={() => onOpen('receive')} />
-          <Row icon="smartphone" title="To mobile money" detail="Orange Money or Afrimoney" onClick={() => onOpen('cash-out', { way: 'mobile' })} />
-          <Row icon="account_balance" title="To a bank account" onClick={() => onOpen('cash-out', { way: 'bank' })} />
+          <Row
+            icon="smartphone"
+            title="To mobile money"
+            detail="Orange Money or Afrimoney"
+            later={later(toPhones)}
+            onClick={() => onOpen('cash-out', { way: 'mobile' })}
+          />
+          <Row icon="account_balance" title="To a bank account" later={later(toPhones)} onClick={() => onOpen('cash-out', { way: 'bank' })} />
           <Row icon="pin" title="Pay with a code" detail="Somebody gave you a code that starts with PAY" onClick={() => onOpen('pay-request')} />
         </List>
 

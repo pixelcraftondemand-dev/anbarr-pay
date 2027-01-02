@@ -146,6 +146,18 @@ body::before {
   background: #0e6e6b;
 }
 
+body::after {
+  /* Behind the phone's own buttons, so a page never shows through them while it is moved. The
+     tabs and the sheets lie over it, in their own colour. */
+  content: "";
+  position: fixed;
+  inset-inline: 0;
+  bottom: calc(max(env(safe-area-inset-bottom, 0px), var(--app-bottom, 0px)) - max(env(safe-area-max-inset-bottom, 36px), var(--app-bottom, 0px)));
+  z-index: 20;
+  height: max(env(safe-area-max-inset-bottom, 36px), var(--app-bottom, 0px));
+  background: var(--color-surface-card);
+}
+
 @utility pt-phone {
   padding-top: var(--clock);
 }
@@ -158,10 +170,12 @@ body::before {
   max-height: calc(100dvh - var(--clock));
 }
 
-/* While somebody types in the phone app, the keyboard lies over the page's lower part (see
+/* The room for the phone's buttons is a border, because what moves inside a sheet stops at its
+   border. While somebody types in the phone app, the keyboard lies over the page's lower part (see
    seeWhatYouType in src/lib/nativeApp.ts), so the page gets longer and can be moved up. */
 @utility pb-phone {
-  padding-bottom: max(env(safe-area-max-inset-bottom, env(safe-area-inset-bottom, 0px)), var(--app-bottom, 0px));
+  border-bottom: max(env(safe-area-max-inset-bottom, env(safe-area-inset-bottom, 0px)), var(--app-bottom, 0px)) solid transparent;
+  padding-bottom: 0;
   html[data-typing] & {
     padding-bottom: 45dvh;
   }
@@ -169,7 +183,8 @@ body::before {
 
 /* A little more than the phone's buttons need, so nobody presses the wrong one. */
 @utility pb-safe {
-  padding-bottom: calc(max(env(safe-area-max-inset-bottom, env(safe-area-inset-bottom, 0px)), var(--app-bottom, 0px)) + 10px);
+  border-bottom: max(env(safe-area-max-inset-bottom, env(safe-area-inset-bottom, 0px)), var(--app-bottom, 0px)) solid transparent;
+  padding-bottom: 10px;
   html[data-typing] & {
     padding-bottom: 45dvh;
   }

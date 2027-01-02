@@ -29,3 +29,18 @@ test('Every page, sheet and bar stays clear of the phone\u2019s clock and its ow
   // The wallet's outer frame: the page inside it leaves the room.
   assert.deepEqual(wrong, ['App.tsx: a whole page needs pt-phone | min-h-screen flex flex-col bg-surface text-ink antialiased t']);
 });
+
+test('A page never shows through the phone\u2019s own buttons while it is moved', () => {
+  const css = fs.readFileSync('src/index.css', 'utf8');
+  const strip = /body::after \{([^}]*)\}/.exec(css)![1];
+  assert.match(strip, /position: fixed/);
+  assert.match(strip, /height: max\(env\(safe-area-max-inset-bottom, 36px\), var\(--app-bottom, 0px\)\)/);
+  assert.match(strip, /background: var\(--color-surface-card\)/);
+  // The tabs, the bars and the sheets have levels of their own, and stay above the strip.
+  const level = Number(/z-index: (\d+)/.exec(strip)![1]);
+  for (const file of files('src')) {
+    for (const [, above] of fs.readFileSync(file, 'utf8').matchAll(/\bz-\[?(\d+)\]?/g)) assert.ok(Number(above) > level, `${path.basename(file)}: z-${above}`);
+  }
+  // A sheet that moves by itself stops at its border, which is as high as the phone's buttons.
+  for (const name of ['pb-phone', 'pb-safe']) assert.match(css, new RegExp(`@utility ${name} \\{\\s*border-bottom: max\\(env\\(safe-area`));
+});
